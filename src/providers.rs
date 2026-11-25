@@ -44,6 +44,23 @@ pub struct Provider {
     root: PathBuf,
     loaded: RwLock<Option<Loaded>>,
     update: Mutex<Option<SystemTime>>,
+    /// 连续下载失败的次数（成功清零），决定下次重试前等多久
+    failures: std::sync::atomic::AtomicU32,
+}
+/// 两次下载尝试之间至少隔多久（同 mihomo 的退避）：没失败过 10 秒（只防同一时刻重复拉），连续失败 n 次后
+/// 10 秒 × 2^(n-1)，最长到更新间隔（没有间隔的节点集最长 1 小时；mihomo 那种不会再自动重试）。以前失败了也每 10 秒重试一次，
+/// 下不下来的网络里一直在拉
+fn retry_wait(failures: u32, interval: Duration) -> Duration {
+    let min = Duration::from_secs(10);
+    let max = if interval.is_zero() {
+        Duration::from_secs(3600)
+    } else {
+        interval.max(min)
+    };
+    if failures == 0 {
+        return min;
+    }
+    min.checked_mul(1u32 << (failures - 1).min(20)).unwrap_or(max).min(max)
 }
 pub type List = BTreeMap<String, Arc<Provider>>;
 static OBJECTS: LazyLock<Mutex<HashMap<String, Weak<Provider>>>> = LazyLock::new(Default::default);
@@ -98,6 +115,7 @@ pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
             path,
             loaded: Default::default(),
             update: Default::default(),
+            failures: Default::default(),
         });
         list.insert(name.clone(), p.clone());
         pool.insert(pool_key, Arc::downgrade(&p));
@@ -260,14 +278,27 @@ impl Provider {
                     return Ok(false);
                 }
             }
+            let wait = retry_wait(
+                self.failures.load(std::sync::atomic::Ordering::Relaxed),
+                Duration::from_secs(interval),
+            );
             if last
                 .as_ref()
-                .is_some_and(|time| time.elapsed().unwrap_or_default() < Duration::from_secs(10))
+                .is_some_and(|time| time.elapsed().unwrap_or_default() < wait)
             {
                 return Ok(false);
             }
         }
         *last = Some(SystemTime::now());
+        let result = self.download(route);
+        if result.is_ok() {
+            self.failures.store(0, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        result
+    }
+    fn download(&self, route: Option<&Arc<Config>>) -> io::Result<bool> {
         let url = self.cfg["url"]
             .as_str()
             .ok_or(invalid("provider URL missing"))?;
@@ -436,8 +467,13 @@ impl Catalog {
         self.load_with(mode, None)
     }
     pub fn load_with(&self, mode: Load, route: Option<&Arc<Config>>) -> bool {
+        self.load_kind(mode, route, None)
+    }
+    /// 同 [`load_with`]，`kind` 给定时只加载这一类（规则集 / 节点提供者）
+    pub fn load_kind(&self, mode: Load, route: Option<&Arc<Config>>, kind: Option<Kind>) -> bool {
         let entries: Vec<_> = self
             .iter()
+            .filter(|p| kind.is_none_or(|k| p.kind == k))
             .filter(|p| mode != Load::Missing || route.is_some() || p.outbound().is_none())
             .collect();
         let next = std::sync::atomic::AtomicUsize::new(0);
@@ -630,5 +666,46 @@ impl Catalog {
         doc["proxies"] = V::Array(usable);
         doc["proxy-groups"] = json!(expanded);
         Ok((doc, parsed))
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::retry_wait;
+    use std::time::Duration;
+
+    #[test]
+    fn failed_download_waits_before_retrying() {
+        use super::{definitions, Kind, Load};
+        let home = std::env::temp_dir().join(format!("meow-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        // 1 号端口没人监听：立刻连不上
+        let raw = serde_json::json!({"rule-providers": {"dead": {
+            "type": "http", "behavior": "domain", "url": "http://127.0.0.1:1/x.yaml", "path": "./dead.yaml"
+        }}});
+        let list = definitions(&raw, &home, Kind::Rule).unwrap();
+        let p = &list["dead"];
+        assert!(p.load(Load::Due).is_err());
+        assert_eq!(p.failures.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // 退避期内不再发请求（不报错、计数不变）
+        assert!(matches!(p.load(Load::Due), Ok(false)));
+        assert_eq!(p.failures.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // 手动更新不受退避限制
+        assert!(p.load(Load::Force).is_err());
+        assert_eq!(p.failures.load(std::sync::atomic::Ordering::Relaxed), 2);
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn backs_off_like_mihomo() {
+        let day = Duration::from_secs(86400);
+        let secs = |f| retry_wait(f, day).as_secs();
+        assert_eq!([secs(0), secs(1), secs(2), secs(3), secs(4)], [10, 10, 20, 40, 80]);
+        assert_eq!(secs(14), 81920);
+        assert_eq!(secs(15), 86400);
+        assert_eq!(secs(40), 86400);
+        assert_eq!(retry_wait(5, Duration::from_secs(60)).as_secs(), 60);
+        assert_eq!(retry_wait(3, Duration::ZERO).as_secs(), 40);
+        assert_eq!(retry_wait(30, Duration::ZERO).as_secs(), 3600);
     }
 }
