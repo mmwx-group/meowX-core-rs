@@ -324,7 +324,7 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
         )
     };
     let mut target = select(dst, literal.is_some());
-    let remote_name = |t| matches!(t, Some(Target::Proxy(i)) if matches!(cfg.proxies[i].kind, crate::config::Kind::Http | crate::config::Kind::Socks5));
+    let remote_name = |t| matches!(t, Some(Target::Proxy(i)) if matches!(cfg.proxies[i].kind, crate::config::Kind::Http | crate::config::Kind::Socks5 | crate::config::Kind::Ssh));
     if literal.is_none() && v6.is_none()
         && !matches!(target, Some(Target::Reject))
         && (!remote_name(target) || cfg.hosts.get(&req.host).is_some())

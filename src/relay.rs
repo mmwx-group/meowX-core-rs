@@ -246,7 +246,7 @@ pub(crate) fn forward<'a, N: Network>(
                 Target::Direct => {}
                 Target::Proxy(i) => {
                     let first = &config.proxies[i];
-                    let name_capable = matches!(first.kind, Kind::Http | Kind::Socks5);
+                    let name_capable = matches!(first.kind, Kind::Http | Kind::Socks5 | Kind::Ssh);
                     let port = p.dial_port()?;
                     let ips = crate::panel::override_ips(&p.server, port)
                         .or_else(|| config.hosts.ipv4(&p.server));
@@ -594,6 +594,22 @@ async fn stream_relay(
         )
         .await;
     }
+    if let Some(p) = proxy.filter(|p| p.kind == Kind::Ssh) {
+        if udp.is_some() {
+            return Err(invalid("SSH does not carry UDP"));
+        }
+        return crate::ssh::relay(
+            client,
+            p.ssh.as_ref().ok_or(invalid("missing SSH plan"))?,
+            p.username.as_deref().ok_or(invalid("missing SSH username"))?,
+            p.password.as_deref(),
+            flow.dst,
+            hostname,
+            chained,
+            connect,
+        )
+        .await;
+    }
     if let Some(p) = proxy.filter(|p| p.kind == Kind::Vmess) {
         let wire = timeout(Duration::from_secs(10), connect).await??;
         let chacha = matches!(
@@ -646,6 +662,7 @@ async fn stream_relay(
                 | Kind::Ss
                 | Kind::Vmess
                 | Kind::Snell
+                | Kind::Ssh
                 | Kind::Hysteria2 => return Err(invalid("unexpected stream relay path")),
                 Kind::Http => http(&mut s, p, flow.dst, hostname).await?,
                 Kind::Socks5 => {

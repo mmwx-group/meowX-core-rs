@@ -52,6 +52,7 @@ mod snell;
 mod socket;
 mod speed_http;
 mod speedtest;
+mod ssh;
 mod subscription;
 mod tailscale;
 mod udp;

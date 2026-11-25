@@ -1,7 +1,6 @@
 use crate::{config::invalid, transport::BoxStream};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use kem::Decapsulate;
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::{Decapsulate, Kem, KeyExport, MlKem768};
 use ring::{
     aead, hkdf, hmac,
     rand::{SecureRandom, SystemRandom},
@@ -114,14 +113,14 @@ impl ActiveKeyExchange for Exchange {
 // ephemeral X25519 key: REALITY authenticates the ClientHello with that key.
 struct HybridExchange {
     x25519: Exchange,
-    decapsulation_key: <MlKem768 as KemCore>::DecapsulationKey,
+    decapsulation_key: <MlKem768 as Kem>::DecapsulationKey,
     public: Vec<u8>,
 }
 
 impl HybridExchange {
     fn new(x25519: Exchange) -> Self {
-        let (decapsulation_key, encapsulation_key) = MlKem768::generate(&mut rand_core06::OsRng);
-        let mut public = encapsulation_key.as_bytes().to_vec();
+        let (decapsulation_key, encapsulation_key) = MlKem768::generate_keypair();
+        let mut public = encapsulation_key.to_bytes().to_vec();
         public.extend_from_slice(x25519.pub_key());
         Self {
             x25519,
@@ -151,7 +150,7 @@ impl ActiveKeyExchange for HybridExchange {
         let x25519 = Box::new(self.x25519).complete(x25519_share)?;
         let mut ml = self
             .decapsulation_key
-            .decapsulate(ciphertext.try_into().map_err(|_| authentication_error())?)
+            .decapsulate_slice(ciphertext)
             .map_err(|_| authentication_error())?;
         let combined = [ml.as_slice(), x25519.secret_bytes()].concat();
         zeroize::Zeroize::zeroize(ml.as_mut_slice());
