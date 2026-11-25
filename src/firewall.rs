@@ -26,6 +26,21 @@ pub(crate) async fn request(
     limit: usize,
     duration: Duration,
 ) -> io::Result<(u16, Vec<u8>)> {
+    request_full(url, method, headers, data, allow_self_signed, limit, duration)
+        .await
+        .map(|(status, _, body)| (status, body))
+}
+
+/// 同 [request]，另外回应答头（拉订阅要用 subscription-userinfo 这类头）。
+pub(crate) async fn request_full(
+    url: &Url,
+    method: http::Method,
+    headers: &[(&str, &str)],
+    data: Vec<u8>,
+    allow_self_signed: bool,
+    limit: usize,
+    duration: Duration,
+) -> io::Result<(u16, http::HeaderMap, Vec<u8>)> {
     timeout(duration, async {
         if !matches!(url.scheme(), "https" | "http") {
             return Err(invalid("无效的服务地址"));
@@ -92,6 +107,7 @@ pub(crate) async fn request(
             .await
             .map_err(|_| invalid("服务应答失败"))?;
         let status = res.status().as_u16();
+        let reply_headers = res.headers().clone();
         let mut body = res.into_body();
         let mut out = Vec::new();
         while let Some(frame) = body.frame().await {
@@ -103,7 +119,7 @@ pub(crate) async fn request(
                 }
             }
         }
-        Ok((status, out))
+        Ok((status, reply_headers, out))
     })
     .await
     .map_err(|_| invalid("直连超时"))?

@@ -385,6 +385,9 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             .map(|e| e.to_string())
             .unwrap_or_default()));
     }
+    if m == "meowDirectFetch" {
+        return Ok(text(RT.block_on(crate::direct_fetch::fetch(&arg))));
+    }
     if m == "meowPo0Report" {
         return Ok(text(RT.block_on(crate::firewall::report(&arg))));
     }
