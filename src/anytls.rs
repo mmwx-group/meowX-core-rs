@@ -4,14 +4,21 @@ use std::{
     collections::HashMap,
     future::Future,
     io,
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::{mpsc, Mutex as AsyncMutex},
     time::timeout,
 };
+
+/// How long a stream whose app side has finished uploading is kept open without any download
+/// activity (same as the Swift core's half-close grace).
+const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
 
 type Payload = io::Result<Vec<u8>>;
 struct State {
@@ -185,23 +192,103 @@ impl Pool {
         let (mut app_read, mut app_write) = client.split();
         let tx = &channel.session.send;
         let id = channel.id;
+        // AnyTLS has no half-close: FIN (sent when `channel` drops) ends both directions. When the app
+        // finishes its upload first (request sent, write side shut down), keep the stream open so the
+        // reply can still arrive, until the server ends it or nothing has come down for HALF_CLOSE_IDLE.
+        let started = Instant::now();
+        let last_activity = AtomicU64::new(0);
+        let touch = || last_activity.store(started.elapsed().as_millis() as u64, Ordering::Relaxed);
         let upload = async {
             let mut buf = vec![0; 32768];
             loop {
                 let n = app_read.read(&mut buf).await?;
                 if n == 0 {
-                    return Ok::<_, io::Error>(());
+                    break;
                 }
                 send(tx, frame(2, id, &buf[..n])).await?;
+            }
+            touch();
+            loop {
+                let last = Duration::from_millis(last_activity.load(Ordering::Relaxed));
+                let idle = started.elapsed().saturating_sub(last);
+                if idle >= HALF_CLOSE_IDLE {
+                    return Ok::<_, io::Error>(());
+                }
+                tokio::time::sleep(HALF_CLOSE_IDLE - idle).await;
             }
         };
         let download = async {
             while let Some(data) = channel.recv.recv().await {
                 app_write.write_all(&data?).await?;
+                touch();
             }
             app_write.shutdown().await
         };
-        // FIN closes the entire AnyTLS stream.
         tokio::select! {res=upload=>res,res=download=>res}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::duplex;
+
+    async fn read_frame(wire: &mut tokio::io::DuplexStream) -> io::Result<(u8, u32, Vec<u8>)> {
+        let mut header = [0; 7];
+        wire.read_exact(&mut header).await?;
+        let mut data = vec![0; u16::from_be_bytes([header[5], header[6]]) as usize];
+        wire.read_exact(&mut data).await?;
+        Ok((
+            header[0],
+            u32::from_be_bytes(header[1..5].try_into().unwrap()),
+            data,
+        ))
+    }
+
+    /// The app sends its request and shuts down its write side at once (`nc`, some HTTP/1.0 clients).
+    /// The reply must still be delivered: the stream may only be closed (FIN) after the server is done.
+    #[tokio::test]
+    async fn reply_survives_app_half_close() {
+        let (mut app, core_side) = duplex(4096);
+        let (wire_core, mut wire) = duplex(4096);
+        let server = tokio::spawn(async move {
+            let mut auth = [0; 34];
+            wire.read_exact(&mut auth).await.unwrap();
+            let mut payloads = 0;
+            loop {
+                let (cmd, id, data) = read_frame(&mut wire).await.unwrap();
+                match cmd {
+                    2 if id != 0 => {
+                        payloads += 1; // 1st PSH = target address, 2nd = request
+                        if payloads == 2 {
+                            assert_eq!(data, b"ping");
+                            tokio::time::sleep(Duration::from_millis(150)).await;
+                            wire.write_all(&frame(2, id, b"pong")).await.unwrap();
+                            wire.write_all(&frame(3, id, &[])).await.unwrap();
+                            return true;
+                        }
+                    }
+                    3 => return false, // client closed the stream before the reply
+                    _ => {}
+                }
+            }
+        });
+        let pool = Pool::default();
+        let relay = tokio::spawn(async move {
+            pool.relay(
+                crate::observe::Metered::hop(core_side),
+                vec![1, 127, 0, 0, 1, 0, 80],
+                "pw",
+                async { Ok(Box::new(wire_core) as BoxStream) },
+            )
+            .await
+        });
+        app.write_all(b"ping").await.unwrap();
+        app.shutdown().await.unwrap();
+        let mut reply = Vec::new();
+        app.read_to_end(&mut reply).await.unwrap();
+        assert!(server.await.unwrap(), "stream was closed before the reply was sent");
+        assert_eq!(reply, b"pong");
+        relay.await.unwrap().unwrap();
     }
 }
