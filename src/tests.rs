@@ -1,0 +1,305 @@
+use crate::{
+    config::{Config, Target},
+    nat::{Flow, Nat},
+    relay::relay,
+};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+fn sum(bytes: &[u8]) -> u32 {
+    bytes
+        .chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+        .sum()
+}
+fn complement(mut total: u32) -> u16 {
+    while total > 65535 {
+        total = (total >> 16) + (total & 65535);
+    }
+    !(total as u16)
+}
+fn tcp_checksum(packet: &[u8]) -> u16 {
+    let length = packet.len() - 24;
+    complement(sum(&packet[12..20]) + 6 + length as u32 + sum(&packet[24..]))
+}
+fn segment(src: SocketAddrV4, dst: SocketAddrV4) -> Vec<u8> {
+    let mut p = vec![0; 51];
+    p[0] = 0x46;
+    p[2..4].copy_from_slice(&51u16.to_be_bytes());
+    p[8] = 64;
+    p[9] = 6;
+    p[12..16].copy_from_slice(&src.ip().octets());
+    p[16..20].copy_from_slice(&dst.ip().octets());
+    p[20..24].copy_from_slice(&[1, 1, 0, 0]);
+    p[24..26].copy_from_slice(&src.port().to_be_bytes());
+    p[26..28].copy_from_slice(&dst.port().to_be_bytes());
+    p[36] = 0x60;
+    p[37] = 2;
+    p[44..48].copy_from_slice(&[2, 4, 5, 180]);
+    p[48..].copy_from_slice(b"odd");
+    let tcp = tcp_checksum(&p);
+    p[40..42].copy_from_slice(&tcp.to_be_bytes());
+    let ip = complement(sum(&p[..24]));
+    p[10..12].copy_from_slice(&ip.to_be_bytes());
+    p
+}
+#[test]
+fn packet_translation_preserves_options_and_checksums_in_both_directions() {
+    let src = "10.77.0.1:20000".parse::<SocketAddrV4>().unwrap();
+    let dst = "192.0.2.17:443".parse().unwrap();
+    let listener = SocketAddrV4::new(*src.ip(), 39000);
+    let mut nat = Nat::new(*src.ip(), listener.port());
+    let now = Instant::now();
+    let mut out = segment(src, dst);
+    assert_eq!(nat.rewrite(&mut out, now), Some(51));
+    let peer = SocketAddrV4::new(
+        Ipv4Addr::new(10, 77, 0, 2),
+        u16::from_be_bytes([out[24], out[25]]),
+    );
+    assert_eq!(nat.accept(peer), Some(Flow { src, dst }));
+    let mut back = segment(listener, peer);
+    assert_eq!(nat.rewrite(&mut back, now), Some(51));
+    assert_eq!(&back[12..16], &dst.ip().octets());
+    assert_eq!(&back[16..20], &src.ip().octets());
+    assert_eq!(&back[24..26], &dst.port().to_be_bytes());
+    assert_eq!(&back[26..28], &src.port().to_be_bytes());
+    for p in [out, back] {
+        assert_eq!(complement(sum(&p[..24])), 0);
+        assert_eq!(tcp_checksum(&p), 0);
+        assert_eq!(&p[44..], b"\x02\x04\x05\xb4odd");
+    }
+    nat.sweep(now + Duration::from_secs(120));
+    let mut ack = segment(src, dst);
+    ack[37] = 16;
+    assert!(nat
+        .rewrite(&mut ack, now + Duration::from_secs(121))
+        .is_some());
+    nat.release(peer.port());
+    nat.sweep(now + Duration::from_secs(360));
+    assert!(nat.accept(peer).is_none());
+}
+#[test]
+fn unsupported_packets_do_not_create_flows() {
+    let src = "10.77.0.1:4200".parse::<SocketAddrV4>().unwrap();
+    let dst = "192.0.2.17:80".parse().unwrap();
+    let mut nat = Nat::new(*src.ip(), 40000);
+    for (pos, value) in [(0, 0x66), (2, 1), (6, 0x20), (9, 17), (36, 0x40), (37, 16)] {
+        let mut p = segment(src, dst);
+        p[pos] = value;
+        assert!(nat.rewrite(&mut p, Instant::now()).is_none());
+    }
+}
+#[test]
+fn rule_precedence_and_unknown_fields_fail_closed() {
+    let cfg=Config::parse(b"rules: ['NETWORK,UDP,DIRECT','DST-PORT,443,DIRECT','IP-CIDR,192.0.2.0/24,REJECT,no-resolve']").unwrap();
+    let src = "10.77.0.1:20000".parse().unwrap();
+    assert!(matches!(
+        cfg.select(src, "192.0.2.1:443".parse().unwrap()),
+        Target::Direct
+    ));
+    assert!(matches!(
+        cfg.select(src, "192.0.2.1:80".parse().unwrap()),
+        Target::Reject
+    ));
+    assert!(matches!(
+        cfg.select(src, "127.0.0.1:80".parse().unwrap()),
+        Target::Direct
+    ));
+    assert!(Config::parse(b"rules: ['MATCH,missing']").is_err());
+    assert!(Config::parse(b"unknown-setting: {}\nrules: ['MATCH,DIRECT']").is_err());
+}
+#[tokio::test]
+async fn authenticated_proxies_preserve_pipelined_payload_and_half_close() -> io::Result<()> {
+    let _isolation = crate::CONNECTION_TEST.lock().unwrap();
+    for (kind, auth) in [
+        ("http", "username: u, password: p"),
+        ("socks5", "username: u, password: p"),
+        ("vless", "uuid: 00000000-0000-0000-0000-000000000001"),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let cfg = Config::parse(format!(
+            "proxies: [{{name: P, type: {kind}, server: proxy.test, port: {}, {auth}}}]\nrules: ['MATCH,P']",
+            listener.local_addr()?.port()
+        ).as_bytes())?;
+        let peer = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await?;
+            if kind == "http" {
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") {
+                    req.push(s.read_u8().await?);
+                }
+                assert!(String::from_utf8(req)
+                    .unwrap()
+                    .contains("Proxy-Authorization: Basic dTpw\r\n"));
+                s.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").await?;
+            } else if kind == "socks5" {
+                let mut greeting = [0; 3];
+                s.read_exact(&mut greeting).await?;
+                assert_eq!(greeting, [5, 1, 2]);
+                s.write_all(&[5, 2]).await?;
+                let mut auth = [0; 5];
+                s.read_exact(&mut auth).await?;
+                assert_eq!(&auth, b"\x01\x01u\x01p");
+                s.write_all(&[1, 0]).await?;
+                let mut req = [0; 10];
+                s.read_exact(&mut req).await?;
+                assert_eq!(&req, b"\x05\x01\x00\x01\xc0\x00\x02\x11\x01\xbb");
+                s.write_all(b"\x05\x00\x00\x03\x01x\x00\x50hello").await?;
+            } else {
+                let mut request = [0; 26];
+                s.read_exact(&mut request).await?;
+                assert_eq!(&request[17..], &[0, 1, 1, 187, 1, 192, 0, 2, 17]);
+                // A header split across writes, then extension bytes and payload in the same write.
+                s.write_all(&[0]).await?;
+                s.write_all(b"\x03exthello").await?;
+            }
+            let mut response = Vec::new();
+            s.read_to_end(&mut response).await?;
+            assert_eq!(response, b"client");
+            s.write_all(b"after FIN").await?;
+            Ok::<_, io::Error>(())
+        });
+        let ingress = TcpListener::bind("127.0.0.1:0").await?;
+        let mut app = TcpStream::connect(ingress.local_addr()?).await?;
+        let client = ingress.accept().await?.0;
+        let flow = Flow {
+            src: "10.77.0.1:2222".parse().unwrap(),
+            dst: "192.0.2.17:443".parse().unwrap(),
+        };
+        let cfg = std::sync::Arc::new(cfg);
+        let task = tokio::spawn(async move { relay(client, flow, &cfg, &TestNetwork).await });
+        app.write_all(b"client").await?;
+        app.shutdown().await?;
+        let mut observed = Vec::new();
+        app.read_to_end(&mut observed).await?;
+        assert_eq!(observed, b"helloafter FIN");
+        peer.await??;
+        task.await??;
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct TestNetwork;
+impl crate::relay::Network for TestNetwork {
+    fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+        Ok(())
+    }
+    async fn resolve(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+        assert_eq!(host, "proxy.test");
+        Ok(vec![Ipv4Addr::LOCALHOST])
+    }
+}
+
+#[test]
+fn udp_handles_odd_payload_checksums_and_rejects_invalid_lengths() {
+    let flow = Flow {
+        src: "10.77.0.1:53000".parse().unwrap(),
+        dst: "192.0.2.17:9001".parse().unwrap(),
+    };
+    for payload in [&b""[..], &b"x"[..], &b"odd bytes"[..]] {
+        let packet = crate::udp::response(flow, payload, 1500).unwrap();
+        assert_eq!(complement(sum(&packet[..20])), 0);
+        assert_eq!(
+            complement(sum(&packet[12..20]) + 17 + (packet.len() - 20) as u32 + sum(&packet[20..])),
+            0
+        );
+        let (reversed, data) = crate::udp::parse(&packet, *flow.dst.ip()).unwrap();
+        assert_eq!(reversed.dst, flow.src);
+        assert_eq!(data, payload);
+        let mut bad = packet.clone();
+        bad[25] ^= 1;
+        assert!(crate::udp::parse(&bad, *flow.dst.ip()).is_none());
+        bad = packet;
+        bad[6] |= 0x20;
+        assert!(crate::udp::parse(&bad, *flow.dst.ip()).is_none());
+    }
+    assert!(crate::udp::response(flow, &[0; 48], 75).is_none());
+    let cfg = Config::parse(b"rules: ['NETWORK,UDP,REJECT','MATCH,DIRECT']").unwrap();
+    assert!(matches!(cfg.select_udp(flow.src, flow.dst), Target::Reject));
+    assert!(matches!(cfg.select(flow.src, flow.dst), Target::Direct));
+    assert!(Config::parse(b"proxies: [{type: http, name: x, server: localhost, port: 80, typo: true}]\nrules: ['MATCH,x']").is_err());
+}
+#[test]
+fn groups_modes_and_local_dns_route_independently() {
+    let base = "proxy-groups: [{name: child, type: select, proxies: [REJECT, DIRECT]}, {name: GLOBAL, type: select, proxies: [child]}]\nselected-map: {child: DIRECT}\nandroid-dns-port: 10053\npriority-rules: ['DST-PORT,443,REJECT']\nrules: ['MATCH,GLOBAL']\n";
+    let src = "10.0.0.1:45321".parse().unwrap();
+    let https = "203.0.113.18:443".parse().unwrap();
+    let http = "203.0.113.18:80".parse().unwrap();
+    let dns = "192.0.0.53:53".parse().unwrap();
+    let rule = Config::parse(base.as_bytes()).unwrap();
+    assert!(matches!(rule.select(src, https), Target::Reject));
+    assert!(matches!(rule.select(src, http), Target::Direct));
+    assert_eq!(
+        rule.local_dns(dns),
+        Some("127.0.0.1:10053".parse().unwrap())
+    );
+    assert!(rule.local_dns(http).is_none());
+    for mode in ["direct", "global"] {
+        let cfg = Config::parse(format!("{base}mode: {mode}").as_bytes()).unwrap();
+        assert!(matches!(cfg.select_udp(src, https), Target::Reject));
+        assert!(matches!(cfg.select_udp(src, http), Target::Direct));
+    }
+    assert!(Config::parse(b"proxy-groups: [{name: A, type: select, proxies: [A]}]").is_err());
+    assert!(Config::parse(b"proxy-groups: [{name: A, type: select, proxies: [missing]}]").is_err());
+}
+#[test]
+fn magic_dns_uses_live_authorized_peer_names_and_withdraws_them() {
+    let cfg = Config::parse(b"mode: direct\nipv6: true\ndns: {ipv6: true}\nandroid-dns-port: 10053\nproxies: [{name: mesh, type: tailscale}]\npriority-rules: ['DOMAIN-SUFFIX,fixture.invalid,mesh']\nrules: ['MATCH,REJECT']").unwrap();
+    let src = "198.51.100.1:52100".parse().unwrap();
+    let dst: SocketAddrV4 = "100.99.0.17:443".parse().unwrap();
+    let mut q = vec![0xab, 0xcd, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    q.extend_from_slice(b"\x04pEeR\x07fixture\x07invalid\x00\x00\x01\x00\x01");
+    let answer = || crate::mesh_dns::answer(&cfg, &q).unwrap();
+    assert_eq!(answer()[3], 2);
+    let dir = &cfg.proxies[0].tailscale.as_ref().unwrap().directory;
+    dir.publish(Some(std::collections::HashMap::from([(
+        "peer.fixture.invalid".into(),
+        vec![((*dst.ip()).into(), i64::MAX), ("fd7a:115c:a1e0::7".parse().unwrap(), i64::MAX)],
+    )])));
+    let packet = answer();
+    assert_eq!(packet[3], 0);
+    assert_eq!(packet[7], 1);
+    assert_eq!(&packet[packet.len() - 4..], &[100, 99, 0, 17]);
+    assert!(matches!(cfg.select(src, dst), Target::Proxy(0)));
+    let mut aaaa = q.clone();
+    let pos = aaaa.len() - 3;
+    aaaa[pos] = 28;
+    let reply = crate::mesh_dns::answer(&cfg, &aaaa).unwrap();
+    assert_eq!(reply[7], 1);
+    assert_eq!(&reply[reply.len()-16..], &"fd7a:115c:a1e0::7".parse::<std::net::Ipv6Addr>().unwrap().octets());
+    aaaa[pos] = 255;
+    assert_eq!(crate::mesh_dns::answer(&cfg, &aaaa).unwrap()[7], 2);
+    dir.publish(Some(Default::default()));
+    assert_eq!(answer()[3], 3);
+    assert!(matches!(cfg.select(src, dst), Target::Direct));
+    dir.publish(None);
+    assert_eq!(answer()[3], 2);
+}
+
+#[test]
+fn udp_rules_skip_tcp_only_group_members_but_preserve_explicit_reject_and_global_selection() {
+    let base = "proxies: [{name: tcp, type: http, server: localhost, port: 8080}]
+proxy-groups: [{name: pick, type: select, proxies: [tcp]}]
+sub-rules: {nested: ['MATCH,pick']}
+rules: ['DST-PORT,123,REJECT', 'SUB-RULE,(NETWORK,UDP),nested', 'MATCH,pick', 'MATCH,DIRECT']
+";
+    let src = "10.0.0.1:4242".parse().unwrap();
+    let dst = "203.0.113.12:53".parse().unwrap();
+    let cfg = Config::parse(base.as_bytes()).unwrap();
+    assert!(matches!(cfg.select_udp(src, dst), Target::Direct));
+    assert!(matches!(cfg.select(src, dst), Target::Proxy(0)));
+    assert!(matches!(
+        cfg.select_udp(src, "203.0.113.12:123".parse().unwrap()),
+        Target::Reject
+    ));
+    let global = Config::parse(format!("mode: global\n{base}").as_bytes()).unwrap();
+    assert!(matches!(global.select_udp(src, dst), Target::Proxy(0)));
+}

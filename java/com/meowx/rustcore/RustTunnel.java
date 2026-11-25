@@ -1,0 +1,124 @@
+package com.meowx.rustcore;
+
+import android.net.Network;
+import android.net.VpnService;
+import android.os.ParcelFileDescriptor;
+import android.os.Handler;
+import android.os.Looper;
+import java.io.Closeable;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+
+public final class RustTunnel implements Closeable {
+    static { System.loadLibrary("meow_rust_tunnel"); }
+    public interface ExitListener {
+        void onUnexpectedExit(RustTunnel tunnel, String reason);
+    }
+
+    private final ExitListener exitListener;
+    private final VpnService service;
+    private volatile Network underlying;
+    private long handle;
+
+    public RustTunnel(VpnService service, Network underlying, ParcelFileDescriptor tun,
+                      String yaml, int localIPv4, int mtu, boolean networkHandover,
+                      ExitListener exitListener) throws IOException {
+        this.exitListener = exitListener;
+        this.service = service;
+        this.underlying = underlying;
+        this.handle = start(tun.getFd(), yaml.getBytes(StandardCharsets.UTF_8), localIPv4, mtu, networkHandover);
+    }
+
+    // Native close joins the worker. Dispatch off that worker before replacing it.
+    private void workerExited(String reason) {
+        new Handler(Looper.getMainLooper()).post(() -> exitListener.onUnexpectedExit(this, reason));
+    }
+
+    private byte[] meshIdentity(String namespace, byte[] fresh) throws Exception {
+        return MeshIdentity.load(service, namespace, fresh);
+    }
+
+    private byte[] resolve6(String host) throws IOException {
+        Network current = underlying;
+        if (current == null) throw new IOException("A physical Network is required for proxy DNS");
+        java.io.ByteArrayOutputStream ips = new java.io.ByteArrayOutputStream();
+        for (java.net.InetAddress address : current.getAllByName(host)) {
+            byte[] raw = address.getAddress();
+            if (raw.length == 16) ips.write(raw);
+        }
+        return ips.toByteArray();
+    }
+
+    private int[] resolve4(String host) throws IOException {
+        Network current = underlying;
+        if (current == null) throw new IOException("A physical Network is required for proxy DNS");
+        java.util.ArrayList<Integer> result = new java.util.ArrayList<>();
+        for (java.net.InetAddress address : current.getAllByName(host)) {
+            byte[] raw = address.getAddress();
+            if (raw.length == 4) result.add(java.nio.ByteBuffer.wrap(raw).getInt());
+        }
+        int[] ips = new int[result.size()];
+        for (int i = 0; i < ips.length; i++) ips[i] = result.get(i);
+        return ips;
+    }
+
+    private boolean bindOverlaySocket(int fd, int local, int target) throws IOException {
+        return bindOverlaySocket(fd, java.nio.ByteBuffer.allocate(4).putInt(local).array(),
+                java.nio.ByteBuffer.allocate(4).putInt(target).array());
+    }
+    private boolean bindOverlaySocket(int fd, byte[] address, byte[] target) throws IOException {
+        android.net.ConnectivityManager cm = service.getSystemService(android.net.ConnectivityManager.class);
+        java.net.InetAddress destination = java.net.InetAddress.getByAddress(target);
+        for (Network network : cm.getAllNetworks()) {
+            android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            android.net.LinkProperties links = cm.getLinkProperties(network);
+            if (caps == null || links == null || !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_VPN)) continue;
+            boolean ours = false;
+            for (android.net.LinkAddress link : links.getLinkAddresses()) {
+                if (java.util.Arrays.equals(address, link.getAddress().getAddress())) ours = true;
+            }
+            if (!ours || !links.getRoutes().stream().anyMatch(route -> route.matches(destination))) continue;
+            try (ParcelFileDescriptor copy = ParcelFileDescriptor.fromFd(fd)) {
+                network.bindSocket(copy.getFileDescriptor());
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean protectSocket(int fd) throws IOException {
+        if (!service.protect(fd)) {
+            android.util.Log.w("MeowRustTun", "VpnService.protect refused an outbound socket");
+            return false;
+        }
+        Network current = underlying;
+        if (current != null) {
+            try (ParcelFileDescriptor copy = ParcelFileDescriptor.fromFd(fd)) {
+                current.bindSocket(copy.getFileDescriptor());
+            } catch (IOException e) {
+                android.util.Log.w("MeowRustTun", "Cannot bind outbound socket to its underlying network", e);
+                throw e;
+            }
+        }
+        return true;
+    }
+
+    public synchronized boolean changeNetwork(Network network) {
+        if (handle == 0) return false;
+        underlying = network;
+        return rebind(handle);
+    }
+
+    private static native boolean rebind(long handle);
+
+    @Override public synchronized void close() {
+        if (handle != 0) {
+            stop(handle);
+            handle = 0;
+        }
+    }
+
+    private native long start(int fd, byte[] yaml, int localIPv4, int mtu, boolean networkHandover) throws IOException;
+    private static native void stop(long handle);
+}
+

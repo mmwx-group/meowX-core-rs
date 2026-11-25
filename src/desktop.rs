@@ -1,0 +1,513 @@
+use crate::{
+    config::{invalid, Config},
+    desktop_plan::{Plan, LOCAL, NAME},
+    ingress::SystemNet,
+    socket::Handle,
+};
+use std::{
+    io::{self, Read, Write},
+    net::{Ipv4Addr, TcpListener},
+    process::{Command, Stdio},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{mpsc, watch},
+    task::JoinHandle,
+};
+#[derive(Clone, Copy, Default)]
+struct Interfaces {
+    v4: u32,
+    v6: u32,
+    tun: u32,
+    generation: u64,
+}
+static ACTIVE: Mutex<Option<Interfaces>> = Mutex::new(None);
+#[cfg(target_os = "linux")]
+fn indexes() -> io::Result<Interfaces> {
+    fn index(family: &str) -> u32 {
+        let Ok(res) = Command::new("ip")
+            .args(["-j", family, "route", "show", "default"])
+            .output()
+        else {
+            return 0;
+        };
+        let Ok(rows) = serde_json::from_slice::<Vec<serde_json::Value>>(&res.stdout) else {
+            return 0;
+        };
+        rows.iter()
+            .filter(|r| r["dev"].as_str().is_some_and(|d| d != NAME))
+            .min_by_key(|r| r["metric"].as_u64().unwrap_or(0))
+            .and_then(|r| std::ffi::CString::new(r["dev"].as_str()?).ok())
+            .map(|s| unsafe { libc::if_nametoindex(s.as_ptr()) })
+            .unwrap_or(0)
+    }
+    Ok(Interfaces {
+        v4: index("-4"),
+        v6: index("-6"),
+        tun: 0,
+        generation: 0,
+    })
+}
+#[cfg(windows)]
+fn hidden(cmd: &mut Command) -> &mut Command {
+    use std::os::windows::process::CommandExt;
+    cmd.creation_flags(0x08000000)
+}
+#[cfg(windows)]
+fn indexes() -> io::Result<Interfaces> {
+    let result=hidden(&mut Command::new("powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
+        "foreach($p in '0.0.0.0/0','::/0'){ $r=Get-NetRoute -DestinationPrefix $p -ErrorAction SilentlyContinue | Where-Object InterfaceAlias -ne 'MeowX-Tun' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; [int]$r.InterfaceIndex }"]).output()?;
+    if !result.status.success() {
+        return Err(invalid("cannot determine physical network interface"));
+    }
+    let values: Vec<_> = String::from_utf8_lossy(&result.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    Ok(Interfaces {
+        v4: values.first().copied().unwrap_or(0),
+        v6: values.get(1).copied().unwrap_or(0),
+        tun: 0,
+        generation: 0,
+    })
+}
+#[cfg(target_os = "linux")]
+fn bind_interface(fd: Handle, if4: u32, if6: u32) -> io::Result<()> {
+    let mut family = 0i32;
+    let mut len = 4;
+    if unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_DOMAIN,
+            (&mut family as *mut i32).cast(),
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let (level, opt, index) = if family == libc::AF_INET6 {
+        (libc::IPPROTO_IPV6, libc::IPV6_UNICAST_IF, if6)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_UNICAST_IF, if4)
+    };
+    if index == 0 {
+        return Err(invalid("no physical route for address family"));
+    }
+    let val = index.to_be();
+    if unsafe { libc::setsockopt(fd, level, opt, (&val as *const u32).cast(), 4) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+#[cfg(windows)]
+fn bind_interface(fd: Handle, if4: u32, if6: u32) -> io::Result<()> {
+    use windows_sys::Win32::Networking::WinSock::*;
+    let mut addr: SOCKADDR_STORAGE = unsafe { std::mem::zeroed() };
+    let mut n = std::mem::size_of_val(&addr) as i32;
+    // SO_PROTOCOL_INFOW also identifies the family before the socket is bound.
+    let mut info: WSAPROTOCOL_INFOW = unsafe { std::mem::zeroed() };
+    let mut length = std::mem::size_of_val(&info) as i32;
+    let family = if unsafe {
+        getsockname(fd as _, (&mut addr as *mut SOCKADDR_STORAGE).cast(), &mut n)
+    } == 0
+    {
+        addr.ss_family as i32
+    } else {
+        if unsafe {
+            getsockopt(
+                fd as _,
+                SOL_SOCKET,
+                SO_PROTOCOL_INFOW,
+                (&mut info as *mut WSAPROTOCOL_INFOW).cast(),
+                &mut length,
+            )
+        } != 0
+        {
+            return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+        }
+        info.iAddressFamily
+    };
+    let (level, opt, val) = if family == AF_INET6 as i32 {
+        (IPPROTO_IPV6, IPV6_UNICAST_IF, if6)
+    } else {
+        (IPPROTO_IP, IP_UNICAST_IF, if4.to_be())
+    };
+    if val == 0 {
+        return Err(invalid("no physical route for address family"));
+    }
+    if unsafe { setsockopt(fd as _, level, opt, (&val as *const u32).cast(), 4) } != 0 {
+        return Err(io::Error::from_raw_os_error(unsafe { WSAGetLastError() }));
+    }
+    Ok(())
+}
+pub fn active() -> bool {
+    ACTIVE.lock().unwrap().is_some()
+}
+pub fn protect(fd: Handle) -> io::Result<()> {
+    if let Some(i) = *ACTIVE.lock().unwrap() {
+        bind_interface(fd, i.v4, i.v6)
+    } else {
+        Ok(())
+    }
+}
+type BrokerExit = std::sync::mpsc::Receiver<()>;
+fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExit)> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut idx = indexes()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port().to_string();
+    let mut bytes = [0u8; 32];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| invalid("random token unavailable"))?;
+    let token: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    let helper = std::env::current_exe()?.with_file_name(if cfg!(windows) {
+        "meowx-tun.exe"
+    } else {
+        "meowx-tun"
+    });
+    if !helper.is_file() {
+        return Err(invalid("找不到 MeowX 虚拟网卡组件"));
+    }
+    #[cfg(target_os = "linux")]
+    let mut cmd = if unsafe { libc::geteuid() } == 0 {
+        Command::new(&helper)
+    } else {
+        let mut c = Command::new("/usr/bin/pkexec");
+        c.arg(&helper);
+        c
+    };
+    #[cfg(target_os = "linux")]
+    cmd.args([&port, &token]);
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("powershell.exe");
+        hidden(&mut c);
+        c.env("MEOWX_TUN_BROKER",&helper).env("MEOWX_TUN_PORT",&port).env("MEOWX_TUN_TOKEN",&token)
+            .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:MEOWX_TUN_BROKER -ArgumentList $env:MEOWX_TUN_PORT,$env:MEOWX_TUN_TOKEN -Verb RunAs -WindowStyle Hidden -PassThru; $p.WaitForExit(); exit $p.ExitCode"]);
+        c
+    };
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut conn = loop {
+        if Instant::now() > deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        if child.try_wait()?.is_some() {
+            return Err(invalid("虚拟网卡授权未完成或组件启动失败"));
+        }
+        match listener.accept() {
+            Ok((mut c, _)) => {
+                // Winsock inherits the listener's nonblocking mode on accept.
+                // The startup handshake below uses blocking reads with deadlines.
+                c.set_nonblocking(false)?;
+                c.set_read_timeout(Some(Duration::from_secs(2)))?;
+                let mut hello = [0u8; 64];
+                if c.read_exact(&mut hello).is_ok() && hello == token.as_bytes() {
+                    break c;
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(30))
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let (stopped, exited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+        let _ = stopped.send(());
+    });
+    conn.set_read_timeout(Some(Duration::from_secs(60)))?;
+    conn.set_nodelay(true)?;
+    let data = serde_json::to_vec(plan)?;
+    conn.write_all(&(data.len() as u32).to_be_bytes())?;
+    conn.write_all(&data)?;
+    let mut n = [0; 2];
+    conn.read_exact(&mut n)?;
+    let n = u16::from_be_bytes(n) as usize;
+    if n != 0 {
+        let mut error = vec![0; n];
+        conn.read_exact(&mut error)?;
+        return Err(io::Error::other(
+            String::from_utf8_lossy(&error).into_owned(),
+        ));
+    }
+    #[cfg(target_os = "linux")]
+    {
+        idx.tun = unsafe { libc::if_nametoindex(c"MeowX-Tun".as_ptr()) };
+    }
+    #[cfg(windows)]
+    {
+        let r = hidden(&mut Command::new("powershell.exe"))
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-NetAdapter -Name 'MeowX-Tun').ifIndex",
+            ])
+            .output()?;
+        idx.tun = String::from_utf8_lossy(&r.stdout)
+            .trim()
+            .parse()
+            .map_err(io::Error::other)?;
+    }
+    conn.set_read_timeout(None)?;
+    conn.set_nonblocking(true)?;
+    Ok((conn, idx, exited))
+}
+pub struct Session {
+    plan: Plan,
+    task: JoinHandle<()>,
+    config: watch::Sender<Arc<Config>>,
+    close: std::net::TcpStream,
+    exited: BrokerExit,
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        *ACTIVE.lock().unwrap() = None;
+        let _ = self.close.shutdown(std::net::Shutdown::Both);
+        self.task.abort();
+        let _ = self.exited.recv_timeout(Duration::from_secs(6));
+    }
+}
+pub fn configure(
+    slot: &mut Option<Session>,
+    raw: &serde_json::Value,
+    cfg: &Arc<Config>,
+    on: bool,
+    rt: &tokio::runtime::Runtime,
+) -> io::Result<()> {
+    if !on || raw["tun"]["enable"] != true {
+        slot.take();
+        return Ok(());
+    }
+    let plan = Plan::read(raw)?;
+    if let Some(s) = slot
+        .as_ref()
+        .filter(|s| s.plan == plan && !s.task.is_finished())
+    {
+        s.config.send_replace(cfg.clone());
+        return Ok(());
+    }
+    slot.take();
+    let (sock, mut index, exited) = broker(&plan)?;
+    static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    index.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let close = sock.try_clone()?;
+    let _entered = rt.enter();
+    let conn = TcpStream::from_std(sock)?;
+    let (tx, rx) = watch::channel(cfg.clone());
+    let mtu = usize::from(plan.mtu);
+    *ACTIVE.lock().unwrap() = Some(index);
+    let task = rt.spawn(async move {
+        if let Err(e) = run(conn, rx, mtu).await {
+            crate::observe::log("error", &format!("虚拟网卡已停止：{e}"));
+        }
+        let mut slot = ACTIVE.lock().unwrap();
+        if slot.is_some_and(|i| i.generation == index.generation) {
+            *slot = None;
+        }
+    });
+    *slot = Some(Session {
+        plan,
+        task,
+        config: tx,
+        close,
+        exited,
+    });
+    Ok(())
+}
+async fn run(
+    conn: TcpStream,
+    mut updates: watch::Receiver<Arc<Config>>,
+    mtu: usize,
+) -> io::Result<()> {
+    let (mut read, mut write) = conn.into_split();
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(256);
+    let (incoming, mut packets) = mpsc::channel(256);
+    let receive = async {
+        loop {
+            let n = read.read_u32().await? as usize;
+            if !(20..=65575).contains(&n) {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            let mut p = vec![0; n];
+            read.read_exact(&mut p).await?;
+            incoming.send(p).await.map_err(io::Error::other)?;
+        }
+    };
+    let output = async {
+        while let Some(p) = rx.recv().await {
+            write.write_u32(p.len() as u32).await?;
+            write.write_all(&p).await?;
+        }
+        Ok(())
+    };
+    let process = async {
+        loop {
+            let cfg = updates.borrow_and_update().clone();
+            let net = Arc::new(SystemNet);
+            let (queue, input) = mpsc::channel(128);
+            let stack = crate::ip_stack::run(input, tx.clone(), cfg.clone(), net.clone(), mtu);
+            tokio::pin!(stack);
+            let (mut wg, mut replies) = crate::wireguard::Hub::new();
+            for (index, node) in cfg.proxies.iter().enumerate() {
+            if node.tailscale.is_some() { wg.start(index, LOCAL, &cfg, &net); }
+        }
+            let mut ipv6 = crate::ipv6_packets::Decoder::default();
+            let mut parts = crate::ipv4_fragments::Reassembly::default();
+            loop {
+                tokio::select! {
+                    result=&mut stack=>return result,
+                    changed=updates.changed()=>{changed.map_err(io::Error::other)?;break;},
+                    p=packets.recv()=>{let Some(p)=p else{return Ok(())};let now=Instant::now();parts.sweep(now);
+                        if p.first().is_some_and(|v|v>>4==6){if let Some(ip)=ipv6.accept(p,now){if !wg.accept(&ip,LOCAL,&cfg,&net){let _=queue.try_send(ip);}}continue;}
+                        if let Some(ip)=parts.accept(&p,LOCAL,now){if !wg.accept(&ip,LOCAL,&cfg,&net){let _=queue.try_send(ip.into_owned());}}},
+                    Some(p)=replies.recv()=>tx.send(p).await.map_err(io::Error::other)?,
+                }
+            }
+        }
+    };
+    tokio::select! {v=receive=>v,v=output=>v,v=process=>v}
+}
+static FLOWS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<(crate::nat::Flow, bool), (String, Option<Instant>)>>,
+> = std::sync::LazyLock::new(Default::default);
+pub fn forced(flow: crate::nat::Flow, udp: bool) -> Option<String> {
+    FLOWS
+        .lock()
+        .unwrap()
+        .get(&(flow, udp))
+        .filter(|e| e.1.is_none_or(|t| t > Instant::now()))
+        .map(|e| e.0.clone())
+}
+struct Registration((crate::nat::Flow, bool));
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(e) = FLOWS.lock().unwrap().get_mut(&self.0) {
+            e.1 = Some(Instant::now() + Duration::from_secs(60));
+        }
+    }
+}
+pub(crate) fn bind_overlay6(fd:Handle)->io::Result<()> {
+    let idx=ACTIVE.lock().unwrap().ok_or(invalid("virtual adapter unavailable"))?.tun;
+    bind_interface(fd,idx,idx)
+}
+pub async fn overlay(
+    name: &str,
+    dst: std::net::SocketAddrV4,
+) -> io::Result<(crate::transport::BoxStream, Box<dyn Send + Sync>)> {
+    let idx = ACTIVE
+        .lock()
+        .unwrap()
+        .ok_or(invalid("此出站需要开启虚拟网卡"))?
+        .tun;
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    bind_interface(crate::socket::handle(&socket), idx, idx)?;
+    socket.bind((LOCAL, 0).into())?;
+    let std::net::SocketAddr::V4(src) = socket.local_addr()? else {
+        return Err(invalid("invalid overlay address"));
+    };
+    let flow = crate::nat::Flow { src, dst };
+    {
+        let mut m = FLOWS.lock().unwrap();
+        m.retain(|_, v| v.1.is_none_or(|t| t > Instant::now()));
+        if m.len() >= 8192 || m.contains_key(&(flow, false)) {
+            return Err(invalid("overlay busy"));
+        }
+        m.insert((flow, false), (name.to_owned(), None));
+    }
+    let guard = Registration((flow, false));
+    let stream = socket.connect(dst.into()).await?;
+    Ok((Box::new(stream), Box::new(guard)))
+}
+pub async fn overlay_datagrams(
+    name: &str,
+    assoc: &crate::udp::Association,
+    mut outgoing: mpsc::Receiver<crate::udp::Datagram>,
+) -> io::Result<()> {
+    let sock = std::net::UdpSocket::bind((LOCAL, 0))?;
+    let tun = ACTIVE
+        .lock()
+        .unwrap()
+        .ok_or(invalid("virtual adapter unavailable"))?
+        .tun;
+    bind_interface(crate::socket::handle(&sock), tun, tun)?;
+    let std::net::SocketAddr::V4(src) = sock.local_addr()? else {
+        return Err(invalid("invalid mesh source"));
+    };
+    sock.set_nonblocking(true)?;
+    let sock = tokio::net::UdpSocket::from_std(sock)?;
+    let mut guards = std::collections::HashMap::new();
+    let mut buf = vec![0; 65535];
+    loop {
+        tokio::select! {
+            item=outgoing.recv()=>{let Some(msg)=item else{return Ok(())};
+                if !guards.contains_key(&msg.dst){
+                    if guards.len()>=256{continue}
+                    let flow=crate::nat::Flow{src,dst:msg.dst};
+                    let mut map=FLOWS.lock().unwrap();map.retain(|_,v|v.1.is_none_or(|t|t>Instant::now()));
+                    if map.len()>=8192{continue}
+                    map.insert((flow,true),(name.to_owned(),None));
+                    guards.insert(msg.dst,Registration((flow,true)));
+                }
+                sock.send_to(&msg.payload,msg.dst).await?;assoc.meter.count(msg.payload.len(),true);
+            },
+            result=sock.recv_from(&mut buf)=>{let (n,peer)=result?;
+                if let std::net::SocketAddr::V4(v)=peer {assoc.deliver(v,&buf[..n]).await?;}
+            },
+            _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),
+        }
+    }
+}
+#[cfg(windows)]
+pub fn identity_blob(data: &[u8], seal: bool) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::{Foundation::LocalFree, Security::Cryptography::*};
+    let input = CRYPT_INTEGER_BLOB {
+        cbData: data.len() as u32,
+        pbData: data.as_ptr().cast_mut(),
+    };
+    let mut out = CRYPT_INTEGER_BLOB {
+        cbData: 0,
+        pbData: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        if seal {
+            CryptProtectData(
+                &input,
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        } else {
+            CryptUnprotectData(
+                &input,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut out,
+            )
+        }
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    unsafe {
+        let memory = std::slice::from_raw_parts_mut(out.pbData, out.cbData as usize);
+        let result = memory.to_vec();
+        zeroize::Zeroize::zeroize(memory);
+        LocalFree(out.pbData.cast());
+        Ok(result)
+    }
+}

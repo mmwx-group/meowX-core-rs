@@ -1,0 +1,214 @@
+use crate::transport::{BoxStream, Tls};
+
+use std::{
+    io,
+    pin::Pin,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc,
+    },
+    task::{ready, Context, Poll},
+};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
+
+#[derive(Default)]
+pub struct Switch {
+    pub(crate) inner_tls13: AtomicBool,
+    pub(crate) read: AtomicBool,
+    pub(crate) write: AtomicBool,
+}
+
+// Limit each rustls read to a single outer record. When the last padded record and
+// the first raw bytes arrive in the same TCP segment, rustls must not consume both.
+struct RecordIo {
+    raw: BoxStream,
+    header: [u8; 5],
+    used: usize,
+    left: usize,
+    switch: Arc<Switch>,
+}
+impl AsyncRead for RecordIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if self.switch.read.load(Relaxed) {
+            return Pin::new(&mut self.raw).poll_read(cx, out);
+        }
+        let header = self.left == 0;
+        let limit = if header { 5 - self.used } else { self.left };
+        let dest = out.initialize_unfilled_to(out.remaining().min(limit));
+        let mut view = ReadBuf::new(dest);
+        ready!(Pin::new(&mut self.raw).poll_read(cx, &mut view))?;
+        let n = view.filled().len();
+        if header {
+            let start = self.used;
+            self.header[start..start + n].copy_from_slice(view.filled());
+            self.used += n;
+            if self.used == 5 {
+                self.left = u16::from_be_bytes([self.header[3], self.header[4]]) as usize;
+                self.used = 0;
+            }
+        } else {
+            self.left -= n;
+        }
+        out.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for RecordIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.raw).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_shutdown(cx)
+    }
+}
+struct Layer {
+    tls: tokio_rustls::client::TlsStream<BoxStream>,
+    switch: Arc<Switch>,
+}
+impl AsyncRead for Layer {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if b.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if !self.switch.read.load(Relaxed) {
+            // TlsStream::poll_read speculatively decrypts additional records to fill
+            // the caller's buffer. The next record may already belong to inner TLS.
+            let mut tls = Pin::new(&mut self.tls);
+            let record = ready!(tls.as_mut().poll_fill_buf(cx))?;
+            let n = record.len().min(b.remaining());
+            b.put_slice(&record[..n]);
+            tls.consume(n);
+            return Poll::Ready(Ok(()));
+        }
+        let (wire, conn) = self.tls.get_mut();
+        match io::Read::read(&mut conn.reader(), b.initialize_unfilled()) {
+            Ok(n) if n > 0 => {
+                b.advance(n);
+                Poll::Ready(Ok(()))
+            }
+            Err(e) if e.kind() != io::ErrorKind::WouldBlock => Poll::Ready(Err(e)),
+            _ => Pin::new(wire).poll_read(cx, b),
+        }
+    }
+}
+impl AsyncWrite for Layer {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.switch.write.load(Relaxed) {
+            Pin::new(self.tls.get_mut().0).poll_write(cx, b)
+        } else {
+            Pin::new(&mut self.tls).poll_write(cx, b)
+        }
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.switch.write.load(Relaxed) {
+            Pin::new(self.tls.get_mut().0).poll_flush(cx)
+        } else {
+            Pin::new(&mut self.tls).poll_flush(cx)
+        }
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.switch.write.load(Relaxed) {
+            Pin::new(self.tls.get_mut().0).poll_shutdown(cx)
+        } else {
+            Pin::new(&mut self.tls).poll_shutdown(cx)
+        }
+    }
+}
+pub async fn connect(tls: &Tls, raw: BoxStream, switch: Arc<Switch>) -> io::Result<BoxStream> {
+    let record = RecordIo {
+        raw,
+        header: [0; 5],
+        used: 0,
+        left: 0,
+        switch: switch.clone(),
+    };
+    let tls = tls.handshake(Box::new(record)).await?;
+    Ok(Box::new(Layer { tls, switch }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use tokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::{
+        rustls::{
+            pki_types::{CertificateDer, PrivatePkcs8KeyDer},
+            ServerConfig,
+        },
+        TlsAcceptor,
+    };
+
+    #[tokio::test]
+    async fn coalesced_switch_preserves_first_raw_record_and_resumes_tls() {
+        let cert = include_bytes!("../tests/resources/record-layer-test.der");
+        // PKCS#8 Ed25519 key containing the synthetic fixture seed.
+        let mut der = vec![
+            0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
+        ];
+        der.extend_from_slice(&[42; 32]);
+        let server = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![CertificateDer::from(&cert[..])],
+                PrivatePkcs8KeyDer::from(der).into(),
+            )
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server));
+        let client = Tls::with_trust(
+            "meowx-fixture.invalid".into(),
+            &[],
+            &[],
+            Some(Sha256::digest(cert).into()),
+            false,
+        )
+        .unwrap();
+        let switch = Arc::new(Switch::default());
+        let (a, b) = duplex(65536);
+        let (client_stream, server_stream) = tokio::join!(
+            connect(&client, Box::new(a), Arc::clone(&switch)),
+            acceptor.accept(b)
+        );
+        let mut client = client_stream.unwrap();
+        let mut server = server_stream.unwrap();
+
+        // Queue all three pieces before the first read so they are available
+        // in a single poll. Only the middle record belongs to the inner TLS.
+        let mut raw = vec![23, 3, 3, 0, 32];
+        raw.extend_from_slice(&[7; 32]);
+        server.write_all(b"switch").await.unwrap();
+        server.flush().await.unwrap();
+        server.get_mut().0.write_all(&raw).await.unwrap();
+        server.write_all(b"done").await.unwrap();
+        server.flush().await.unwrap();
+
+        let mut buf = [0; 4096];
+        let n = client.read(&mut buf).await.unwrap();
+        assert_eq!(&buf[..n], b"switch");
+        switch.read.store(true, Relaxed);
+        client.read_exact(&mut buf[..raw.len()]).await.unwrap();
+        assert_eq!(&buf[..raw.len()], raw.as_slice());
+        switch.read.store(false, Relaxed);
+        client.read_exact(&mut buf[..4]).await.unwrap();
+        assert_eq!(&buf[..4], b"done");
+    }
+}

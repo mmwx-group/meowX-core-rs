@@ -1,0 +1,1062 @@
+use crate::transport::Tls;
+use crate::{
+    providers::{Catalog, Load},
+    ruleset::{Flow, Test},
+};
+use serde::Deserialize;
+use serde_json::Value;
+use std::sync::Arc;
+use std::{collections::HashMap, io, net::SocketAddrV4};
+
+pub fn invalid(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+#[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Http,
+    Socks5,
+    Trojan,
+    Anytls,
+    Ss,
+    Snell,
+    Mieru,
+    Miu,
+    Wireguard,
+    Tailscale,
+    #[serde(alias = "hy2")]
+    Hysteria2,
+    Vless,
+    Vmess,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Proxy {
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: Kind,
+    #[serde(default)]
+    pub server: String,
+    #[serde(default)]
+    pub port: u16,
+    // Accepted as subscription metadata. TLS transports choose their own ClientHello.
+    #[serde(rename = "client-fingerprint")]
+    _client_fingerprint: Option<String>,
+    #[serde(rename = "dialer-proxy")]
+    pub dialer: Option<String>,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    #[serde(default)]
+    tls: Option<bool>,
+    sni: Option<String>,
+    servername: Option<String>,
+    network: Option<String>,
+    pub flow: Option<String>,
+    encryption: Option<String>,
+    #[serde(skip)]
+    pub vless_encryption: Option<Arc<crate::vless_encryption::Plan>>,
+    #[serde(rename = "smux")]
+    smux_opts: Option<crate::smux::Options>,
+    #[serde(skip)]
+    pub smux: Option<Arc<crate::smux::Plan>>,
+    #[serde(rename = "packet-encoding")]
+    pub packet_encoding: Option<String>,
+    #[serde(default, rename = "udp-remote-dns")]
+    pub udp_remote_dns: bool,
+    #[serde(rename = "ws-opts")]
+    ws: Option<crate::carrier::WsOptions>,
+    #[serde(rename = "http-opts")]
+    http: Option<crate::http_carrier::HttpOptions>,
+    #[serde(rename = "h2-opts")]
+    h2: Option<crate::http_carrier::H2Options>,
+    #[serde(rename = "port-range")]
+    range_text: Option<String>,
+    #[serde(skip)]
+    port_range: Option<(u16, u16)>,
+    #[serde(rename = "grpc-opts")]
+    grpc: Option<crate::carrier::GrpcOptions>,
+    #[serde(skip)]
+    pub carrier: crate::carrier::Carrier,
+    #[serde(rename = "xhttp-opts")]
+    xhttp_opts: Option<Value>,
+    #[serde(skip)]
+    pub xhttp: Option<Arc<crate::xhttp::Plan>>,
+    #[serde(rename = "fingerprint", alias = "tls-fingerprint")]
+    pin: Option<String>,
+    #[serde(rename = "transport")]
+    mieru_transport: Option<String>,
+    #[serde(default, rename = "skip-cert-verify")]
+    insecure: bool,
+    #[serde(default)]
+    alpn: Vec<String>,
+    #[serde(default, deserialize_with = "proxy_uuid")]
+    pub uuid: Option<uuid::Uuid>,
+    #[serde(skip)]
+    pub transport: Option<Tls>,
+    #[serde(rename = "reality-opts")]
+    reality: Option<crate::reality::Options>,
+    #[serde(rename = "ech-opts")]
+    ech_opts: Option<crate::ech::Options>,
+    #[serde(skip)]
+    pub sessions: crate::anytls::Pool,
+    #[serde(skip)]
+    pub quic: crate::hysteria2::Pool,
+    #[serde(skip)]
+    pub hy_options: crate::hysteria2::Options,
+    pub cipher: Option<String>,
+    pub psk: Option<String>,
+    pub version: Option<u8>,
+    pub mode: Option<String>,
+    #[serde(skip)]
+    pub snell_profile: Option<Arc<crate::snell::Profile>>,
+    #[serde(default)]
+    pub reuse: bool,
+    #[serde(skip)]
+    pub snell_pool: crate::snell::Pool,
+    #[serde(rename = "alterId", default)]
+    alter_id: u16,
+    #[serde(skip)]
+    pub ss: Option<crate::shadowsocks::Method>,
+    #[serde(skip)]
+    pub obfs: Option<Arc<crate::obfs::Plan>>,
+    #[serde(skip)]
+    pub shadow_tls: Option<Arc<crate::shadow_tls::Plan>>,
+    #[serde(default)]
+    pub udp: bool,
+    #[serde(rename = "auth-key")]
+    auth_key: Option<String>,
+    #[serde(rename = "control-url")]
+    control_url: Option<String>,
+    hostname: Option<String>,
+    ephemeral: Option<bool>,
+    #[serde(rename = "state-dir")]
+    state_dir: Option<String>,
+    #[serde(rename = "accept-routes")]
+    accept_routes: Option<bool>,
+    #[serde(rename = "exit-node")]
+    exit_node: Option<String>,
+    #[serde(rename = "exit-node-allow-lan-access")]
+    allow_exit_lan: Option<bool>,
+    #[serde(skip)]
+    pub tailscale: Option<crate::tailscale::Node>,
+    #[serde(flatten)]
+    wg_opts: crate::wireguard::Options,
+    #[serde(skip)]
+    pub wg: Option<crate::wireguard::Peer>,
+}
+fn proxy_uuid<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<uuid::Uuid>, D::Error> {
+    let Some(id) = Option::<String>::deserialize(de)? else {
+        return Ok(None);
+    };
+    if (1..=30).contains(&id.len()) {
+        // Xray maps short UTF-8 names to UUIDv5 in the nil namespace.
+        let mut hash = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+        hash.update(&[0; 16]);
+        hash.update(id.as_bytes());
+        let digest = hash.finish();
+        let mut bytes = [0; 16];
+        bytes.copy_from_slice(&digest.as_ref()[..16]);
+        bytes[6] = (bytes[6] & 0x0f) | 0x50;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        return Ok(Some(uuid::Uuid::from_bytes(bytes)));
+    }
+    let uuid = uuid::Uuid::parse_str(&id)
+        .or_else(|e| {
+            if (32..=36).contains(&id.len()) {
+                uuid::Uuid::parse_str(&id.replace('-', ""))
+            } else {
+                Err(e)
+            }
+        })
+        .map_err(|_| serde::de::Error::custom("invalid proxy UUID"))?;
+    Ok(Some(uuid))
+}
+
+impl Proxy {
+    pub fn dial_port(&self) -> io::Result<u16> {
+        if let Some((lo, hi)) = self.port_range {
+            return Ok(lo + crate::http_carrier::random_index(usize::from(hi - lo) + 1)? as u16);
+        }
+        Ok(self.port)
+    }
+    pub fn normalize(node: &mut Value) {
+        if let Some(kind) = node["type"].as_str() {
+            node["type"] = Value::String(kind.trim().to_ascii_lowercase());
+        }
+        if let Some(dialer) = node["dialer-proxy"].as_str() {
+            node["dialer-proxy"] = if dialer.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::String(dialer.trim().into())
+            };
+        }
+        match node["type"].as_str() {
+            Some("miu") => {
+                // Legacy Miu v1 metadata; v2 negotiates RAW automatically.
+                let fields = node.as_object_mut().unwrap();
+                fields.remove("vision");
+                fields.remove("id");
+            }
+            Some("vless") => {
+                for (key, neutral) in [("encryption", "none"), ("flow", "")] {
+                    if node[key]
+                        .as_str()
+                        .is_some_and(|s| s.is_empty() || s == neutral)
+                    {
+                        node.as_object_mut().unwrap().remove(key);
+                    }
+                }
+            }
+            Some("snell") => {
+                if let Some(version) = node["version"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                {
+                    node["version"] = version.into();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn mieru_udp(&self) -> bool {
+        self.kind == Kind::Mieru
+            && self
+                .mieru_transport
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case("UDP"))
+    }
+    pub fn decode(node: &Value, roots: &[String]) -> io::Result<Self> {
+        let mut fields = node.clone();
+        let hy_options = crate::hysteria2::Options::take(&mut fields)?;
+        let shadow_tls = crate::shadow_tls::Plan::take(&mut fields)?;
+        let obfs = crate::obfs::Plan::take(&mut fields)?;
+        let mut p: Self = serde_json::from_value(fields).map_err(|err| {
+            // A type error may quote a password, key or identifier. Report only field names.
+            let message = err.to_string();
+            let detail = if message.starts_with("unknown field `")
+                || message.starts_with("missing field `")
+            {
+                message
+                    .split(',')
+                    .next()
+                    .unwrap_or("invalid proxy field")
+                    .chars()
+                    .take(96)
+                    .collect()
+            } else {
+                String::from("invalid proxy field value")
+            };
+            io::Error::new(io::ErrorKind::InvalidData, detail)
+        })?;
+        p.hy_options = hy_options;
+        p.shadow_tls = shadow_tls;
+        if let Some(options) = obfs {
+            p.obfs = options.build(p.kind, p.port)?;
+        }
+        if p.port == 0 {
+            if let Some(port) = p.hy_options.first_port() {
+                p.port = port;
+            }
+        }
+        if let Some(text) = p.range_text.take() {
+            if p.kind != Kind::Mieru {
+                return Err(invalid("port-range requires Mieru"));
+            }
+            p.port_range = text
+                .split_once('-')
+                .and_then(|(a, b)| Some((a.trim().parse().ok()?, b.trim().parse().ok()?)))
+                .filter(|&(a, b)| a > 0 && a <= b);
+            if p.port == 0 {
+                p.port = p.port_range.ok_or(invalid("invalid Mieru port-range"))?.0;
+            }
+        }
+        if p.kind == Kind::Tailscale {
+            if !p.server.is_empty() || p.port != 0 {
+                return Err(invalid("expected Tailscale node without server/port"));
+            }
+            p.tailscale = Some(crate::tailscale::Node::new(
+                p.auth_key.take(),
+                p.ephemeral.unwrap_or(true),
+                p.state_dir.take().unwrap_or_else(|| p.name.clone()),
+                p.control_url.take(),
+                p.hostname.take(),
+                p.accept_routes.unwrap_or(true),
+                p.exit_node.take(),
+                p.allow_exit_lan.unwrap_or(false),
+                roots.to_vec(),
+            )?);
+        } else if p.auth_key.is_some()
+            || p.control_url.is_some()
+            || p.hostname.is_some()
+            || p.ephemeral.is_some()
+            || p.state_dir.is_some()
+            || p.accept_routes.is_some()
+            || p.allow_exit_lan.is_some()
+            || p.exit_node.is_some()
+        {
+            return Err(invalid("unexpected Tailscale options"));
+        }
+        if p.kind == Kind::Wireguard {
+            p.wg = Some(std::mem::take(&mut p.wg_opts).parse()?);
+        } else if p.wg_opts != crate::wireguard::Options::default() {
+            return Err(invalid("WireGuard options on other protocol"));
+        }
+        if let Some(mode) = p.packet_encoding.as_deref() {
+            if !matches!(p.kind, Kind::Vless | Kind::Vmess) || !matches!(mode, "" | "none" | "xudp")
+            {
+                return Err(invalid("unsupported packet-encoding"));
+            }
+        }
+        let tls = p.reality.is_some()
+            || p.tls.unwrap_or(matches!(
+                p.kind,
+                Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
+            ));
+        if matches!(
+            p.kind,
+            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
+        ) && !tls
+        {
+            return Err(invalid("this proxy requires TLS"));
+        }
+        if p.kind == Kind::Ss {
+            if tls {
+                return Err(invalid("unsupported Shadowsocks TLS wrapper"));
+            }
+            p.ss = Some(crate::shadowsocks::Method::new(
+                p.cipher
+                    .as_deref()
+                    .ok_or(invalid("missing Shadowsocks cipher"))?,
+                p.password
+                    .as_deref()
+                    .ok_or(invalid("missing Shadowsocks password"))?,
+            )?);
+        } else if p.kind == Kind::Vmess {
+            if !matches!(
+                p.cipher.as_deref(),
+                None | Some(
+                    "auto" | "aes-128-gcm" | "chacha20-poly1305" | "chacha20-ietf-poly1305"
+                )
+            ) {
+                return Err(invalid("unsupported VMess cipher"));
+            }
+        } else if p.cipher.is_some() {
+            return Err(invalid("unexpected cipher"));
+        }
+        if p.reuse && p.kind != Kind::Snell {
+            return Err(invalid("reuse requires Snell"));
+        }
+        if p.kind == Kind::Snell && p.version == Some(6) {
+            p.mode = Some(
+                p.mode
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("default")
+                    .to_ascii_lowercase(),
+            );
+            if p.mode.as_deref() == Some("default") {
+                if let Some(psk) = &p.psk {
+                    p.snell_profile = Some(Arc::new(crate::snell::Profile::new(psk)));
+                }
+            }
+        }
+        let credentials_valid = match p.kind {
+            Kind::Wireguard | Kind::Tailscale => {
+                !tls && p.uuid.is_none() && p.username.is_none() && p.password.is_none()
+            }
+            Kind::Miu => {
+                tls && p.psk.as_ref().is_some_and(|s| s.trim().len() >= 16)
+                    && p.uuid.is_none()
+                    && p.password.is_none()
+                    && p.username.is_none()
+            }
+            Kind::Mieru => {
+                !tls && p.uuid.is_none()
+                    && p.username.as_ref().is_some_and(|s| !s.is_empty())
+                    && p.password.as_ref().is_some_and(|s| !s.is_empty())
+                    && (p.mieru_udp()
+                        || p.mieru_transport
+                            .as_deref()
+                            .unwrap_or("TCP")
+                            .eq_ignore_ascii_case("TCP"))
+            }
+            Kind::Snell => {
+                p.psk.as_ref().is_some_and(|k| !k.is_empty())
+                    && !tls
+                    && p.username.is_none()
+                    && p.password.is_none()
+                    && p.uuid.is_none()
+                    && matches!(
+                        (p.version, p.mode.as_deref()),
+                        (Some(4 | 5), None)
+                            | (Some(6), Some("unshaped" | "unsafe-raw" | "default"))
+                    )
+            }
+            Kind::Http | Kind::Socks5 => {
+                p.username.is_some() == p.password.is_some()
+                    && p.uuid.is_none()
+                    && [&p.username, &p.password]
+                        .iter()
+                        .all(|v| v.as_ref().is_none_or(|s| !s.is_empty() && s.len() <= 255))
+            }
+            Kind::Vless | Kind::Vmess => {
+                p.username.is_none() && p.password.is_none() && p.uuid.is_some()
+            }
+            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Ss => {
+                p.username.is_none()
+                    && p.password.as_ref().is_some_and(|s| !s.is_empty())
+                    && p.uuid.is_none()
+            }
+        };
+        if p.kind == Kind::Hysteria2 && !p.alpn.is_empty() && p.alpn != ["h3"] {
+            return Err(invalid("Hysteria2 requires h3 ALPN"));
+        }
+        let name = p
+            .servername
+            .clone()
+            .or_else(|| p.sni.clone())
+            .unwrap_or_else(|| p.server.clone());
+        if p.network.as_deref() == Some("xhttp") {
+            if !matches!(
+                p.kind,
+                Kind::Vless | Kind::Vmess | Kind::Trojan | Kind::Anytls | Kind::Http | Kind::Socks5
+            ) {
+                return Err(invalid("XHTTP requires a supported stream outbound"));
+            }
+            p.xhttp = Some(Arc::new(crate::xhttp::Plan::parse(node, roots)?));
+        } else if p.network.as_deref() == Some("h2") {
+            p.carrier = p.h2.take().unwrap_or_default().carrier(tls)?;
+        } else if p.network.as_deref() == Some("http") {
+            p.carrier = p.http.take().unwrap_or_default().carrier(&p.server)?;
+        } else {
+            if p.xhttp_opts.is_some() {
+                return Err(invalid("xhttp-opts requires network xhttp"));
+            }
+            p.carrier = crate::carrier::Carrier::new(
+                p.network.as_deref(),
+                p.ws.take(),
+                p.grpc.take(),
+                &name,
+                tls,
+                p.kind,
+            )?;
+        }
+        if let Some(value) = p.encryption.take().filter(|s| !s.is_empty() && s != "none") {
+            if p.kind != Kind::Vless {
+                return Err(invalid("encryption requires VLESS"));
+            }
+            p.vless_encryption = Some(Arc::new(crate::vless_encryption::Plan::parse(&value)?));
+        }
+        if let Some(opts) = p.smux_opts.take() {
+            p.smux = opts
+                .build(p.flow.is_none() && !matches!(p.kind, Kind::Wireguard | Kind::Tailscale))?;
+        }
+        if let Some(flow) = &p.flow {
+            if p.xhttp.is_some()
+                || flow != "xtls-rprx-vision"
+                || p.kind != Kind::Vless
+                || (!tls && p.vless_encryption.is_none())
+                || !matches!(p.carrier, crate::carrier::Carrier::Tcp)
+            {
+                return Err(invalid(
+                    "Vision requires VLESS over TCP with TLS or REALITY",
+                ));
+            }
+        }
+        if tls {
+            let pin = p.pin.as_deref().map(crate::cert::parse).transpose()?;
+            if pin.is_some() && p.reality.is_some() {
+                return Err(invalid("certificate pin on REALITY is unsupported"));
+            }
+            let alpn = p.carrier.alpn(&p.alpn);
+            let mut transport = Tls::with_trust(name, roots, &alpn, pin, p.insecure)?;
+            if let Some(options) = &p.reality {
+                transport.reality = Some(options.parse()?);
+            } else if let Some(opts) = p.ech_opts.take() {
+                transport.ech = opts.plan(&transport.server_name())?;
+                if transport.ech.is_some() && p.kind == Kind::Hysteria2 {
+                    return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
+                }
+            }
+            p.transport = Some(transport);
+        }
+        if (p.reality.is_some()
+            && (!tls
+                || !matches!(
+                    p.kind,
+                    Kind::Anytls | Kind::Vless | Kind::Vmess | Kind::Trojan | Kind::Miu
+                )))
+            || (p.kind != Kind::Snell
+                && ((p.kind != Kind::Miu && p.psk.is_some())
+                    || p.version.is_some()
+                    || (p.mode.is_some() && p.xhttp.is_none())))
+            || (p.kind != Kind::Mieru && p.mieru_transport.is_some())
+            || p.alter_id != 0
+            || !credentials_valid
+            || (!tls && (p.insecure || p.pin.is_some()))
+            || (!tls && (p.sni.is_some() || p.servername.is_some() || !p.alpn.is_empty()))
+            || (p.kind != Kind::Tailscale && (!valid_server(&p.server) || p.port == 0))
+            || p.name.is_empty()
+        {
+            return Err(invalid("unsupported outbound options"));
+        }
+        Ok(p)
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TlsSettings {
+    #[serde(default, rename = "custom-certifactes", alias = "custom-certificates")]
+    roots: Vec<String>,
+}
+pub fn outbound_roots(raw: &Value) -> io::Result<Vec<String>> {
+    let tls = &raw["tls"];
+    let value = tls
+        .get("custom-certificates")
+        .or_else(|| tls.get("custom-certifactes"));
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let roots: Vec<String> = serde_json::from_value(value.clone())
+        .map_err(|_| invalid("invalid TLS custom certificates"))?;
+    // A broken global trust store is a profile error, even for a mixed subscription.
+    if !roots.is_empty() {
+        Tls::new("localhost".into(), &roots, &[])?;
+    }
+    Ok(roots)
+}
+#[derive(Deserialize)]
+struct Group {
+    name: String,
+    #[serde(rename = "type")]
+    kind: String,
+    proxies: Vec<String>,
+    // Presentation metadata emitted by the Android subscription editor.
+    #[serde(default, rename = "hidden")]
+    _hidden: bool,
+    #[serde(default, rename = "icon")]
+    _icon: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    ipv6: Option<bool>,
+    #[serde(rename="global-ua")]
+    _global_ua: Option<String>,
+    #[serde(default, rename = "unified-delay")]
+    unified_delay: bool,
+    #[serde(rename = "global-client-fingerprint")]
+    _global_client_fingerprint: Option<String>,
+    mode: Option<String>,
+    #[serde(default, rename = "disabled-nodes")]
+    disabled_nodes: Vec<String>,
+    #[serde(default)]
+    hosts: Value,
+    #[serde(default)]
+    dns: Value,
+    #[serde(default)]
+    tls: TlsSettings,
+    #[serde(default)]
+    #[serde(rename = "proxies")]
+    _proxy_entries: Option<serde::de::IgnoredAny>,
+    #[serde(default, rename = "proxy-groups")]
+    groups: Vec<Group>,
+    #[serde(default, rename = "selected-map")]
+    selected: HashMap<String, String>,
+    #[serde(default, rename = "priority-rules")]
+    priority: Vec<String>,
+    #[serde(default, rename = "android-dns-port")]
+    dns_port: Option<u16>,
+    #[serde(default)]
+    rules: Vec<String>,
+    #[serde(default, rename = "sub-rules")]
+    sub_rules: HashMap<String, Vec<String>>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Target {
+    Direct,
+    Reject,
+    Proxy(usize),
+}
+enum Condition {
+    Test(Test),
+    MeshZone(usize),
+}
+enum Route {
+    Target(String),
+    Sub(Arc<Vec<RouteRule>>),
+}
+type RouteRule = (Condition, Route);
+struct Compiler<'a> {
+    tables: &'a HashMap<String, Vec<String>>,
+    sets: &'a crate::providers::List,
+    targets: &'a HashMap<String, Target>,
+    proxies: &'a [Proxy],
+    android_dns: bool,
+    zones: Vec<crate::mesh_dns::Zone>,
+    memo: HashMap<String, Arc<Vec<RouteRule>>>,
+    visiting: Vec<String>,
+}
+impl Compiler<'_> {
+    fn rules(&mut self, lines: &[String]) -> io::Result<Vec<RouteRule>> {
+        let mut out = Vec::with_capacity(lines.len());
+        for line in lines {
+            let mut parts = crate::ruleset::fields(line)?;
+            let no_resolve = parts
+                .last()
+                .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+            if no_resolve {
+                parts.pop();
+            }
+            if parts.len() < 2 {
+                return Err(invalid("rule target missing"));
+            }
+            let dest = parts.pop().unwrap();
+            let op = parts[0].to_ascii_uppercase();
+            if op == "SUB-RULE" {
+                let pred = parts
+                    .get(1)
+                    .and_then(|s| s.strip_prefix('('))
+                    .and_then(|s| s.strip_suffix(')'))
+                    .ok_or(invalid("invalid SUB-RULE condition"))?;
+                let pred = Test::parse_with(pred, self.sets, 0)?;
+                let pred = if no_resolve {
+                    Test::NoResolve(Box::new(pred))
+                } else {
+                    pred
+                };
+                if self.visiting.len() >= 48 || self.visiting.iter().any(|s| s == dest) {
+                    crate::observe::log("warning", "循环引用子规则，已跳过");
+                    continue;
+                }
+                let child = if let Some(v) = self.memo.get(dest) {
+                    v.clone()
+                } else if let Some(lines) = self.tables.get(dest) {
+                    self.visiting.push(dest.to_owned());
+                    let compiled = Arc::new(self.rules(lines)?);
+                    self.visiting.pop();
+                    self.memo.insert(dest.to_owned(), compiled.clone());
+                    compiled
+                } else {
+                    continue;
+                };
+                out.push((Condition::Test(pred), Route::Sub(child)));
+                continue;
+            }
+            let target = *self
+                .targets
+                .get(dest)
+                .ok_or(invalid("unknown route target"))?;
+            let test = Test::parse_with(&parts.join(","), self.sets, 0)?;
+            if self.android_dns && op == "DOMAIN-SUFFIX" {
+                if let (Target::Proxy(i), Test::Suffix(suffix)) = (target, &test) {
+                    if self.proxies[i].kind == Kind::Tailscale {
+                        self.zones.push(crate::mesh_dns::Zone {
+                            suffix: suffix.clone(),
+                            proxy: i,
+                        });
+                        out.push((
+                            Condition::MeshZone(self.zones.len() - 1),
+                            Route::Target(dest.to_owned()),
+                        ));
+                        continue;
+                    }
+                }
+            }
+            let test = if no_resolve {
+                Test::NoResolve(Box::new(test))
+            } else {
+                test
+            };
+            out.push((Condition::Test(test), Route::Target(dest.to_owned())))
+        }
+        Ok(out)
+    }
+}
+pub struct Config {
+    pub ipv6: bool,
+    pub dns_ipv6: bool,
+    pub unified_delay: bool,
+    pub groups: crate::group_health::Groups,
+    pub global_member: Option<String>,
+    pub hosts: crate::dns::Hosts,
+    pub dns_cache: crate::dns::Cache,
+    pub dns_roots: Vec<String>,
+    pub proxies: Vec<Proxy>,
+    rules: Vec<RouteRule>,
+    rule_mode: bool,
+    targets: HashMap<String, Target>,
+    pub mesh_zones: Vec<crate::mesh_dns::Zone>,
+    dns_port: Option<u16>,
+}
+impl Config {
+    pub fn parse(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(invalid("configuration too large"));
+        }
+        let raw = crate::control::yaml(bytes)?;
+        let catalog = Catalog::new(&raw, &crate::geodata::home())?;
+        catalog.load(Load::Cached);
+        let (mut expanded, proxies) = catalog.expand(&raw)?;
+        if let Some(obj) = expanded.as_object_mut() {
+            obj.remove("rule-providers");
+            obj.remove("proxy-providers");
+        }
+        Self::from_document(&expanded, &catalog, proxies)
+    }
+    pub fn from_document(raw: &Value, catalog: &Catalog, proxies: Vec<Proxy>) -> io::Result<Self> {
+        let doc: Document = serde_json::from_value(raw.clone()).map_err(|err| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "invalid profile field: {}",
+                    err.to_string()
+                        .split(',')
+                        .next()
+                        .unwrap_or("profile")
+                        .chars()
+                        .take(96)
+                        .collect::<String>()
+                ),
+            )
+        })?;
+        if doc.dns_port == Some(0) {
+            return Err(invalid("invalid local DNS listener"));
+        }
+        let mut targets = HashMap::from([
+            (String::from("DIRECT"), Target::Direct),
+            (String::from("COMPATIBLE"), Target::Direct),
+            (String::from("REJECT"), Target::Reject),
+        ]);
+        for disabled in &doc.disabled_nodes {
+            if targets.insert(disabled.clone(), Target::Reject).is_some() {
+                return Err(invalid("reserved or duplicate disabled proxy name"));
+            }
+        }
+        for (i, p) in proxies.iter().enumerate() {
+            if targets.insert(p.name.clone(), Target::Proxy(i)).is_some() {
+                return Err(invalid("reserved or duplicate proxy name"));
+            }
+        }
+        let mut selected = HashMap::new();
+        for group in &doc.groups {
+            if !matches!(
+                group.kind.as_str(),
+                "select" | "url-test" | "fallback" | "load-balance" | "relay"
+            ) || group.name.is_empty()
+                || group.proxies.is_empty()
+                || targets.contains_key(&group.name)
+                || selected.contains_key(group.name.as_str())
+            {
+                return Err(invalid("invalid, unsupported or duplicate proxy group"));
+            }
+            let member = doc
+                .selected
+                .get(&group.name)
+                .filter(|name| group.proxies.contains(name))
+                .unwrap_or(&group.proxies[0]);
+            selected.insert(group.name.as_str(), member.as_str());
+        }
+        for group in &doc.groups {
+            if group
+                .proxies
+                .iter()
+                .any(|m| !targets.contains_key(m) && !selected.contains_key(m.as_str()))
+            {
+                return Err(invalid("unknown proxy group member"));
+            }
+            let mut path = Vec::new();
+            let mut next = group.name.as_str();
+            while !targets.contains_key(next) {
+                if path.len() >= 128 || path.contains(&next) {
+                    return Err(invalid("cyclic or too deeply nested proxy groups"));
+                }
+                path.push(next);
+                next = selected[next];
+            }
+            let target = targets[next];
+            for group in path {
+                targets.insert(group.to_owned(), target);
+            }
+        }
+        if !targets.contains_key("GLOBAL") {
+            let target = doc
+                .selected
+                .get("GLOBAL")
+                .and_then(|n| targets.get(n))
+                .or_else(|| doc.groups.first().and_then(|g| targets.get(&g.name)))
+                .copied()
+                .unwrap_or(Target::Direct);
+            targets.insert("GLOBAL".into(), target);
+        }
+        for p in &proxies {
+            if let Some(dialer) = &p.dialer {
+                if !targets.contains_key(dialer) {
+                    return Err(invalid("unknown dialer-proxy"));
+                }
+                if matches!(p.kind, Kind::Hysteria2 | Kind::Wireguard | Kind::Tailscale) {
+                    return Err(invalid(
+                        "dialer-proxy for a packet transport is unsupported",
+                    ));
+                }
+                let mut next = p;
+                let mut seen = std::collections::HashSet::new();
+                while let Some(parent) = next.dialer.as_deref() {
+                    if !seen.insert(&next.name) || seen.len() > 16 {
+                        return Err(invalid("cyclic or too deeply nested dialer-proxy"));
+                    }
+                    match targets.get(parent) {
+                        Some(Target::Proxy(i)) => next = &proxies[*i],
+                        _ => break,
+                    }
+                }
+            }
+        }
+        let mut compiler = Compiler {
+            tables: &doc.sub_rules,
+            sets: &catalog.rules,
+            targets: &targets,
+            proxies: &proxies,
+            android_dns: doc.dns_port.is_some(),
+            zones: vec![],
+            memo: HashMap::new(),
+            visiting: vec![],
+        };
+        let mut rules = compiler.rules(&doc.priority)?;
+        let priority_count = rules.len();
+        rules.extend(compiler.rules(&doc.rules)?);
+        let mesh_zones = compiler.zones;
+        match doc
+            .mode
+            .as_deref()
+            .unwrap_or("rule")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "rule" => {}
+            mode @ ("global" | "direct") => {
+                rules.truncate(priority_count);
+                let name = if mode == "direct" { "DIRECT" } else { "GLOBAL" };
+                rules.push((
+                    Condition::Test(Test::Always),
+                    Route::Target(name.to_owned()),
+                ));
+            }
+            _ => return Err(invalid("unsupported routing mode")),
+        }
+        Ok(Self {
+            ipv6:doc.ipv6.unwrap_or(true),
+            dns_ipv6:doc.ipv6.unwrap_or(true) && doc.dns["ipv6"].as_bool().unwrap_or(true),
+            unified_delay: doc.unified_delay,
+            rule_mode: doc
+                .mode
+                .as_deref()
+                .is_none_or(|m| m.eq_ignore_ascii_case("rule")),
+            groups: crate::group_health::Groups::new(raw)?,
+            global_member: if doc.groups.iter().any(|g| g.name == "GLOBAL") {
+                None
+            } else {
+                doc.selected
+                    .get("GLOBAL")
+                    .filter(|n| n.as_str() != "GLOBAL" && targets.contains_key(*n))
+                    .cloned()
+                    .or_else(|| doc.groups.first().map(|g| g.name.clone()))
+            },
+            dns_cache: Default::default(),
+            hosts: crate::dns::Hosts::new(&doc.hosts, &doc.dns),
+            dns_roots: doc.tls.roots,
+            targets,
+            mesh_zones,
+            dns_port: doc.dns_port,
+            proxies,
+            rules,
+        })
+    }
+
+    pub fn select(&self, src: SocketAddrV4, dst: SocketAddrV4) -> Target {
+        self.route(src, dst, false)
+    }
+    pub fn select_udp(&self, src: SocketAddrV4, dst: SocketAddrV4) -> Target {
+        self.route(src, dst, true)
+    }
+    pub fn local_dns(&self, dst: SocketAddrV4) -> Option<SocketAddrV4> {
+        // The Android builder advertises this dedicated /32 only for the Rust VPN.
+        (dst.ip().octets() == [192, 0, 0, 53] && dst.port() == 53)
+            .then(|| {
+                self.dns_port
+                    .map(|port| SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port))
+            })
+            .flatten()
+    }
+    pub fn target(&self, name: &str) -> Option<Target> {
+        let actual = if name == "GLOBAL" {
+            self.global_member.as_deref().unwrap_or(name)
+        } else {
+            name
+        };
+        self.groups.resolve(actual.to_owned(), &self.targets, true)
+    }
+    fn route(&self, src: SocketAddrV4, dst: SocketAddrV4, udp: bool) -> Target {
+        match crate::fake_ip::resolve(*dst.ip()) {
+            Ok(Some((name, real))) => {
+                self.select_with_origin(src, SocketAddrV4::new(real, dst.port()), udp, &name, false)
+            }
+            Err(_) => Target::Reject,
+            Ok(None) => {
+                let name = crate::dns::name(*dst.ip());
+                self.select_host(src, dst, udp, name.as_deref().unwrap_or(""))
+            }
+        }
+    }
+    pub fn select_host(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        udp: bool,
+        host: &str,
+    ) -> Target {
+        self.select_with_origin(src, dst, udp, host, true)
+    }
+    pub fn select_with_origin(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        udp: bool,
+        host: &str,
+        original_ip: bool,
+    ) -> Target {
+        self.select_http(src, dst, udp, host, None, original_ip, true)
+            .unwrap_or(Target::Reject)
+    }
+    // None asks the mixed inbound to resolve once and retry at the same rule priority.
+    pub fn select_http(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        udp: bool,
+        host: &str,
+        http: Option<(&str, &str)>,
+        original_ip: bool,
+        ip_available: bool,
+    ) -> Option<Target> {
+        if self.local_dns(dst).is_some() {
+            return Some(Target::Direct);
+        }
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let flow = Flow {
+            host: &normalized,
+            original_ip,
+            http,
+            src: src.into(),
+            dst: dst.into(),
+            udp,
+        };
+        self.match_rules(&self.rules, &flow, Some(ip_available))
+            .map(|matched| {
+                let target = matched.unwrap_or(Target::Direct);
+                if let Target::Proxy(index) = target {
+                    if ip_available
+                        && self.proxies[index]
+                            .tailscale
+                            .as_ref()
+                            .is_some_and(|n| n.allows_local((*dst.ip()).into()))
+                    {
+                        return Target::Direct;
+                    }
+                }
+                target
+            })
+    }
+    pub fn select_v6(&self, src: std::net::SocketAddrV6, dst: std::net::SocketAddrV6, udp: bool, host: &str) -> Target {
+        let flow = Flow { src: src.into(), dst: dst.into(), udp, host, http: None, original_ip: true };
+        let target=self.match_rules(&self.rules, &flow, Some(true)).flatten().unwrap_or(Target::Direct);
+        if matches!(target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local(flow.dst.ip()))){Target::Direct}else{target}
+    }
+    pub fn select_unresolved(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        host: &str,
+        http: Option<(&str, &str)>,
+    ) -> Option<Target> {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let flow = Flow {
+            host: &normalized,
+            original_ip: false,
+            http,
+            src: src.into(),
+            dst: dst.into(),
+            udp: false,
+        };
+        self.match_rules(&self.rules, &flow, None)
+            .map(|t| t.unwrap_or(Target::Direct))
+    }
+    fn match_rules(
+        &self,
+        rules: &[RouteRule],
+        flow: &Flow,
+        ip_available: Option<bool>,
+    ) -> Option<Option<Target>> {
+        for (cond, action) in rules {
+            if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
+                if ip_available.is_none() {
+                    continue;
+                }
+                return None;
+            }
+            let matches = match cond {
+                Condition::Test(t) => t.matches(flow),
+                Condition::MeshZone(i) => {
+                    let zone = &self.mesh_zones[*i];
+                    self.proxies[zone.proxy]
+                        .tailscale
+                        .as_ref()
+                        .is_some_and(|n| n.directory.matches(&flow.dst.ip(), zone))
+                }
+            };
+            if matches {
+                match action {
+                    Route::Target(n) => {
+                        let target = self.target(n).unwrap_or(Target::Reject);
+                        if self.rule_mode && flow.udp {
+                            if let Target::Proxy(i) = target {
+                                if !crate::udp::supported(self, &self.proxies[i]) {
+                                    continue;
+                                }
+                            }
+                        }
+                        return Some(Some(target));
+                    }
+                    Route::Sub(sub) => {
+                        if let Some(t) = self.match_rules(sub, flow, ip_available)? {
+                            return Some(Some(t));
+                        }
+                    }
+                }
+            }
+        }
+        Some(None)
+    }
+}
+
+pub(crate) fn valid_server(s: &str) -> bool {
+    if s.parse::<std::net::Ipv6Addr>().is_ok() {return true;}
+    let name = s.strip_suffix('.').unwrap_or(s);
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}

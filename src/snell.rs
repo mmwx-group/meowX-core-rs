@@ -1,0 +1,408 @@
+use crate::{config::invalid, record::Cipher, transport::BoxStream};
+use argon2::{Algorithm, Argon2, Params, Version};
+use ring::{
+    aead,
+    rand::{SecureRandom, SystemRandom},
+};
+use std::{
+    io,
+    net::SocketAddrV4,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::oneshot,
+};
+
+fn direction(psk: &str, salt: &[u8]) -> io::Result<Cipher> {
+    let mut derived = [0; 32];
+    let params =
+        Params::new(8, 3, 1, Some(32)).map_err(|_| invalid("invalid Snell KDF parameters"))?;
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(psk.as_bytes(), salt, &mut derived)
+        .map_err(|_| invalid("Snell key derivation failed"))?;
+    Cipher::new(&aead::AES_128_GCM, &derived[..16])
+}
+#[path = "snell_profile.rs"]
+mod profile;
+pub(crate) use profile::Profile;
+
+struct Records {
+    cipher: Option<Cipher>,
+    profile: Option<Arc<Profile>>,
+    seq: u32,
+}
+impl Records {
+    fn new(psk: &str, salt: &[u8], profile: Option<Arc<Profile>>, raw: bool) -> io::Result<Self> {
+        Ok(Self {
+            cipher: if raw {
+                None
+            } else {
+                Some(direction(psk, salt)?)
+            },
+            profile,
+            seq: 0,
+        })
+    }
+    fn encode(&mut self, plain: &[u8], legacy_padding: usize, out: &mut Vec<u8>) -> io::Result<()> {
+        let seq = self.seq;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or(invalid("Snell record sequence exhausted"))?;
+        let prefix = self
+            .profile
+            .as_deref()
+            .map(|p| p.fill(seq, p.prefix(seq)))
+            .unwrap_or_default();
+        let pad = self.profile.as_deref().map_or(legacy_padding, |p| {
+            p.padding(seq, plain.len(), prefix.len())
+        });
+        let mut header = [4, 0, 0, 0, 0, 0, 0];
+        header[3..5].copy_from_slice(&(pad as u16).to_be_bytes());
+        header[5..].copy_from_slice(&(plain.len() as u16).to_be_bytes());
+        let Some(cipher) = &mut self.cipher else {
+            out.extend_from_slice(&header);
+            out.extend_from_slice(plain);
+            return Ok(());
+        };
+        out.extend_from_slice(&prefix);
+        cipher.seal_with(&header, &prefix, out)?;
+        let start = out.len();
+        if let Some(profile) = &self.profile {
+            let padding = profile.fill(seq, pad);
+            out.extend_from_slice(&padding);
+            if !plain.is_empty() {
+                cipher.seal_with(plain, &padding, out)?;
+                let (p, c) = out[start..].split_at_mut(pad);
+                profile.mix(seq, p, c);
+            }
+        } else if !plain.is_empty() {
+            out.resize(start + pad, 0);
+            if pad > 0 {
+                SystemRandom::new()
+                    .fill(&mut out[start..])
+                    .map_err(|_| invalid("random padding unavailable"))?;
+            }
+            cipher.seal(plain, out)?;
+            for i in (0..pad.min(plain.len() + 16)).step_by(2) {
+                out.swap(start + i, start + pad + i);
+            }
+        }
+        Ok(())
+    }
+    async fn read<'b>(
+        &mut self,
+        rr: &mut (impl tokio::io::AsyncRead + Unpin),
+        buf: &'b mut Vec<u8>,
+        version: u8,
+    ) -> io::Result<Option<&'b [u8]>> {
+        let seq = self.seq;
+        self.seq = self
+            .seq
+            .checked_add(1)
+            .ok_or(invalid("Snell record sequence exhausted"))?;
+        let mut prefix = vec![0; self.profile.as_deref().map_or(0, |p| p.prefix(seq))];
+        let mut header = [0; 23];
+        let hlen = if self.cipher.is_some() { 23 } else { 7 };
+        // EOF at a record boundary is a valid remote half-close.
+        let first = if prefix.is_empty() {
+            &mut header[..1]
+        } else {
+            &mut prefix[..1]
+        };
+        if rr.read(first).await? == 0 {
+            return Ok(None);
+        }
+        if prefix.is_empty() {
+            rr.read_exact(&mut header[1..hlen]).await?;
+        } else {
+            rr.read_exact(&mut prefix[1..]).await?;
+            rr.read_exact(&mut header[..hlen]).await?;
+        }
+        let h = if let Some(cipher) = &mut self.cipher {
+            cipher.open_with(&mut header[..hlen], &prefix)?
+        } else {
+            &header[..hlen]
+        };
+        if h[0] != 4 {
+            return Err(invalid("invalid Snell record header"));
+        }
+        let pad = u16::from_be_bytes([h[3], h[4]]) as usize;
+        let n = u16::from_be_bytes([h[5], h[6]]) as usize;
+        if version == 6 && self.profile.is_none() && (pad != 0 || h[1..3] != [0, 0]) {
+            return Err(invalid("invalid unshaped Snell header"));
+        }
+        if version < 6 && (n > 16383 || pad > 16383 || (n == 0 && pad != 0)) {
+            return Err(invalid("invalid Snell frame length"));
+        }
+        let tag = if self.cipher.is_some() && n > 0 {
+            16
+        } else {
+            0
+        };
+        buf.resize(pad + n + tag, 0);
+        rr.read_exact(buf).await?;
+        if n == 0 {
+            return Ok(Some(&[]));
+        }
+        let (padding, body) = buf.split_at_mut(pad);
+        let Some(cipher) = &mut self.cipher else {
+            return Ok(Some(body));
+        };
+        if let Some(profile) = &self.profile {
+            profile.mix(seq, padding, body);
+            return Ok(Some(cipher.open_with(body, padding)?));
+        }
+        for i in (0..pad.min(body.len())).step_by(2) {
+            std::mem::swap(&mut padding[i], &mut body[i]);
+        }
+        Ok(Some(cipher.open(body)?))
+    }
+}
+
+// An idle connection owns both directional nonces and the shaping window.
+// The waiting reader evicts FIN/RST and unexpected records before checkout.
+struct Session {
+    wire: BoxStream,
+    enc: Records,
+    dec: Records,
+    window: usize,
+    limit: usize,
+    last_write: Instant,
+}
+type Checkout = oneshot::Sender<Session>;
+#[derive(Default)]
+pub(crate) struct Pool(Mutex<Vec<oneshot::Sender<Checkout>>>);
+impl Pool {
+    async fn take(&self) -> Option<Session> {
+        loop {
+            let idle = self.0.lock().unwrap().pop()?;
+            let (get, result) = oneshot::channel();
+            if idle.send(get).is_ok() {
+                if let Ok(session) = result.await {
+                    return Some(session);
+                }
+            }
+        }
+    }
+    fn put(&self, mut session: Session) {
+        let (request, checkout) = oneshot::channel::<Checkout>();
+        {
+            let mut idle = self.0.lock().unwrap();
+            idle.retain(|entry| !entry.is_closed());
+            if idle.len() >= 10 {
+                idle.remove(0);
+            }
+            idle.push(request);
+        }
+        tokio::spawn(async move {
+            let mut unexpected = [0];
+            tokio::select! {
+                biased;
+                _ = session.wire.read(&mut unexpected) => {}
+                _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                result = checkout => if let Ok(send) = result { let _ = send.send(session); }
+            }
+        });
+    }
+}
+
+pub async fn relay(
+    mut client: crate::observe::Metered,
+    connect: impl std::future::Future<Output = io::Result<BoxStream>>,
+    dst: SocketAddrV4,
+    hostname: Option<&str>,
+    node: &crate::config::Proxy,
+    udp: bool,
+    chained: bool,
+) -> io::Result<()> {
+    let profile = node.snell_profile.as_ref();
+    let version = node.version.ok_or(invalid("missing Snell version"))?;
+    let psk = node.psk.as_deref().ok_or(invalid("missing Snell psk"))?;
+    let raw = node.mode.as_deref() == Some("unsafe-raw");
+    let reuse = node.reuse && !udp && !chained;
+    let idle = if reuse {
+        node.snell_pool.take().await
+    } else {
+        None
+    };
+    let fresh = idle.is_none();
+    let (mut remote, mut enc, decoder, mut opening, mut window, mut limit, mut last) =
+        if let Some(s) = idle {
+            (
+                s.wire,
+                s.enc,
+                Some(s.dec),
+                Vec::new(),
+                s.window,
+                s.limit,
+                s.last_write,
+            )
+        } else {
+            let wire = tokio::time::timeout(Duration::from_secs(10), connect).await??;
+            let mut salt = [0; 16];
+            SystemRandom::new()
+                .fill(&mut salt)
+                .map_err(|_| invalid("random salt unavailable"))?;
+            let enc = Records::new(psk, &salt, profile.cloned(), raw)?;
+            let opening = if raw {
+                Vec::new()
+            } else if let Some(p) = profile {
+                p.salt_block(&salt)
+            } else {
+                salt.to_vec()
+            };
+            (wire, enc, None, opening, 0, 0, Instant::now())
+        };
+    let host = hostname
+        .map(str::to_owned)
+        .unwrap_or_else(|| dst.ip().to_string());
+    if host.len() > 255 {
+        return Err(invalid("Snell destination name too long"));
+    }
+    let mut req = vec![1, if udp { 6 } else { 5 }, 0];
+    if !udp {
+        req.push(host.len() as u8);
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&dst.port().to_be_bytes());
+    }
+    let mut extra = [0];
+    SystemRandom::new()
+        .fill(&mut extra)
+        .map_err(|_| invalid("random padding unavailable"))?;
+    let pad = if version == 6 || !fresh {
+        0
+    } else {
+        256 + usize::from(extra[0])
+    };
+    // The CONNECT request and early client data may share a Snell record. The
+    // bounded wait also lets server-first protocols send their greeting promptly.
+    if version < 6 && !udp {
+        let header_len = req.len();
+        req.resize(1460 - 55 - pad, 0);
+        let n = match tokio::time::timeout(
+            Duration::from_millis(2),
+            client.read(&mut req[header_len..]),
+        )
+        .await
+        {
+            Ok(result) => result?,
+            Err(_) => 0,
+        };
+        req.truncate(header_len + n);
+    }
+    if fresh {
+        limit = 1460 - 55 - pad;
+    }
+    if let Some(p) = profile {
+        p.chunk(enc.seq, &mut window, last.elapsed());
+    }
+    last = Instant::now();
+    enc.encode(&req, pad, &mut opening)?;
+    remote.write_all(&opening).await?;
+    remote.flush().await?;
+    let (mut ra, mut wa) = client.split();
+    let (mut rr, mut wr) = tokio::io::split(remote);
+    let (ready, ack) = tokio::sync::oneshot::channel();
+    let upload = async {
+        if udp {
+            tokio::time::timeout(Duration::from_secs(10), ack)
+                .await?
+                .map_err(|_| invalid("Snell UDP handshake closed"))?;
+        }
+        let mut buf = vec![0; if version == 6 { 65535 } else { 16383 }];
+        let mut wire = Vec::new();
+        loop {
+            limit = if let Some(profile) = profile {
+                profile.chunk(enc.seq, &mut window, last.elapsed())
+            } else if version == 6 {
+                65535
+            } else if last.elapsed() >= Duration::from_secs(31) {
+                1421
+            } else {
+                (limit + 1421).min(16383)
+            };
+            let n = if udp {
+                let len = usize::from(ra.read_u16().await?);
+                if len == 0 || len > buf.len() {
+                    return Err(invalid("invalid Snell datagram length"));
+                }
+                ra.read_exact(&mut buf[..len]).await?;
+                len
+            } else {
+                ra.read(&mut buf[..limit]).await?
+            };
+            last = Instant::now();
+            wire.clear();
+            enc.encode(&buf[..n], 0, &mut wire)?;
+            wr.write_all(&wire).await?;
+            if n == 0 {
+                break;
+            }
+        }
+        if !reuse {
+            wr.shutdown().await?;
+        }
+        Ok::<(), io::Error>(())
+    };
+    let download = async {
+        let mut dec = if let Some(dec) = decoder {
+            dec
+        } else {
+            let mut peer_salt = [0; 16];
+            if let Some(p) = profile {
+                let mut block = vec![0; p.salt_len];
+                rr.read_exact(&mut block).await?;
+                peer_salt = p.salt(&block);
+            } else if !raw {
+                rr.read_exact(&mut peer_salt).await?;
+            }
+            Records::new(psk, &peer_salt, profile.cloned(), raw)?
+        };
+        let mut first = true;
+        let mut ready = Some(ready);
+        let mut buf = Vec::new();
+        loop {
+            let Some(data) = dec.read(&mut rr, &mut buf, version).await? else {
+                if first {
+                    return Err(invalid("missing Snell response"));
+                }
+                wa.shutdown().await?;
+                return Ok::<_, io::Error>(None);
+            };
+            if data.is_empty() && !first {
+                break;
+            }
+            if first && data.first() != Some(&0) {
+                return Err(invalid("Snell connect refused"));
+            }
+            if let Some(ready) = ready.take() {
+                let _ = ready.send(());
+            }
+            let payload = &data[usize::from(first)..];
+            if udp && !payload.is_empty() {
+                wa.write_u16(payload.len() as u16).await?;
+            }
+            wa.write_all(payload).await?;
+            first = false;
+        }
+        wa.shutdown().await?;
+        Ok(Some(dec))
+    };
+    let (_, decoder) = tokio::try_join!(upload, download)?;
+    if reuse {
+        if let Some(dec) = decoder {
+            node.snell_pool.put(Session {
+                wire: rr.unsplit(wr),
+                enc,
+                dec,
+                window,
+                limit,
+                last_write: last,
+            });
+        }
+    }
+    Ok(())
+}

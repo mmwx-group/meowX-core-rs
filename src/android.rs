@@ -1,0 +1,501 @@
+use crate::{
+    config::{invalid, Config},
+    nat::Nat,
+    relay::{relay, Network},
+};
+use jni::{
+    objects::{GlobalRef, JByteArray, JClass, JIntArray, JObject, JValue},
+    sys::{jboolean, jint, jlong},
+    JNIEnv, JavaVM,
+};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddr},
+    os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+    sync::Arc,
+    thread,
+    time::{Duration, Instant},
+};
+use tokio::{io::unix::AsyncFd, net::TcpListener, sync::oneshot, task::JoinSet};
+
+#[derive(Clone)]
+pub(crate) struct Platform {
+    generation: tokio::sync::watch::Sender<u64>,
+    vm: Arc<JavaVM>,
+    owner: GlobalRef,
+    local: Ipv4Addr,
+    has_overlays: Arc<std::sync::atomic::AtomicBool>,
+    overlays: Arc<
+        std::sync::Mutex<std::collections::HashMap<crate::nat::Flow, (String, Option<Instant>)>>,
+    >,
+}
+static CURRENT: std::sync::Mutex<Option<Arc<Platform>>> = std::sync::Mutex::new(None);
+pub(crate) fn underlying() -> Option<Arc<Platform>> {
+    CURRENT.lock().unwrap().clone()
+}
+struct OverlayRegistration(Arc<Platform>, crate::nat::Flow);
+impl Drop for OverlayRegistration {
+    fn drop(&mut self) {
+        if let Some(entry) = self.0.overlays.lock().unwrap().get_mut(&self.1) {
+            // FIN/RST retransmissions still belong to the same peer.
+            entry.1 = Some(Instant::now() + Duration::from_secs(120));
+        }
+    }
+}
+pub(crate) fn bind_overlay6(fd:RawFd, dst:std::net::Ipv6Addr)->io::Result<()>{
+    let p=underlying().ok_or(invalid("no active overlay VPN"))?;
+    let mut env=p.vm.attach_current_thread_as_daemon().map_err(io::Error::other)?;
+    let bound=env.with_local_frame(8,|env|->jni::errors::Result<bool>{
+        let local=env.byte_array_from_slice(&crate::wireguard::LOCAL6.octets())?;
+        let dest=env.byte_array_from_slice(&dst.octets())?;
+        env.call_method(p.owner.as_obj(),"bindOverlaySocket","(I[B[B)Z",&[JValue::Int(fd),JValue::Object(&local),JValue::Object(&dest)])?.z()
+    });
+    if env.exception_check().unwrap_or(false){let _=env.exception_clear();}
+    match bound{Ok(true)=>Ok(()),_=>Err(invalid("cannot bind to this IPv6 VPN route"))}
+}
+pub(crate) async fn overlay(
+    name: &str,
+    dst: std::net::SocketAddrV4,
+) -> io::Result<(crate::transport::BoxStream, Box<dyn Send + Sync>)> {
+    let p = underlying().ok_or(invalid("no active overlay VPN"))?;
+    let ip = *dst.ip();
+    if ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || ip.is_broadcast()
+        || ip == p.local
+        || ip == Ipv4Addr::from(u32::from(p.local) ^ 3)
+    {
+        return Err(invalid("invalid overlay destination"));
+    }
+    let socket = tokio::net::TcpSocket::new_v4()?;
+    {
+        let mut env =
+            p.vm.attach_current_thread_as_daemon()
+                .map_err(io::Error::other)?;
+        let bound = env
+            .call_method(
+                p.owner.as_obj(),
+                "bindOverlaySocket",
+                "(III)Z",
+                &[
+                    JValue::Int(socket.as_raw_fd()),
+                    JValue::Int(u32::from(p.local) as i32),
+                    JValue::Int(u32::from(ip) as i32),
+                ],
+            )
+            .and_then(|v| v.z());
+        if !matches!(bound, Ok(true)) {
+            if env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            return Err(invalid("cannot bind dialer to this VPN network"));
+        }
+    }
+    socket.bind((p.local, 0).into())?;
+    let SocketAddr::V4(src) = socket.local_addr()? else {
+        return Err(invalid("IPv4 VPN required"));
+    };
+    let flow = crate::nat::Flow { src, dst };
+    {
+        let mut m = p.overlays.lock().unwrap();
+        m.retain(|_, v| v.1.is_none_or(|deadline| deadline > Instant::now()));
+        if m.len() >= 8192 || m.contains_key(&flow) {
+            return Err(invalid("overlay connection table busy"));
+        }
+        m.insert(flow, (name.to_owned(), None));
+        p.has_overlays
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    let registration = OverlayRegistration(p, flow);
+    let stream = socket.connect(dst.into()).await?;
+    stream.set_nodelay(true)?;
+    Ok((Box::new(stream), Box::new(registration)))
+}
+impl Network for Platform {
+    fn network_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.generation.subscribe())
+    }
+    fn overlay_for(&self, flow: crate::nat::Flow) -> Option<String> {
+        if !self.has_overlays.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.overlays
+            .lock()
+            .unwrap()
+            .get(&flow)
+            .filter(|e| e.1.is_none_or(|t| t > Instant::now()))
+            .map(|e| e.0.clone())
+    }
+    async fn resolve6(&self, host:&str)->io::Result<Vec<std::net::Ipv6Addr>>{
+        let me=self.clone();let host=host.to_owned();
+        tokio::task::spawn_blocking(move||{
+            let mut env=me.vm.attach_current_thread_as_daemon().map_err(io::Error::other)?;
+            let result=env.with_local_frame(8,|env|->jni::errors::Result<_>{
+                let name=env.new_string(host)?;
+                let array=env.call_method(me.owner.as_obj(),"resolve6","(Ljava/lang/String;)[B",&[JValue::Object(&name)])?.l()?;
+                env.convert_byte_array(JByteArray::from(array))
+            });
+            if result.is_err() && env.exception_check().unwrap_or(false){let _=env.exception_clear();}
+            let raw=result.map_err(io::Error::other)?;
+            Ok(raw.chunks_exact(16).map(|b|std::net::Ipv6Addr::from(<[u8;16]>::try_from(b).unwrap())).collect())
+        }).await?
+    }
+    async fn resolve(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+        let platform = self.clone();
+        let host = host.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let mut env = platform
+                .vm
+                .attach_current_thread_as_daemon()
+                .map_err(io::Error::other)?;
+            let result = env.with_local_frame(8, |env| -> jni::errors::Result<Vec<Ipv4Addr>> {
+                let name = env.new_string(host)?;
+                let value = env
+                    .call_method(
+                        platform.owner.as_obj(),
+                        "resolve4",
+                        "(Ljava/lang/String;)[I",
+                        &[JValue::Object(&name)],
+                    )?
+                    .l()?;
+                let array = JIntArray::from(value);
+                let mut packed = vec![0; env.get_array_length(&array)? as usize];
+                env.get_int_array_region(&array, 0, &mut packed)?;
+                Ok(packed
+                    .into_iter()
+                    .map(|ip| Ipv4Addr::from(ip as u32))
+                    .collect())
+            });
+            if result.is_err() && env.exception_check().unwrap_or(false) {
+                let _ = env.exception_clear();
+            }
+            result.map_err(io::Error::other)
+        })
+        .await?
+    }
+
+    fn protect(&self, fd: RawFd) -> io::Result<()> {
+        let mut env = self
+            .vm
+            .attach_current_thread_as_daemon()
+            .map_err(io::Error::other)?;
+        let result = env
+            .call_method(
+                self.owner.as_obj(),
+                "protectSocket",
+                "(I)Z",
+                &[JValue::Int(fd)],
+            )
+            .and_then(|v| v.z());
+        match result {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(io::Error::other("VpnService rejected socket protection")),
+            Err(e) => {
+                if env.exception_check().unwrap_or(false) {
+                    let _ = env.exception_clear();
+                }
+                Err(io::Error::other(format!(
+                    "outbound socket network binding: {e}"
+                )))
+            }
+        }
+    }
+}
+struct Session {
+    live_handover: Option<tokio::sync::watch::Sender<u64>>,
+    stop: oneshot::Sender<()>,
+    worker: thread::JoinHandle<()>,
+}
+fn syscall(mut f: impl FnMut() -> isize) -> io::Result<usize> {
+    loop {
+        let n = f();
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::Interrupted {
+            return Err(e);
+        }
+    }
+}
+async fn write_packet(tun: &AsyncFd<OwnedFd>, packet: &[u8]) -> io::Result<()> {
+    let write = || {
+        syscall(|| unsafe { libc::write(tun.as_raw_fd(), packet.as_ptr().cast(), packet.len()) })
+    };
+    let n = match write() {
+        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+            tun.async_io(tokio::io::Interest::WRITABLE, |_| write())
+                .await?
+        }
+        v => v?,
+    };
+    if n == packet.len() {
+        Ok(())
+    } else {
+        Err(io::Error::other("short TUN write"))
+    }
+}
+async fn run(
+    tun: AsyncFd<OwnedFd>,
+    listener: TcpListener,
+    nat: Nat,
+    local: Ipv4Addr,
+    mtu: usize,
+    config: Arc<Config>,
+    platform: Arc<Platform>,
+) -> io::Result<()> {
+    let (mut wg, mut wg_replies) = crate::wireguard::Hub::new();
+    for (index, node) in config.proxies.iter().enumerate() {
+        if node.tailscale.is_some() {
+            wg.start(index, local, &config, &platform);
+        }
+    }
+    let mut changes = platform.generation.subscribe();
+    let mut bindings = (listener, nat);
+    loop {
+        let (listener, nat) = bindings;
+        tokio::select! {
+            biased;
+            _ = changes.changed() => {}
+            result = run_network(&tun, listener, nat, local, mtu, &config, &platform, &mut wg, &mut wg_replies) => return result,
+        }
+        // TCP proxies, DNS requests and ordinary UDP sockets bound to the old
+        // transport have their original reset semantics. Mesh peers outlive them.
+        crate::xhttp::invalidate();
+        let listener = TcpListener::bind((local, 0)).await?;
+        let nat = Nat::new(local, listener.local_addr()?.port());
+        bindings = (listener, nat);
+    }
+}
+
+async fn run_network(
+    tun: &AsyncFd<OwnedFd>,
+    listener: TcpListener,
+    mut nat: Nat,
+    local: Ipv4Addr,
+    mtu: usize,
+    config: &Arc<Config>,
+    platform: &Arc<Platform>,
+    wg: &mut crate::wireguard::Hub,
+    wg_replies: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
+) -> io::Result<()> {
+    let (mut udp, mut replies) = crate::udp::Hub::new(mtu);
+    let mut fragments6 = crate::ipv6_packets::Decoder::default();
+    let mut fragments = crate::ipv4_fragments::Reassembly::default();
+    let mut tasks = JoinSet::new();
+    let dns_jobs = Arc::new(tokio::sync::Semaphore::new(64));
+    let mut dns_tasks = JoinSet::new();
+    let (dns_tx, mut dns_rx) = tokio::sync::mpsc::channel(64);
+    let mut buf = vec![0u8; 65535];
+    let (v6_tx,v6_input) = tokio::sync::mpsc::channel(128);
+    let (v6_reply,mut v6_output) = tokio::sync::mpsc::channel(128);
+    let v6 = crate::ip_stack::run(v6_input,v6_reply,config.clone(),platform.clone(),mtu);
+    tokio::pin!(v6);
+    let mut sweep = Instant::now();
+    loop {
+        tokio::select! {
+            ready=tun.readable()=>{
+                let mut guard=ready?;
+                let now=Instant::now();
+                if now>=sweep{nat.sweep(now);fragments.sweep(now);sweep=now+Duration::from_secs(30);}
+                for _ in 0..64{
+                    let bytes=match guard.try_io(|io|syscall(||unsafe{libc::read(io.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len())})){
+                        Ok(r)=>r?,Err(_)=>break
+                    };
+                    if bytes==0{return Ok(())}
+                    if buf[0] >> 4 == 6 { let Some(packet)=fragments6.accept(buf[..bytes].to_vec(),now) else {continue}; if !wg.accept(&packet,local,config,platform){let _ = v6_tx.try_send(packet); } continue; }
+                    let Some(packet)=fragments.accept(&buf[..bytes],local,now) else {continue};
+                    if wg.accept(&packet,local,config,platform){continue;}
+                    if let Some((flow,data))=crate::udp::parse(&packet,local){if config.local_dns(flow.dst).is_some() && crate::control::config().is_some(){
+                            if let Ok(slot)=dns_jobs.clone().try_acquire_owned(){let (cfg,net,tx,q)=(config.clone(),platform.clone(),dns_tx.clone(),data.to_vec());
+                            dns_tasks.spawn(async move{let _slot=slot;if let Ok(a)=crate::dns::lookup(&cfg,&q,net.as_ref()).await {if let Some(packet)=crate::udp::response(flow,&a,mtu){let _=tx.send(packet).await;}}});}
+                        }else{udp.send(flow,data,config,platform.clone());}continue;}
+                    if let Some(n)=nat.rewrite(&mut buf[..bytes],now){write_packet(tun,&buf[..n]).await?;}
+                }
+            },
+            result=&mut v6=>return result,
+            Some(packet)=v6_output.recv()=>write_packet(tun,&packet).await?,
+            Some(packet)=dns_rx.recv()=>{write_packet(tun,&packet).await?;},
+            _=dns_tasks.join_next(),if !dns_tasks.is_empty()=>{},
+            Some(packet)=wg_replies.recv()=>{write_packet(tun,&packet).await?;},
+            Some(packet)=replies.recv()=>{write_packet(tun,&packet).await?;},
+            accepted=listener.accept()=>{
+                let (client,addr)=accepted?;
+                if let SocketAddr::V4(remote)=addr{
+                    if tasks.len()<192{
+                        if let Some(flow)=nat.accept(remote){
+                            let (cfg,p)=(config.clone(),platform.clone());
+                            tasks.spawn(async move{
+                                let _=client.set_nodelay(true);
+                                let _=relay(client,flow,&cfg,p.as_ref()).await;
+                                remote.port()
+                            });
+                        }
+                    }
+                }
+            },
+            Some(done)=tasks.join_next(), if !tasks.is_empty()=>{if let Ok(port)=done{nat.release(port);}}
+        }
+    }
+}
+fn start(
+    env: &mut JNIEnv,
+    owner: JObject,
+    fd: jint,
+    yaml: JByteArray,
+    local: jint,
+    mtu: jint,
+    network_handover: bool,
+) -> io::Result<Session> {
+    let ip = Ipv4Addr::from(local as u32);
+    if !(1280..=65535).contains(&mtu) || !matches!(local & 3, 1 | 2) {
+        return Err(invalid("invalid MTU or /30 address"));
+    }
+    let mut cfg = Config::parse(&env.convert_byte_array(yaml).map_err(io::Error::other)?)?;
+    for proxy in &mut cfg.proxies {
+        if let Some(node) = proxy.tailscale.as_mut() {
+            node.network_handover = network_handover;
+            node.identity = env
+                .with_local_frame(8, |env| -> jni::errors::Result<_> {
+                    let id = env.new_string(&node.storage_id)?;
+                    let data = [
+                        node.identity.machine.to_bytes(),
+                        node.identity.node.to_bytes(),
+                        node.identity.disco.to_bytes(),
+                    ]
+                    .concat();
+                    let bytes = env.byte_array_from_slice(&data)?;
+                    let result = env
+                        .call_method(
+                            &owner,
+                            "meshIdentity",
+                            "(Ljava/lang/String;[B)[B",
+                            &[JValue::Object(&id), JValue::Object(&bytes)],
+                        )?
+                        .l()?;
+                    env.convert_byte_array(JByteArray::from(result))
+                })
+                .map_err(|_| invalid("Tailscale identity storage unavailable"))
+                .and_then(|buf| {
+                    let bytes: [u8; 96] = buf
+                        .try_into()
+                        .map_err(|_| invalid("invalid stored identity"))?;
+                    let part = |i: usize| {
+                        meow_ts_control::StaticSecret::from(
+                            <[u8; 32]>::try_from(&bytes[i..i + 32]).unwrap(),
+                        )
+                    };
+                    Ok(meow_ts_control::Identity {
+                        machine: part(0),
+                        node: part(32),
+                        disco: part(64),
+                    })
+                })?;
+        }
+    }
+    let has_mesh = cfg.proxies.iter().any(|proxy| proxy.tailscale.is_some());
+    let cfg = Arc::new(cfg);
+    let (generation, _) = tokio::sync::watch::channel(0);
+    let live_handover = has_mesh.then(|| generation.clone());
+    let p = Arc::new(Platform {
+        generation,
+        local: ip,
+        has_overlays: Default::default(),
+        overlays: Default::default(),
+        vm: Arc::new(env.get_java_vm().map_err(io::Error::other)?),
+        owner: env.new_global_ref(owner).map_err(io::Error::other)?,
+    });
+    let raw = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if raw < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let owned = unsafe { OwnedFd::from_raw_fd(raw) };
+    let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let listener = std::net::TcpListener::bind((ip, 0))?;
+    listener.set_nonblocking(true)?;
+    let nat = Nat::new(ip, listener.local_addr()?.port());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let guard = runtime.enter();
+    // SAFETY: OwnedFd exclusively owns the duplicated descriptor until deregistration.
+    let tun = unsafe { AsyncFd::register(owned) }?;
+    let listener = TcpListener::from_std(listener)?;
+    drop(guard);
+    let (stop, rx) = oneshot::channel();
+    let current_platform = p.clone();
+    let worker = thread::Builder::new().name("meow-rust-tun".into()).spawn(move || {
+        let result = runtime.block_on(async {
+            tokio::select! {
+                biased;
+                _ = rx => None,
+                result = run(tun, listener, nat, ip, mtu as usize, cfg, p.clone()) => Some(result),
+            }
+        });
+        if let Some(result) = result {
+            let reason = match result {
+                Ok(()) => "TUN packet stream ended".to_owned(),
+                Err(error) => error.to_string(),
+            };
+            if let Ok(mut env) = p.vm.attach_current_thread() {
+                if let Ok(message) = env.new_string(reason) {
+                    let _ = env.call_method(p.owner.as_obj(), "workerExited", "(Ljava/lang/String;)V",
+                        &[JValue::Object(&message)]);
+                }
+            }
+        }
+        runtime.shutdown_timeout(Duration::from_millis(100));
+    })?;
+    *CURRENT.lock().unwrap() = Some(current_platform);
+    crate::control::started();
+    Ok(Session { stop, worker, live_handover })
+}
+#[no_mangle]
+pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_start(
+    mut env: JNIEnv,
+    owner: JObject,
+    fd: jint,
+    yaml: JByteArray,
+    local: jint,
+    mtu: jint,
+    network_handover: jboolean,
+) -> jlong {
+    match start(&mut env, owner, fd, yaml, local, mtu, network_handover != 0) {
+        Ok(s) => Box::into_raw(Box::new(s)) as jlong,
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", e.to_string());
+            0
+        }
+    }
+}
+#[no_mangle]
+pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_rebind(
+    _: JNIEnv, _: JClass, handle: jlong,
+) -> jboolean {
+    // RustTunnel serializes rebind and close on the Java handle.
+    let Some(s) = (unsafe { (handle as *const Session).as_ref() }) else { return 0; };
+    if s.worker.is_finished() { return 0; }
+    if let Some(generation) = &s.live_handover {
+        generation.send_modify(|n| *n = n.wrapping_add(1));
+        return 1;
+    }
+    0
+}
+#[no_mangle]
+pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_stop(
+    _: JNIEnv,
+    _: JClass,
+    handle: jlong,
+) {
+    if handle != 0 {
+        let s = unsafe { Box::from_raw(handle as *mut Session) };
+        let _ = s.stop.send(());
+        let _ = s.worker.join();
+        CURRENT.lock().unwrap().take();
+        crate::control::stopped();
+    }
+}

@@ -1,0 +1,366 @@
+//! Opt-in against the local interoperability fixture (fixed documentation-prefix destination).
+use crate::{
+    config::Config,
+    nat::Flow,
+    relay::{relay, Network},
+};
+use std::{
+    io,
+    net::{Ipv4Addr, SocketAddrV4},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+#[derive(Clone, Copy)]
+struct Loopback;
+impl Network for Loopback {
+    fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+        Ok(())
+    }
+    async fn resolve(&self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
+        Err(io::Error::other("loopback fixtures use literal endpoints"))
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires local reference listeners"]
+async fn local_reference_interop() -> io::Result<()> {
+    for path in std::env::split_paths(
+        &std::env::var_os("MEOW_TEST_PROFILES")
+            .ok_or(io::Error::other("set MEOW_TEST_PROFILES"))?,
+    ) {
+        let cfg = std::sync::Arc::new(Config::parse(&std::fs::read(&path)?)?);
+        let name = path.file_stem().unwrap().to_string_lossy();
+        if cfg.proxies.iter().any(|p| {
+            matches!(
+                p.kind,
+                crate::config::Kind::Wireguard | crate::config::Kind::Tailscale
+            )
+        }) {
+            let net = std::sync::Arc::new(Loopback);
+            let (mut hub, mut returned) = crate::wireguard::Hub::new();
+            let app: SocketAddrV4 = "198.51.100.1:50100".parse().unwrap();
+            let target: SocketAddrV4 = "192.0.2.17:19081".parse().unwrap();
+            for n in [
+                1,
+                17,
+                if cfg
+                    .proxies
+                    .iter()
+                    .any(|p| p.kind == crate::config::Kind::Tailscale)
+                {
+                    1201
+                } else {
+                    1311
+                },
+            ] {
+                let payload = vec![0x5a; n];
+                let packet = crate::udp::response(
+                    Flow {
+                        src: target,
+                        dst: app,
+                    },
+                    &payload,
+                    1500,
+                )
+                .unwrap();
+                assert!(hub.accept(&packet, *app.ip(), &cfg, &net));
+                let result = tokio::time::timeout(Duration::from_secs(8), returned.recv())
+                    .await?
+                    .ok_or(io::Error::other("WG worker closed"))?;
+                let (flow, actual) = crate::udp::parse(&result, *target.ip())
+                    .ok_or(io::Error::other("invalid WG reply"))?;
+                assert_eq!(
+                    flow,
+                    Flow {
+                        src: target,
+                        dst: app
+                    }
+                );
+                assert_eq!(actual, payload);
+            }
+            println!("PASS {name} real UDP echo");
+            continue;
+        }
+        for (op, size) in [(0u8, 0usize), (2, 2 << 20), (1, 2 << 20), (0, 0)] {
+            let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+            let mut app = TcpStream::connect(listener.local_addr()?).await?;
+            let incoming = listener.accept().await?.0;
+            let flow = Flow {
+                src: "198.51.100.1:51234".parse().unwrap(),
+                dst: SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 17), 19081),
+            };
+            let exercise = async move {
+                app.write_u8(op).await?;
+                app.write_u32(size as u32).await?;
+                match op {
+                    0 => assert_eq!(app.read_u8().await?, 42),
+                    1 => {
+                        let bytes = vec![17; size];
+                        app.write_all(&bytes).await?;
+                        assert_eq!(app.read_u64().await?, crc(&bytes));
+                    }
+                    _ => {
+                        let mut bytes = vec![0; size];
+                        app.read_exact(&mut bytes).await?;
+                        assert_eq!(app.read_u64().await?, crc(&bytes));
+                    }
+                }
+                drop(app);
+                Ok::<_, io::Error>(())
+            };
+            tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::try_join!(relay(incoming, flow, &cfg, &Loopback), exercise)?;
+                Ok::<_, io::Error>(())
+            })
+            .await
+            .map_err(|_| io::Error::other(format!("{name} op={op} timeout")))??;
+        }
+        println!("PASS {name}");
+    }
+    Ok(())
+}
+fn crc(data: &[u8]) -> u64 {
+    let mut crc = u32::MAX;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ ((0u32.wrapping_sub(crc & 1)) & 0xedb88320);
+        }
+    }
+    u64::from(!crc)
+}
+
+#[tokio::test]
+#[ignore = "requires independent UDP relay listeners and an echo server"]
+async fn udp_reference_interop() -> io::Result<()> {
+    use std::sync::Arc;
+    let profiles =
+        std::env::var_os("MEOW_TEST_PROFILES").ok_or(io::Error::other("missing profiles"))?;
+    let dst: SocketAddrV4 = std::env::var("MEOW_TEST_UDP_TARGET")
+        .map_err(io::Error::other)?
+        .parse()
+        .map_err(io::Error::other)?;
+    let src: SocketAddrV4 = "198.51.100.1:50281".parse().unwrap();
+    let other = std::env::var("MEOW_TEST_UDP_SECOND")
+        .ok()
+        .map(|s| s.parse::<SocketAddrV4>())
+        .transpose()
+        .map_err(io::Error::other)?
+        .unwrap_or(dst);
+    // Split DNS fixture. Only the remote resolver can reach the echo endpoint.
+    let fake = if std::env::var_os("MEOW_TEST_UDP_FAKE").is_some() {
+        crate::fake_ip::configure(
+            &serde_json::json!({"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16"}),
+        )?;
+        Some(
+            crate::fake_ip::map("localhost", "192.0.2.9".parse().unwrap(), 120)?
+                .ok_or(io::Error::other("no fake address"))?,
+        )
+    } else {
+        None
+    };
+    let dst = SocketAddrV4::new(fake.unwrap_or(*dst.ip()), dst.port());
+    let other = SocketAddrV4::new(fake.unwrap_or(*other.ip()), other.port());
+    let mut failures = Vec::new();
+    for path in std::env::split_paths(&profiles) {
+        let cfg = Arc::new(Config::parse(&std::fs::read(&path)?)?);
+        let (mut hub, mut replies) = crate::udp::Hub::new(1500);
+        let mut expected = Vec::new();
+        let mut fragments = crate::ipv4_fragments::Reassembly::default();
+        for (index, len) in [16, 31, 257, 1101, 3231].into_iter().enumerate() {
+            let address = if index % 2 == 0 { dst } else { other };
+            let mut data = vec![index as u8; len];
+            data[..5].copy_from_slice(b"MXUDP");
+            hub.send(Flow { src, dst: address }, &data, &cfg, Arc::new(Loopback));
+            expected.push((address, data));
+        }
+        let wait_hop = std::env::var_os("MEOW_TEST_UDP_HOP").is_some();
+        let result =
+            tokio::time::timeout(Duration::from_secs(if wait_hop { 12 } else { 4 }), async {
+                if wait_hop {
+                    tokio::time::sleep(Duration::from_secs(6)).await;
+                    let probe = b"MXUDP-after-hop".to_vec();
+                    hub.send(Flow { src, dst }, &probe, &cfg, Arc::new(Loopback));
+                    expected.push((dst, probe));
+                }
+                while !expected.is_empty() {
+                    let packet = replies
+                        .recv()
+                        .await
+                        .ok_or(io::Error::other("relay closed"))?;
+                    let addr = Ipv4Addr::new(packet[12], packet[13], packet[14], packet[15]);
+                    let Some(packet) = fragments.accept(&packet, addr, std::time::Instant::now())
+                    else {
+                        continue;
+                    };
+                    let (flow, data) = crate::udp::parse(&packet, addr)
+                        .ok_or(io::Error::other("invalid reply"))?;
+                    if flow.dst != src {
+                        return Err(io::Error::other("wrong reply address"));
+                    }
+                    let i = expected
+                        .iter()
+                        .position(|(address, p)| *address == flow.src && p == data)
+                        .ok_or(io::Error::other("unexpected datagram"))?;
+                    expected.swap_remove(i);
+                }
+                Ok::<_, io::Error>(())
+            })
+            .await;
+        let name = path.file_stem().unwrap().to_string_lossy();
+        if !matches!(result, Ok(Ok(()))) {
+            failures.push(format!("{name} ({result:?}, {} missing)", expected.len()));
+        } else {
+            println!("PASS {name} five datagrams");
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(failures.join(", ")))
+    }
+}
+
+/// Host-side gateway for the same HTTP CONNECT workload used with Swift's mmprobe.
+/// Accept only the local fixture and its fixed documentation-prefix target.
+#[tokio::test]
+#[ignore = "requires a local benchmark driver"]
+async fn host_benchmark_gateway() -> io::Result<()> {
+    use std::sync::Arc;
+    let config = Arc::new(Config::parse(&std::fs::read(
+        std::env::var_os("MEOW_TEST_PROFILES").ok_or(io::Error::other("missing test profile"))?,
+    )?)?);
+    let destination: SocketAddrV4 = std::env::var("MEOW_TEST_TARGET")
+        .unwrap_or_else(|_| "192.0.2.17:19081".into())
+        .parse()
+        .map_err(io::Error::other)?;
+    let local = TcpListener::bind((Ipv4Addr::LOCALHOST, 31530)).await?;
+    println!("gateway ready");
+    loop {
+        let (mut client, peer) = local.accept().await?;
+        let cfg = config.clone();
+        tokio::spawn(async move {
+            let header = format!("CONNECT {destination} HTTP/1.1\r\nHost: {destination}\r\n\r\n");
+            let header = header.as_bytes();
+            let mut got = vec![0; header.len()];
+            if client.read_exact(&mut got).await.is_err() || got != header {
+                return;
+            }
+            if client.write_all(b"HTTP/1.1 200 OK\r\n\r\n").await.is_err() {
+                return;
+            }
+            let flow = Flow {
+                src: SocketAddrV4::new(Ipv4Addr::LOCALHOST, peer.port()),
+                dst: destination,
+            };
+            let _ = relay(client, flow, &cfg, &Loopback).await;
+        });
+    }
+}
+
+#[tokio::test]
+async fn tun_tcp_keeps_fake_ip_name_on_the_wire() -> io::Result<()> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    crate::fake_ip::configure(&serde_json::json!({"enhanced-mode":"fake-ip"}))?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = crate::fake_ip::configure(&serde_json::Value::Null);
+        }
+    }
+    let _reset = Reset;
+    let fake = crate::fake_ip::map("target.invalid", Ipv4Addr::new(192, 0, 2, 8), 60)?.unwrap();
+    let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let config = serde_json::json!({"proxies":[{"type":"http","name":"front","server":"127.0.0.1","port":proxy.local_addr()?.port()}],"rules":["MATCH,front"]});
+    let cfg = std::sync::Arc::new(Config::parse(&serde_json::to_vec(&config)?)?);
+    let entry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut app = TcpStream::connect(entry.local_addr()?).await?;
+    let (incoming, _) = entry.accept().await?;
+    let flow = Flow {
+        src: "198.51.100.1:52333".parse().unwrap(),
+        dst: SocketAddrV4::new(fake, 8443),
+    };
+    let server = async {
+        let (socket, _) = proxy.accept().await?;
+        let mut reader = BufReader::new(socket);
+        let mut line = String::new();
+        reader.read_line(&mut line).await?;
+        assert_eq!(line, "CONNECT target.invalid:8443 HTTP/1.1\r\n");
+        loop {
+            line.clear();
+            if reader.read_line(&mut line).await? == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        reader
+            .get_mut()
+            .write_all(b"HTTP/1.1 200 OK\r\n\r\nx")
+            .await?;
+        Ok::<_, io::Error>(())
+    };
+    let client = async {
+        assert_eq!(app.read_u8().await?, b'x');
+        drop(app);
+        Ok::<_, io::Error>(())
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        tokio::try_join!(server, client, relay(incoming, flow, &cfg, &Loopback))
+    })
+    .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn direct_fake_ips_share_one_udp_port_and_restore_per_peer_source() -> io::Result<()> {
+    use std::sync::Arc;
+    // The fake-IP cache and running test services are shared by this crate's integration tests.
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let dns = serde_json::json!({"enhanced-mode":"fake-ip","fake-ip-range":"198.18.0.1/16"});
+    crate::fake_ip::configure(&dns)?;
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = crate::fake_ip::configure(&serde_json::Value::Null);
+        }
+    }
+    let _reset = Reset;
+    let cfg = Arc::new(Config::parse(b"rules: ['MATCH,DIRECT']")?);
+    let (mut hub, mut replies) = crate::udp::Hub::new(1500);
+    let src: SocketAddrV4 = "198.51.100.1:50321".parse().unwrap();
+    let mut shared_port = None;
+    let mut sockets = Vec::new();
+    for (index, name) in ["first.test", "second.test"].iter().enumerate() {
+        let echo = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let fake = crate::fake_ip::map(name, Ipv4Addr::LOCALHOST, 60)?.unwrap();
+        let dest = SocketAddrV4::new(fake, echo.local_addr()?.port());
+        let payload = [index as u8; 9];
+        hub.send(Flow { src, dst: dest }, &payload, &cfg, Arc::new(Loopback));
+        let mut buf = [0; 12];
+        let (n, peer) =
+            tokio::time::timeout(Duration::from_secs(2), echo.recv_from(&mut buf)).await??;
+        assert_eq!(&buf[..n], payload);
+        assert_eq!(*shared_port.get_or_insert(peer), peer);
+        sockets.push((echo, dest, payload));
+    }
+    for (echo, dest, payload) in sockets.into_iter().rev() {
+        echo.send_to(&payload, shared_port.unwrap()).await?;
+        let frame = tokio::time::timeout(Duration::from_secs(2), replies.recv())
+            .await?
+            .unwrap();
+        let (flow, data) = crate::udp::parse(&frame, *dest.ip()).unwrap();
+        assert_eq!(
+            flow,
+            Flow {
+                src: dest,
+                dst: src
+            }
+        );
+        assert_eq!(data, payload);
+    }
+    Ok(())
+}

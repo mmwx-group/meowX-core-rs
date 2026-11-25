@@ -1,0 +1,634 @@
+use crate::{
+    config::{invalid, Config, Proxy, Target},
+    ruleset::{self, Set},
+};
+use serde_json::{json, Value as V};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, LazyLock, Mutex, RwLock, Weak},
+    time::{Duration, SystemTime},
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Rule,
+    Proxy,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Load {
+    Cached,
+    Missing,
+    Due,
+    Force,
+}
+enum Contents {
+    Rule(Set),
+    Proxy(crate::provider_nodes::Nodes),
+}
+struct Loaded {
+    data: Contents,
+    count: usize,
+    digest: Option<blake3::Hash>,
+    updated: SystemTime,
+    size: u64,
+}
+pub struct Provider {
+    pub name: String,
+    pub kind: Kind,
+    default_ua: String,
+    cfg: V,
+    path: Option<PathBuf>,
+    root: PathBuf,
+    loaded: RwLock<Option<Loaded>>,
+    update: Mutex<Option<SystemTime>>,
+}
+pub type List = BTreeMap<String, Arc<Provider>>;
+static OBJECTS: LazyLock<Mutex<HashMap<String, Weak<Provider>>>> = LazyLock::new(Default::default);
+pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
+    let field = if kind == Kind::Rule {
+        "rule-providers"
+    } else {
+        "proxy-providers"
+    };
+    let mut list = List::new();
+    let Some(value) = raw.get(field).filter(|v| !v.is_null()) else {
+        return Ok(list);
+    };
+    let dict = value
+        .as_object()
+        .ok_or(invalid("provider declarations must be a map"))?;
+    let mut pool = OBJECTS.lock().unwrap();
+    pool.retain(|_, v| v.strong_count() > 0);
+    let default_ua = raw["global-ua"].as_str().filter(|v| !v.trim().is_empty()).map(str::to_owned).unwrap_or_else(crate::provider_http::user_agent);
+    for (name, cfg) in dict {
+        // The control profile and Flutter's TUN export can order YAML keys differently.
+        let mut canonical = cfg.clone();
+        canonical.sort_all_objects();
+        let pool_key =
+            serde_json::to_string(&(field, name, &canonical, home, &default_ua)).map_err(io::Error::other)?;
+        let key = blake3::hash(
+            serde_json::to_string(&(field, name, cfg, home))
+                .map_err(io::Error::other)?
+                .as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        if let Some(p) = pool.get(&pool_key).and_then(Weak::upgrade) {
+            list.insert(name.clone(), p);
+            continue;
+        }
+        let vehicle = cfg["type"].as_str().unwrap_or("");
+        let path = match vehicle {
+            "inline" => None,
+            "http" if !home.as_os_str().is_empty() => {
+                Some(home.join("provider-cache").join(format!("{key}.dat")))
+            }
+            "file" => cfg["path"].as_str().map(|s| home.join(s)),
+            _ => None,
+        };
+        let p = Arc::new(Provider {
+            name: name.clone(),
+            kind,
+            default_ua: default_ua.clone(),
+            cfg: cfg.clone(),
+            root: home.to_owned(),
+            path,
+            loaded: Default::default(),
+            update: Default::default(),
+        });
+        list.insert(name.clone(), p.clone());
+        pool.insert(pool_key, Arc::downgrade(&p));
+    }
+    Ok(list)
+}
+impl Provider {
+    fn decode(&self, data: Option<&[u8]>) -> io::Result<(Contents, usize)> {
+        match self.kind {
+            Kind::Rule => {
+                let (set, count) = Set::decode(&self.cfg, data)?;
+                Ok((Contents::Rule(set), count))
+            }
+            Kind::Proxy => {
+                let nodes = crate::provider_nodes::decode(&self.cfg, data)?;
+                let n = nodes.usable.len();
+                Ok((Contents::Proxy(nodes), n))
+            }
+        }
+    }
+    fn file(&self) -> io::Result<&Path> {
+        self.path
+            .as_deref()
+            .ok_or(invalid("provider file unavailable"))
+    }
+    fn read_disk(&self) -> io::Result<bool> {
+        let path = self.file()?.canonicalize()?;
+        if self.root.as_os_str().is_empty() || !path.starts_with(self.root.canonicalize()?) {
+            return Err(invalid("provider file outside application directory"));
+        }
+        let file = fs::File::open(path)?;
+        let meta = file.metadata()?;
+        let modified = meta.modified()?;
+        if self
+            .loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|x| x.updated == modified && x.size == meta.len())
+        {
+            return Ok(false);
+        }
+        let bytes = ruleset::bounded(file)?;
+        let (data, count) = self.decode(Some(&bytes))?;
+        *self.loaded.write().unwrap() = Some(Loaded {
+            data,
+            count,
+            digest: Some(blake3::hash(&bytes)),
+            updated: modified,
+            size: meta.len(),
+        });
+        Ok(true)
+    }
+    fn install(&self, bytes: &[u8]) -> io::Result<bool> {
+        if bytes.is_empty() {
+            return Err(invalid("empty provider response"));
+        }
+        let digest = blake3::hash(bytes);
+        let path = self.file()?;
+        let dir = path.parent().ok_or(invalid("missing cache directory"))?;
+        fs::create_dir_all(dir)?;
+        if self.root.as_os_str().is_empty()
+            || !dir.canonicalize()?.starts_with(self.root.canonicalize()?)
+        {
+            return Err(invalid("provider cache outside application directory"));
+        }
+        {
+            let mut loaded = self.loaded.write().unwrap();
+            if let Some(old) = loaded.as_mut().filter(|v| v.digest == Some(digest)) {
+                if let Ok(meta) = fs::symlink_metadata(path) {
+                    if meta.is_file() && meta.len() == old.size && meta.modified()? == old.updated {
+                        let file = fs::OpenOptions::new().write(true).open(path)?;
+                        file.set_modified(SystemTime::now())?;
+                        old.updated = file.metadata()?.modified()?;
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        let (data, count) = self.decode(Some(bytes))?;
+        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+        tmp.write_all(bytes)?;
+        tmp.as_file().sync_all()?;
+        let f = tmp.persist(path).map_err(|e| e.error)?;
+        let updated = f.metadata()?.modified()?;
+        *self.loaded.write().unwrap() = Some(Loaded {
+            data,
+            count,
+            updated,
+            size: bytes.len() as u64,
+            digest: Some(digest),
+        });
+        Ok(true)
+    }
+    pub fn sideload(&self, bytes: &[u8]) -> io::Result<bool> {
+        if self.cfg["type"] != "http" {
+            return Err(invalid("sideload requires a cached remote provider"));
+        }
+        if bytes.len() > ruleset::LIMIT {
+            return Err(invalid("provider exceeds size limit"));
+        }
+        let _update = self.update.lock().unwrap();
+        self.install(bytes)
+    }
+    pub fn uses_outbound(&self) -> bool {
+        self.cfg["type"] == "http" && self.outbound().is_some()
+    }
+    fn outbound(&self) -> Option<&str> {
+        self.cfg["proxy"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("DIRECT"))
+    }
+    pub fn load(&self, mode: Load) -> io::Result<bool> {
+        self.load_with(mode, None)
+    }
+    pub fn load_with(&self, mode: Load, route: Option<&Arc<Config>>) -> io::Result<bool> {
+        let mut last = if mode == Load::Cached {
+            match self.update.try_lock() {
+                Ok(l) => l,
+                Err(_) => return Ok(false),
+            }
+        } else {
+            self.update.lock().unwrap()
+        };
+        if self.cfg["type"] == "inline" {
+            if self.loaded.read().unwrap().is_none() {
+                let (data, count) = self.decode(None)?;
+                *self.loaded.write().unwrap() = Some(Loaded {
+                    data,
+                    count,
+                    digest: None,
+                    updated: SystemTime::UNIX_EPOCH,
+                    size: 0,
+                })
+            }
+            return Ok(false);
+        }
+        let disk = self.read_disk();
+        if self.cfg["type"] == "file" {
+            return disk;
+        }
+        if self.cfg["type"] != "http" {
+            return Err(invalid("unknown provider vehicle"));
+        }
+        if mode == Load::Cached {
+            return disk;
+        }
+        if mode != Load::Force {
+            let interval = if self.kind == Kind::Rule {
+                self.cfg["interval"].as_u64().unwrap_or(86400).max(60)
+            } else {
+                self.cfg["interval"].as_u64().unwrap_or(0)
+            };
+            if let Some(old) = self.loaded.read().unwrap().as_ref() {
+                if mode == Load::Missing
+                    || interval == 0
+                    || old.updated.elapsed().unwrap_or_default().as_secs() < interval
+                {
+                    return Ok(false);
+                }
+            }
+            if last
+                .as_ref()
+                .is_some_and(|time| time.elapsed().unwrap_or_default() < Duration::from_secs(10))
+            {
+                return Ok(false);
+            }
+        }
+        *last = Some(SystemTime::now());
+        let url = self.cfg["url"]
+            .as_str()
+            .ok_or(invalid("provider URL missing"))?;
+        if !(url.starts_with("https://") || url.starts_with("http://")) {
+            return Err(invalid("invalid provider URL scheme"));
+        }
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::USER_AGENT,
+            http::HeaderValue::from_str(&self.default_ua)
+                .map_err(io::Error::other)?,
+        );
+        if let Some(custom) = self.cfg["header"].as_object() {
+            for (k, v) in custom {
+                let value = match v {
+                    V::String(s) => s.clone(),
+                    V::Array(v) => v
+                        .iter()
+                        .filter_map(V::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => continue,
+                };
+                headers.insert(
+                    http::HeaderName::from_bytes(k.as_bytes())
+                        .map_err(|_| invalid("invalid provider HTTP header"))?,
+                    http::HeaderValue::from_str(&value)
+                        .map_err(|_| invalid("invalid provider HTTP header"))?,
+                );
+            }
+        }
+        let limit = self.cfg["size-limit"]
+            .as_u64()
+            .filter(|&n| n > 0)
+            .unwrap_or(ruleset::LIMIT as u64)
+            .min(ruleset::LIMIT as u64);
+        if let Some(outbound) = self.outbound() {
+            let config = route.ok_or(invalid("provider routing configuration unavailable"))?;
+            let target = config
+                .target(outbound)
+                .ok_or(invalid("unknown provider outbound"))?;
+            if matches!(target, Target::Reject) {
+                return Err(invalid("provider outbound rejected"));
+            }
+            let bytes = crate::control::RT.block_on(async {
+                tokio::time::timeout(
+                    Duration::from_secs(20),
+                    crate::provider_http::download(
+                        config.clone(),
+                        target,
+                        url,
+                        headers,
+                        limit as usize,
+                    ),
+                )
+                .await?
+            })?;
+            return self.install(&bytes);
+        }
+        let agent = ureq::AgentBuilder::new()
+            .timeout(Duration::from_secs(20))
+            .build();
+        let mut request = agent.get(url);
+        for (key, value) in &headers {
+            request = request.set(
+                key.as_str(),
+                value
+                    .to_str()
+                    .map_err(|_| invalid("invalid provider HTTP header"))?,
+            );
+        }
+        let response = request.call().map_err(|e| match e {
+            ureq::Error::Status(code, _) => io::Error::other(format!("provider HTTP {code}")),
+            _ => io::Error::other("provider network or TLS error"),
+        })?;
+        let mut bytes = Vec::new();
+        response
+            .into_reader()
+            .take(limit + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(invalid("provider exceeds size limit"));
+        }
+        self.install(&bytes)
+    }
+    pub fn needs_ip(&self) -> bool {
+        self.loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| matches!(&v.data, Contents::Rule(s) if s.needs_ip()))
+    }
+    pub fn domain_matches(&self, host: &str) -> bool {
+        if self.cfg["behavior"].as_str() == Some("ipcidr") {
+            return false;
+        }
+        let zero = std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0);
+        self.matches(&ruleset::Flow {
+            host,
+            original_ip: false,
+            src: zero.into(),
+            dst: zero.into(),
+            udp: true,
+            http: None,
+        })
+    }
+    pub fn matches(&self, f: &ruleset::Flow) -> bool {
+        self.loaded
+            .read()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|v| matches!(&v.data,Contents::Rule(s) if s.matches(f)))
+    }
+    fn nodes(&self) -> Vec<V> {
+        match self.loaded.read().unwrap().as_ref().map(|l| &l.data) {
+            Some(Contents::Proxy(nodes)) => nodes.declared.clone(),
+            _ => Vec::new(),
+        }
+    }
+    pub fn content(&self) -> io::Result<String> {
+        if self.cfg["type"] == "inline" {
+            return serde_yaml_ng::to_string(&json!({"payload":self.cfg["payload"]}))
+                .map_err(io::Error::other);
+        }
+        let p = self.file()?.canonicalize()?;
+        if !p.starts_with(self.root.canonicalize()?) {
+            return Err(invalid("provider file outside application directory"));
+        }
+        String::from_utf8(ruleset::bounded(fs::File::open(p)?)?)
+            .map_err(|_| invalid("binary provider content"))
+    }
+    pub fn status(&self) -> V {
+        let lock = self.loaded.read().unwrap();
+        let v = lock.as_ref();
+        let updated = time::OffsetDateTime::from(v.map_or(SystemTime::UNIX_EPOCH, |v| v.updated));
+        json!({"name":self.name,"type":if self.kind==Kind::Rule{"Rule"}else{"Proxy"},"count":v.map_or(0,|v|v.count),"vehicle-type":self.cfg["type"].as_str().unwrap_or("").to_uppercase(),"update-at":updated.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),"path":self.path,"proxies":v.and_then(|v|if let Contents::Proxy(n)=&v.data{Some(&n.usable)}else{None})})
+    }
+}
+
+#[derive(Default, Clone)]
+pub struct Catalog {
+    pub rules: List,
+    pub proxies: List,
+}
+impl Catalog {
+    pub fn new(raw: &V, home: &Path) -> io::Result<Self> {
+        Ok(Self {
+            rules: definitions(raw, home, Kind::Rule)?,
+            proxies: definitions(raw, home, Kind::Proxy)?,
+        })
+    }
+    pub fn lookup(&self, args: &V, name: &str) -> Option<&Arc<Provider>> {
+        match (args["type"].as_str(), args["name"].as_str()) {
+            (Some("Rule"), Some(key)) => self.rules.get(key),
+            (Some("Proxy"), Some(key)) => self.proxies.get(key),
+            _ => self.get(name),
+        }
+    }
+    pub fn get(&self, name: &str) -> Option<&Arc<Provider>> {
+        self.proxies.get(name).or_else(|| self.rules.get(name))
+    }
+    pub fn iter(&self) -> impl Iterator<Item = &Arc<Provider>> {
+        self.rules.values().chain(self.proxies.values())
+    }
+    pub fn load(&self, mode: Load) -> bool {
+        self.load_with(mode, None)
+    }
+    pub fn load_with(&self, mode: Load, route: Option<&Arc<Config>>) -> bool {
+        let entries: Vec<_> = self
+            .iter()
+            .filter(|p| mode != Load::Missing || route.is_some() || p.outbound().is_none())
+            .collect();
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let changed = std::sync::atomic::AtomicBool::new(false);
+        let run = || loop {
+            let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(p) = entries.get(i) else { break };
+            match p.load_with(mode, route) {
+                Ok(true) if p.kind == Kind::Proxy => {
+                    changed.store(true, std::sync::atomic::Ordering::Relaxed)
+                }
+                Err(e) if mode != Load::Cached => {
+                    crate::observe::log("warning", &format!("Provider {} 加载失败：{e}", p.name))
+                }
+                _ => {}
+            }
+        };
+        if entries.len() < 2 || mode == Load::Cached {
+            run()
+        } else {
+            std::thread::scope(|s| {
+                for _ in 0..entries.len().min(4) {
+                    s.spawn(run);
+                }
+            })
+        }
+        changed.into_inner()
+    }
+    pub fn expand(&self, raw: &V) -> io::Result<(V, Vec<Proxy>)> {
+        if !raw.is_object() {
+            return Err(invalid("expected profile mapping"));
+        }
+        let mut doc = raw.clone();
+        let list = |key: &str| -> io::Result<Vec<V>> {
+            match doc.get(key) {
+                None | Some(V::Null) => Ok(Vec::new()),
+                Some(V::Array(list)) => Ok(list.clone()),
+                _ => Err(invalid("expected proxies and proxy-groups to be lists")),
+            }
+        };
+        let top = list("proxies")?;
+        let names = |v: &[V]| {
+            v.iter()
+                .filter_map(|n| n["name"].as_str().map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        let top_names = names(&top);
+        let mut used: HashSet<String> = top_names
+            .iter()
+            .cloned()
+            .chain(["DIRECT".into(), "REJECT".into(), "COMPATIBLE".into()])
+            .collect();
+        let groups = list("proxy-groups")?;
+        used.extend(names(&groups));
+        let mut all = top;
+        let mut by_provider = BTreeMap::new();
+        for (pname, p) in &self.proxies {
+            let mut members = vec![];
+            let mut seen = HashSet::new();
+            let filter = crate::provider_nodes::Filter::new(&p.cfg)?;
+            for mut node in p.nodes() {
+                let original = node["name"].as_str().unwrap_or("").to_owned();
+                if original.is_empty()
+                    || !seen.insert(original.clone())
+                    || !filter.accepts(&original, &node["type"])
+                {
+                    continue;
+                }
+                crate::provider_nodes::apply_override(&mut node, &p.cfg["override"])?;
+                let name = node["name"].as_str().unwrap_or("").to_owned();
+                let mut unique = name.clone();
+                let mut seq = 1;
+                while !used.insert(unique.clone()) {
+                    unique = if seq == 1 {
+                        format!("{name} ({pname})")
+                    } else {
+                        format!("{name} ({pname}) {seq}")
+                    };
+                    seq += 1
+                }
+                node["name"] = json!(unique);
+                members.push(unique);
+                all.push(node)
+            }
+            by_provider.insert(pname, members);
+        }
+        let roots = crate::config::outbound_roots(&doc)?;
+        let mut registered: HashSet<String> = names(&groups)
+            .into_iter()
+            .chain(["DIRECT".into(), "REJECT".into(), "COMPATIBLE".into()])
+            .collect();
+        let mut disabled = std::collections::BTreeSet::new();
+        let mut parsed = Vec::new();
+        let mut usable = Vec::new();
+        let mut first_error = None;
+        let types_by_name: HashMap<_, _> = all
+            .iter()
+            .filter_map(|n| Some((n["name"].as_str()?.to_owned(), n["type"].clone())))
+            .collect();
+        for mut node in all {
+            let name = node["name"].as_str().unwrap_or("").to_owned();
+            if !name.is_empty() && !registered.insert(name.clone()) {
+                return Err(invalid("reserved or duplicate proxy name"));
+            }
+            Proxy::normalize(&mut node);
+            match Proxy::decode(&node, &roots) {
+                Ok(p) => {
+                    parsed.push(p);
+                    usable.push(node);
+                }
+                Err(err) => {
+                    if !name.is_empty() {
+                        disabled.insert(name.clone());
+                    }
+                    first_error.get_or_insert_with(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "unusable proxy {:?}: {err}",
+                                name.chars().take(96).collect::<String>()
+                            ),
+                        )
+                    });
+                }
+            }
+        }
+        if parsed.is_empty() {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
+        let mut expanded = Vec::new();
+        for mut group in groups {
+            let g = group
+                .as_object_mut()
+                .ok_or(invalid("invalid proxy group"))?;
+            let all = g.remove("include-all") == Some(V::Bool(true));
+            let top = all | (g.remove("include-all-proxies") == Some(V::Bool(true)));
+            let all_providers = all | (g.remove("include-all-providers") == Some(V::Bool(true)));
+            let uses = g.remove("use").unwrap_or(V::Null);
+            if top || all_providers || uses.is_array() {
+                let filter = crate::provider_nodes::Filter::new(&V::Object(g.clone()))?;
+                let mut extra = if top { top_names.clone() } else { vec![] };
+                if all_providers {
+                    for names in by_provider.values() {
+                        extra.extend_from_slice(names)
+                    }
+                } else if let Some(names) = uses.as_array() {
+                    for n in names {
+                        if let Some(m) = n.as_str().and_then(|s| by_provider.get(&s.to_owned())) {
+                            extra.extend_from_slice(m)
+                        }
+                    }
+                }
+                let m = g
+                    .entry("proxies")
+                    .or_insert_with(|| json!([]))
+                    .as_array_mut()
+                    .ok_or(invalid("invalid group members"))?;
+                let mut seen: HashSet<_> = m
+                    .iter()
+                    .filter_map(|x| x.as_str().map(str::to_owned))
+                    .collect();
+                for n in extra {
+                    if filter.accepts(&n, types_by_name.get(&n).unwrap_or(&V::Null))
+                        && seen.insert(n.clone())
+                    {
+                        m.push(json!(n))
+                    }
+                }
+                if m.is_empty() {
+                    m.push(json!("REJECT"))
+                }
+            }
+            let relay = g.get("type").and_then(V::as_str) == Some("relay");
+            if let Some(members) = g.get_mut("proxies").and_then(V::as_array_mut) {
+                let before = members.len();
+                members.retain(|m| !m.as_str().is_some_and(|n| disabled.contains(n)));
+                if before != members.len() && (relay || members.is_empty()) {
+                    members.clear();
+                    members.push(json!("REJECT"));
+                }
+            }
+            for k in ["filter", "exclude-filter", "exclude-type"] {
+                g.remove(k);
+            }
+            expanded.push(group)
+        }
+        doc["disabled-nodes"] = json!(disabled);
+        doc["proxies"] = V::Array(usable);
+        doc["proxy-groups"] = json!(expanded);
+        Ok((doc, parsed))
+    }
+}

@@ -1,0 +1,466 @@
+use super::{
+    config::{Config, Target},
+    providers::{Catalog, Load},
+    ruleset::{Flow, Set},
+};
+use serde_json::{json, Value};
+use std::{
+    io::{BufRead, BufReader, Write},
+    net::TcpListener,
+    path::Path,
+};
+
+fn v4(addr: std::net::SocketAddr) -> std::net::SocketAddrV4 {
+    match addr { std::net::SocketAddr::V4(v)=>v,_=>panic!("IPv4 fixture required") }
+}
+fn flow<'a>(host: &'a str, dst: &str) -> Flow<'a> {
+    Flow {
+        host,
+        original_ip: true,
+        src: "198.51.100.1:21235".parse().unwrap(),
+        dst: dst.parse().unwrap(),
+        udp: false,
+        http: None,
+    }
+}
+#[test]
+fn same_mrs_fixtures_as_swift() {
+    let bytes = include_bytes!("../tests/resources/google.mrs");
+    let (binary, _) =
+        Set::decode(&json!({"format":"mrs","behavior":"domain"}), Some(bytes)).unwrap();
+    let (text, _) = Set::decode(
+        &json!({"format":"text","behavior":"domain"}),
+        Some(include_bytes!("../tests/resources/google.list")),
+    )
+    .unwrap();
+    for pattern in include_str!("../tests/resources/google.list")
+        .lines()
+        .filter(|s| !s.is_empty())
+    {
+        let name = pattern
+            .trim()
+            .trim_start_matches("+.")
+            .trim_start_matches('.');
+        for host in [
+            name.to_string(),
+            format!("deep.{name}"),
+            format!("{name}.invalid"),
+        ] {
+            let f = flow(&host, "127.0.0.1:80");
+            assert_eq!(binary.matches(&f), text.matches(&f), "{host}")
+        }
+    }
+    assert!(binary.matches(&flow("firebase.google.com", "127.0.0.1:80")));
+    let (ranges, _) = Set::decode(
+        &json!({"format":"mrs","behavior":"ipcidr"}),
+        Some(include_bytes!("../tests/resources/telegram.mrs")),
+    )
+    .unwrap();
+    for cidr in include_str!("../tests/resources/telegram.list")
+        .lines()
+        .filter_map(|s| s.parse::<ipnet::Ipv4Net>().ok())
+    {
+        for ip in [cidr.network(), cidr.broadcast()] {
+            assert!(ranges.matches(&flow("", &format!("{ip}:443"))))
+        }
+    }
+    assert!(!ranges.matches(&flow("", "8.8.8.8:443")));
+    assert!(Set::decode(&json!({"format":"mrs","behavior":"ipcidr"}), Some(bytes)).is_err());
+    assert!(Set::decode(
+        &json!({"format":"mrs","behavior":"domain"}),
+        Some(&bytes[..20])
+    )
+    .is_err());
+}
+#[test]
+fn domain_classical_subrules_and_order() {
+    let raw = json!({"rule-providers":{
+        "sites":{"type":"inline","behavior":"domain","payload":["+.example.org",".sub.test","*.one.test","exact.test"]},
+        "web":{"type":"inline","behavior":"classical","payload":["AND,((NETWORK,tcp),(DST-PORT,80/400-499))","IP-CIDR,192.0.2.0/24,no-resolve"]}},
+        "sub-rules":{"web":[ "RULE-SET,web,REJECT","DOMAIN,own.test,DIRECT"]},
+        "rules":["DOMAIN,exception.example.org,DIRECT","SUB-RULE,(RULE-SET,sites),web","RULE-SET,not-loaded,REJECT","MATCH,DIRECT"]});
+    let cfg = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    let select = |host: &str, port: u16| {
+        matches!(
+            cfg.select_host(
+                "127.0.0.1:10000".parse().unwrap(),
+                format!("127.0.0.1:{port}").parse().unwrap(),
+                false,
+                host
+            ),
+            Target::Reject
+        )
+    };
+    for host in [
+        "Example.ORG.",
+        "Sub.Example.org",
+        "kid.sub.test",
+        "a.one.test",
+        "exact.test",
+    ] {
+        assert!(select(host, 443), "{host}")
+    }
+    for host in [
+        "exception.example.org",
+        "sub.test",
+        "a.b.one.test",
+        "a.exact.test",
+        "unrelated.test",
+    ] {
+        assert!(!select(host, 443), "{host}")
+    }
+    assert!(!select("example.org", 500));
+}
+#[test]
+fn http_refresh_preserves_last_good_file_offline() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = server.local_addr().unwrap();
+    let raw = json!({"rule-providers":{"sites":{"type":"http","behavior":"domain","url":format!("http://{addr}/list"),"interval":3600,"header":{"X-Meow-Test":["fixture"]}}},"rules":["RULE-SET,sites,REJECT","MATCH,DIRECT"]});
+    let serve = std::thread::spawn(move || {
+        for body in [
+            "payload: ['+.old.example']",
+            "<html>login</html>",
+            "payload: ['+.new.example']",
+        ] {
+            let (mut s, _) = server.accept().unwrap();
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut headers = String::new();
+            loop {
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                headers.push_str(&line)
+            }
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("x-meow-test: fixture"));
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .unwrap();
+        }
+    });
+    let c = Catalog::new(&raw, dir.path()).unwrap();
+    let p = c.get("sites").unwrap();
+    assert!(p.load(Load::Missing).unwrap());
+    assert!(!p.load(Load::Due).unwrap());
+    let old = flow("a.old.example", "127.0.0.1:80");
+    assert!(p.matches(&old));
+    assert!(p.load(Load::Force).is_err());
+    assert!(p.matches(&old));
+    assert!(p.load(Load::Force).unwrap());
+    assert!(!p.matches(&old));
+    serve.join().unwrap();
+    drop(c);
+    let c = Catalog::new(&raw, dir.path()).unwrap();
+    let p = c.get("sites").unwrap();
+    assert!(!p.load(Load::Missing).unwrap());
+    assert!(p.matches(&flow("new.example", "127.0.0.1:443")));
+    assert_eq!(p.status()["count"], 1);
+}
+#[test]
+fn file_and_node_providers_filters_names_and_scope() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("nodes.yaml"),"proxies:\n - {name: HK-A, type: http, server: 127.0.0.1, port: 8080}\n - {name: Other, type: http, server: 127.0.0.1, port: 8081}").unwrap();
+    let raw = json!({"proxy-providers":{"file":{"type":"file","path":"nodes.yaml","filter":"^HK","override":{"additional-prefix":"Test-"}},"link":{"type":"inline","payload":[{"name":"Test-HK-A","type":"http","server":"127.0.0.1","port":8082}]}},
+        "proxy-groups":[{"name":"use","type":"select","include-all-providers":true,"proxies":["REJECT"]}],"rules":["MATCH,use"]});
+    let c = Catalog::new(&raw, dir.path()).unwrap();
+    c.load(Load::Cached);
+    let (expanded, _) = c.expand(&raw).unwrap();
+    assert_eq!(
+        expanded["proxy-groups"][0]["proxies"],
+        json!(["REJECT", "Test-HK-A", "Test-HK-A (link)"])
+    );
+    let parsed =
+        crate::provider_nodes::decode(&Value::Null, Some(b"aHR0cDovLzEyNy4wLjAuMTo4MDgwI1Rlc3Q="))
+            .unwrap();
+    assert_eq!(parsed.declared[0]["name"], "Test");
+    let invalid = json!({"rule-providers":{"outside":{"type":"file","path":Path::new("/"),"behavior":"domain"}}});
+    let c = Catalog::new(&invalid, dir.path()).unwrap();
+    assert!(c.get("outside").unwrap().load(Load::Cached).is_err());
+}
+
+#[test]
+fn dns_policy_keeps_declared_order_and_uses_rule_provider() {
+    let raw = json!({"rule-providers":{"Office":{"type":"inline","behavior":"domain","payload":["+.office.test"]}}});
+    let c = Catalog::new(&raw, Path::new("")).unwrap();
+    c.load(Load::Cached);
+    let dns = json!({"nameserver-policy":{"exact.office.test":"tcp://127.0.0.1:51","rule-set:Office":["tcp://127.0.0.1:52"],"+.test":"tcp://127.0.0.1:53"},"nameserver":["system"]});
+    for (name, port) in [
+        ("exact.office.test", 51),
+        ("a.office.test", 52),
+        ("unrelated.test", 53),
+    ] {
+        assert_eq!(
+            crate::provider_dns::upstreams(&dns, &c.rules, name),
+            [format!("tcp://127.0.0.1:{port}")]
+        );
+    }
+    assert_eq!(
+        crate::provider_dns::upstreams(&dns, &c.rules, "outside.invalid"),
+        ["system"]
+    );
+    assert!(crate::fake_ip::matches(
+        "office.test",
+        "rule-set:Office",
+        &c.rules
+    ));
+}
+#[tokio::test]
+async fn fallback_tests_provider_members_and_switches_actual_route() {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let origin = tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let (mut s, _) = server.accept().await.unwrap();
+        let mut b = [0u8; 2048];
+        let n = s.read(&mut b).await.unwrap();
+        assert!(b[..n].starts_with(b"HEAD "));
+        s.write_all(b"HTTP/1.1 418 Test\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let raw = json!({"proxy-groups":[{"name":"Auto","type":"fallback","proxies":["REJECT","DIRECT"],"lazy":false,"url":format!("http://127.0.0.1:{port}/health"),"expected-status":"418"}],"rules":["MATCH,Auto"]});
+    let cfg = std::sync::Arc::new(Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap());
+    assert!(matches!(cfg.target("Auto"), Some(Target::Reject)));
+    crate::group_health::Groups::check(cfg.clone()).await;
+    origin.await.unwrap();
+    assert_eq!(
+        cfg.groups.selected("Auto", false).as_deref(),
+        Some("DIRECT")
+    );
+    let f = flow("", "127.0.0.1:8080");
+    assert!(matches!(
+        cfg.select_host(v4(f.src), v4(f.dst), false, ""),
+        Target::Direct
+    ));
+}
+
+#[test]
+fn domain_origin_no_resolve_and_disabled_nodes() {
+    let cfg = Config::parse(br#"proxies:
+  - {name: good, type: http, server: localhost, port: 8080}
+  - {name: future, type: unsupported-test}
+proxy-groups:
+  - {name: mixed, type: select, proxies: [future, good]}
+  - {name: unusable, type: select, proxies: [future]}
+rule-providers:
+  net: {type: inline, behavior: ipcidr, payload: [127.0.0.0/8]}
+rules: ['RULE-SET,net,REJECT,no-resolve','DOMAIN,unused.test,future','DOMAIN,empty.test,unusable','DOMAIN,mixed.test,mixed']
+"#).unwrap();
+    let f = flow("mixed.test", "127.0.0.1:80");
+    assert!(matches!(
+        cfg.select_with_origin(v4(f.src), v4(f.dst), false, "mixed.test", true),
+        Target::Reject
+    ));
+    assert!(matches!(
+        cfg.select_with_origin(v4(f.src), v4(f.dst), false, "mixed.test", false),
+        Target::Proxy(_)
+    ));
+    for name in ["unused.test", "empty.test"] {
+        assert!(matches!(
+            cfg.select_with_origin(v4(f.src), v4(f.dst), false, name, false),
+            Target::Reject
+        ));
+    }
+    assert!(matches!(
+        cfg.select_with_origin(v4(f.src), v4(f.dst), false, "other.test", false),
+        Target::Direct
+    ));
+}
+
+#[test]
+fn identical_provider_keys_share_live_rules_across_tun_and_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = json!({"rule-providers":{"list":{"type":"http","behavior":"domain","format":"text","url":"http://127.0.0.1/list"}},"rules":["RULE-SET,list,REJECT","MATCH,DIRECT"]});
+    let control = Catalog::new(&raw, dir.path()).unwrap();
+    raw.sort_all_objects();
+    let tun = Catalog::new(&raw, dir.path()).unwrap();
+    let provider = &control.rules["list"];
+    assert!(std::sync::Arc::ptr_eq(provider, &tun.rules["list"]));
+    let cfg = Config::from_document(&json!({"rules":raw["rules"]}), &tun, vec![]).unwrap();
+    let f = flow("old.test", "127.0.0.1:443");
+    assert!(provider.sideload(b"old.test\n").unwrap());
+    assert!(!provider.sideload(b"old.test\n").unwrap());
+    assert!(matches!(
+        cfg.select_host(v4(f.src), v4(f.dst), false, "old.test"),
+        Target::Reject
+    ));
+    assert!(provider.sideload(b"new.test\n").unwrap());
+    assert!(matches!(
+        cfg.select_host(v4(f.src), v4(f.dst), false, "old.test"),
+        Target::Direct
+    ));
+    assert!(matches!(
+        cfg.select_host(v4(f.src), v4(f.dst), false, "new.test"),
+        Target::Reject
+    ));
+}
+
+#[test]
+fn client_fingerprint_survives_profile_and_provider_import() {
+    let raw = json!({
+        "global-client-fingerprint": "chrome",
+        "proxies": [{"name":"local","type":"trojan","server":"localhost","port":443,
+                     "password":"fixture","client-fingerprint":"firefox"}],
+        "proxy-providers": {"p": {"type":"inline","payload":[
+            {"name":"from-provider","type":"http","server":"localhost","port":8080,
+             "client-fingerprint":"safari"}
+        ]}},
+        "proxy-groups":[{"name":"group","type":"select","use":["p"]}],
+        "rules":["MATCH,group"]
+    });
+    let config = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(
+        matches!(config.target("group"), Some(Target::Proxy(i)) if config.proxies[i].name == "from-provider")
+    );
+    assert!(crate::control::compile(&raw, &Value::Null).is_ok());
+    let link = b"trojan://fixture@localhost:443?fp=firefox#share";
+    let nodes = crate::provider_nodes::decode(&Value::Null, Some(link)).unwrap();
+    assert_eq!(nodes.declared[0]["client-fingerprint"], "firefox");
+
+    let mut invalid = raw;
+    invalid["proxies"][0]["fingerprint"] = json!("unsupported-certificate-pin");
+    let mixed = crate::control::compile(&invalid, &Value::Null).unwrap();
+    assert!(matches!(mixed.target("local"), Some(Target::Reject)));
+    assert!(matches!(mixed.target("group"), Some(Target::Proxy(_))));
+    invalid.as_object_mut().unwrap().remove("proxy-providers");
+    assert!(crate::control::compile(&invalid, &Value::Null).is_err());
+}
+
+#[test]
+fn subscription_node_spellings_and_credentials() {
+    let cfg = Config::parse(br#"proxies:
+  - {name: v, type: ' VLESS ', server: localhost, port: 443, uuid: demo-cn, encryption: none, flow: '', dialer-proxy: ' '}
+  - {name: m, type: vmess, server: localhost, port: 443, uuid: demo-cn, dialer-proxy: ' v '}
+  - {name: s, type: snell, server: localhost, port: 443, version: ' 5 ', psk: fixture}
+"#).unwrap();
+    let user = uuid::Uuid::parse_str("12aa1dfc-b844-5ad1-89cc-142fb67ac827").unwrap();
+    assert_eq!(cfg.proxies.len(), 3);
+    assert_eq!(cfg.proxies[0].uuid, Some(user));
+    assert_eq!(cfg.proxies[1].uuid, Some(user));
+    assert_eq!(cfg.proxies[0].dialer, None);
+    assert_eq!(cfg.proxies[1].dialer.as_deref(), Some("v"));
+    assert_eq!(cfg.proxies[2].version, Some(5));
+}
+
+#[test]
+fn mixed_subscription_routes_reject_unusable_nodes_from_each_source() {
+    let raw = json!({
+        "proxies":[{"name":"pinned","type":"trojan","server":"localhost","port":443,"password":"fixture","fingerprint":"11"},
+                   {"name":"working","type":"http","server":"localhost","port":8080}],
+        "proxy-providers":{"nodes":{"type":"inline","payload":[{"name":"grpc","type":"vless","uuid":"test","server":"localhost","port":443,"network":"unavailable-test-transport"}]}},
+        "proxy-groups":[{"name":"mixed","type":"select","proxies":["pinned","working"],"use":["nodes"]},
+                        {"name":"broken","type":"fallback","use":["nodes"]},
+                        {"name":"chain","type":"relay","proxies":["working","pinned"]}],
+        "rules":["DOMAIN,fixture.test,grpc","MATCH,mixed"]
+    });
+    let c = Catalog::new(&raw, Path::new("")).unwrap();
+    c.load(Load::Cached);
+    let (view, _) = c.expand(&raw).unwrap();
+    assert_eq!(view["proxy-groups"][0]["proxies"], json!(["working"]));
+    assert_eq!(view["disabled-nodes"], json!(["grpc", "pinned"]));
+    for cfg in [
+        Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap(),
+        crate::control::compile(&raw, &json!({"mixed":"pinned"})).unwrap(),
+    ] {
+        for n in ["pinned", "grpc", "broken", "chain"] {
+            assert!(matches!(cfg.target(n), Some(Target::Reject)), "{n}");
+        }
+        assert!(
+            matches!(cfg.target("mixed"),Some(Target::Proxy(i)) if cfg.proxies[i].name=="working")
+        );
+    }
+    for invalid in [
+        json!({"proxies":{"oops":1}}),
+        json!({"proxy-groups":"bad"}),
+        json!({"proxies":[raw["proxies"][0],raw["proxies"][0]]}),
+        json!({"proxies":raw["proxies"],"tls":{"custom-certificates":["broken"]}}),
+    ] {
+        assert!(crate::control::compile(&invalid, &Value::Null).is_err());
+    }
+}
+
+#[test]
+fn share_links_keep_required_transports_and_tls_constraints() {
+    use base64::Engine;
+    let good = "vless://demo-cn@localhost:443?type=TCP&encryption=none#good";
+    let vmess = |extra: Value| {
+        let mut raw = json!({"add":"localhost","port":"443","id":"demo-cn","ps":"VM"});
+        raw.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        format!(
+            "vmess://{}",
+            base64::engine::general_purpose::STANDARD.encode(raw.to_string())
+        )
+    };
+    let links = [
+        good.to_owned(),
+        "vless://demo-cn@localhost:443?security=reality&sni=example.test#NoKey".into(),
+        "vless://demo-cn@localhost:443?flow=xtls-rprx-vision#Vision".into(),
+        "vless://demo-cn@localhost:443?encryption=other#Encryption".into(),
+        "trojan://test@localhost:443?type=grpc&serviceName=Meow#Grpc".into(),
+        "hy2://test@localhost:443?pinSHA256=1122#Pin".into(),
+        "hy2://test@localhost:443?obfs=salamander#Obfs".into(),
+        vmess(json!({"aid":"2"})),
+    ];
+    let nodes =
+        crate::provider_nodes::decode(&Value::Null, Some(links.join("\n").as_bytes())).unwrap();
+    assert_eq!(nodes.usable, vec!["good", "Grpc"]);
+    assert_eq!(nodes.declared.len(), links.len());
+    assert_eq!(nodes.declared[4]["grpc-opts"]["grpc-service-name"], "Meow");
+    for (i, bad) in links.iter().enumerate().skip(1) {
+        if i == 4 {
+            continue;
+        }
+        assert!(crate::provider_nodes::decode(&Value::Null, Some(bad.as_bytes())).is_err());
+    }
+    let vm = vmess(json!({"tls":"TLS","host":"vm.test","alpn":"h2, http/1.1","aid":"0"}));
+    let nodes = crate::provider_nodes::decode(&Value::Null, Some(vm.as_bytes())).unwrap();
+    assert_eq!(nodes.declared[0]["servername"], "vm.test");
+    assert_eq!(nodes.declared[0]["alpn"], json!(["h2", "http/1.1"]));
+}
+
+#[test]
+fn reality_capability_preserves_nodes_and_group_members() {
+    let public_key = "CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut nodes = Vec::new();
+    for kind in ["vless", "vmess", "trojan", "anytls", "miu"] {
+        let mut node = json!({"name":kind,"type":kind,"server":"localhost","port":443,
+            "reality-opts":{"public-key":public_key,"short-id":"","support-x25519mlkem768":true}});
+        match kind {
+            "vless" | "vmess" => node["uuid"] = json!("test-user"),
+            "miu" => node["psk"] = json!("test-secret-for-miu"),
+            _ => node["password"] = json!("test-password"),
+        }
+        if kind == "vless" {
+            node["flow"] = json!("xtls-rprx-vision");
+        }
+        nodes.push(node);
+    }
+    let mut broken = nodes[0].clone();
+    broken["name"] = json!("bad-key");
+    broken["reality-opts"]["public-key"] = json!("bad");
+    let raw = json!({"proxies":[nodes[0],broken],
+        "proxy-providers":{"fixture":{"type":"inline","payload":&nodes[1..]}},
+        "proxy-groups":[{"name":"Group","type":"select","proxies":["vless","bad-key"],"use":["fixture"]}]});
+    let c = Catalog::new(&raw, Path::new("")).unwrap();
+    c.load(Load::Cached);
+    let (view, _) = c.expand(&raw).unwrap();
+    assert_eq!(view["disabled-nodes"], json!(["bad-key"]));
+    assert_eq!(view["proxy-groups"][0]["proxies"], json!(["vless","vmess","trojan","anytls","miu"]));
+
+    for (parameter, expected) in [("1",true),("true",true),("0",false),("false",false)] {
+        let uri = format!("vless://test-user@localhost:443?security=reality&flow=xtls-rprx-vision&support-x25519mlkem768={parameter}&pbk={public_key}#vision");
+        let provider = crate::provider_nodes::decode(&Value::Null, Some(uri.as_bytes())).unwrap();
+        assert_eq!(provider.usable, vec!["vision"]);
+        assert_eq!(provider.declared[0]["reality-opts"]["support-x25519mlkem768"], expected);
+    }
+}
