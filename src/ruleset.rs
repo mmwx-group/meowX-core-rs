@@ -3,7 +3,6 @@ use ipnet::IpNet;
 use regex::{Regex, RegexBuilder, RegexSet};
 use serde_json::Value;
 use std::{
-    collections::HashSet,
     io::{self, Read},
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -236,24 +235,31 @@ impl Test {
     }
 }
 
+/// 文本 / YAML 规则集的域名列表：建成与 .mrs 同一种紧凑字典树（`mrs::Domains`），带 `*` 的写法另走正则。
+/// 以前是两个 `HashSet<String>`（`+.` 的条目两边各一份），每条一次堆分配：20 万条的列表常驻 20MB、
+/// 构建峰值 58MB；现在约 3.7MB
 pub struct Domains {
-    exact: HashSet<String>,
-    suffix: HashSet<String>,
+    set: crate::mrs::Domains,
     wild: RegexSet,
 }
 impl Domains {
-    fn new(lines: &[String]) -> io::Result<Self> {
-        let mut exact = HashSet::new();
-        let mut suffix = HashSet::new();
+    fn new(lines: &[&str]) -> io::Result<Self> {
+        let bytes = lines.iter().map(|s| s.len()).sum();
+        let mut builder = crate::mrs::Builder::with_capacity(bytes, lines.len());
         let mut wild = Vec::new();
         for s in lines {
-            let pattern = s.trim().to_ascii_lowercase();
+            let pattern = s.trim();
             if pattern.contains(|c: char| c.is_whitespace() || "<>\"'".contains(c)) {
                 return Err(invalid("invalid domain pattern"));
+            }
+            if !pattern.contains('*') {
+                builder.insert(pattern);
+                continue;
             }
             let all = pattern.starts_with("+.");
             let sub = pattern.starts_with('.');
             let name = pattern
+                .to_ascii_lowercase()
                 .trim_start_matches("+.")
                 .split('.')
                 .filter(|t| !t.is_empty())
@@ -262,60 +268,35 @@ impl Domains {
             if name.is_empty() {
                 continue;
             }
-            if name.contains('*') {
-                let pattern = name
-                    .split('.')
-                    .map(|s| {
-                        if s == "*" {
-                            "[^.]+".into()
-                        } else {
-                            regex::escape(s)
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(r"\.");
-                let prefix = if all {
-                    r"(?:[^.]+\.)*"
-                } else if sub {
-                    r"(?:[^.]+\.)+"
-                } else {
-                    ""
-                };
-                wild.push(format!("^{prefix}{pattern}$"));
+            let body = name
+                .split('.')
+                .map(|s| {
+                    if s == "*" {
+                        "[^.]+".into()
+                    } else {
+                        regex::escape(s)
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(r"\.");
+            let prefix = if all {
+                r"(?:[^.]+\.)*"
+            } else if sub {
+                r"(?:[^.]+\.)+"
             } else {
-                if !sub {
-                    exact.insert(name.clone());
-                }
-                if all || sub {
-                    suffix.insert(name);
-                }
-            }
+                ""
+            };
+            wild.push(format!("^{prefix}{body}$"));
         }
+        let set = builder.build()?;
         let wild = regex::RegexSetBuilder::new(wild)
             .size_limit(16 << 20)
             .build()
             .map_err(|_| invalid("invalid wildcard domain set"))?;
-        Ok(Self {
-            exact,
-            suffix,
-            wild,
-        })
+        Ok(Self { set, wild })
     }
     fn matches(&self, host: &str) -> bool {
-        if host.is_empty() {
-            return false;
-        }
-        if self.exact.contains(host) || self.wild.is_match(host) {
-            return true;
-        }
-        let mut s = host;
-        while let Some((_, rest)) = s.split_once('.') {
-            if self.suffix.contains(rest) {
-                return true;
-            }
-            s = rest
-        }
-        false
+        !host.is_empty() && (self.set.matches(host) || self.wild.is_match(host))
     }
 }
 
@@ -362,7 +343,8 @@ impl Set {
     pub fn decode(cfg: &Value, data: Option<&[u8]>) -> io::Result<(Self, usize)> {
         let behavior = cfg["behavior"].as_str().unwrap_or("domain");
         let format = cfg["format"].as_str().unwrap_or("yaml");
-        let lines: Vec<String> = if let Some(bytes) = data {
+        let owned: Vec<String>;
+        let lines: Vec<&str> = if let Some(bytes) = data {
             if format == "mrs" {
                 return crate::mrs::decode(bytes, behavior);
             }
@@ -385,31 +367,35 @@ impl Set {
                             .trim()
                     })
                     .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
                     .collect(),
-                "yaml" => {
-                    let v: Value = serde_yaml_ng::from_str(body)
-                        .map_err(|_| invalid("invalid provider YAML"))?;
-                    let p = v.get("payload").ok_or(invalid("missing rule payload"))?;
-                    if p.is_null() {
-                        vec![]
-                    } else {
-                        serde_json::from_value(p.clone())
-                            .map_err(|_| invalid("invalid rule payload"))?
+                "yaml" => match payload_list(body) {
+                    Some(lines) => lines,
+                    None => {
+                        let v: Value = serde_yaml_ng::from_str(body)
+                            .map_err(|_| invalid("invalid provider YAML"))?;
+                        let p = v.get("payload").ok_or(invalid("missing rule payload"))?;
+                        owned = if p.is_null() {
+                            vec![]
+                        } else {
+                            serde_json::from_value(p.clone())
+                                .map_err(|_| invalid("invalid rule payload"))?
+                        };
+                        owned.iter().map(String::as_str).collect()
                     }
-                }
+                },
                 _ => return Err(invalid("unknown rule provider format")),
             }
         } else {
-            serde_json::from_value(cfg["payload"].clone())
-                .map_err(|_| invalid("missing inline rule payload"))?
+            owned = serde_json::from_value(cfg["payload"].clone())
+                .map_err(|_| invalid("missing inline rule payload"))?;
+            owned.iter().map(String::as_str).collect()
         };
         let count = lines.len();
         let set = match behavior {
             "domain" => Self::Domains(Domains::new(&lines)?),
             "ipcidr" => {
                 let mut rs = Vec::new();
-                for s in lines {
+                for s in &lines {
                     let n = s
                         .parse::<IpNet>()
                         .map_err(|_| invalid("invalid provider CIDR"))?;
@@ -434,6 +420,59 @@ impl Set {
         Ok((set, count))
     }
 }
+/// 规则集 YAML 最常见的写法（顶层只有 `payload:`，下面一行一个 `- 条目`，条目可带单 / 双引号）直接逐行切出来，
+/// 不经 serde 建整棵值树（20 万条的列表那样解析一遍峰值 50MB+）。有别的写法（转义、流式列表、多行、
+/// 别的顶层键……）就返回 None，交给完整的 YAML 解析
+fn payload_list(body: &str) -> Option<Vec<&str>> {
+    let mut lines = body.lines();
+    loop {
+        let line = lines.next()?;
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if line.trim_end() != "payload:" {
+            return None;
+        }
+        break;
+    }
+    // 先按行数预留：20 万条一路倍增的话，旧缓冲都留在进程里（安卓上 malloc 用过的不还给系统）
+    let mut out = Vec::with_capacity(body.bytes().filter(|&b| b == b'\n').count() + 1);
+    for line in lines {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '-']) {
+            return None;
+        }
+        let item = t.strip_prefix("- ")?.trim();
+        let item = match item.as_bytes().first() {
+            Some(b'\'') => {
+                let inner = item.strip_prefix('\'')?.strip_suffix('\'')?;
+                if inner.contains('\'') {
+                    return None;
+                }
+                inner
+            }
+            Some(b'"') => {
+                let inner = item.strip_prefix('"')?.strip_suffix('"')?;
+                if inner.contains(['"', '\\']) {
+                    return None;
+                }
+                inner
+            }
+            _ => {
+                if item.contains(" #") || item.starts_with(['[', '{', '&', '*', '!', '|', '>', '%', '@', '`']) {
+                    return None;
+                }
+                item
+            }
+        };
+        out.push(item);
+    }
+    Some(out)
+}
 pub fn bounded(reader: impl Read) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     reader.take(LIMIT as u64 + 1).read_to_end(&mut out)?;
@@ -441,4 +480,203 @@ pub fn bounded(reader: impl Read) -> io::Result<Vec<u8>> {
         return Err(invalid("provider exceeds size limit"));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod domain_tests {
+    use super::{payload_list, Domains};
+    use crate::config::invalid;
+    use regex::RegexSet;
+    use std::{collections::HashSet, io};
+
+    // 旧实现（两个 HashSet）原样留作参照
+    struct OldDomains {
+        exact: HashSet<String>,
+        suffix: HashSet<String>,
+        wild: RegexSet,
+    }
+    impl OldDomains {
+        fn new(lines: &[String]) -> io::Result<Self> {
+            let mut exact = HashSet::new();
+            let mut suffix = HashSet::new();
+            let mut wild = Vec::new();
+            for s in lines {
+                let pattern = s.trim().to_ascii_lowercase();
+                if pattern.contains(|c: char| c.is_whitespace() || "<>\"'".contains(c)) {
+                    return Err(invalid("invalid domain pattern"));
+                }
+                let all = pattern.starts_with("+.");
+                let sub = pattern.starts_with('.');
+                let name = pattern
+                    .trim_start_matches("+.")
+                    .split('.')
+                    .filter(|t| !t.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(".");
+                if name.is_empty() {
+                    continue;
+                }
+                if name.contains('*') {
+                    let pattern = name
+                        .split('.')
+                        .map(|s| {
+                            if s == "*" {
+                                "[^.]+".into()
+                            } else {
+                                regex::escape(s)
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(r"\.");
+                    let prefix = if all {
+                        r"(?:[^.]+\.)*"
+                    } else if sub {
+                        r"(?:[^.]+\.)+"
+                    } else {
+                        ""
+                    };
+                    wild.push(format!("^{prefix}{pattern}$"));
+                } else {
+                    if !sub {
+                        exact.insert(name.clone());
+                    }
+                    if all || sub {
+                        suffix.insert(name);
+                    }
+                }
+            }
+            let wild = regex::RegexSetBuilder::new(wild)
+                .size_limit(16 << 20)
+                .build()
+                .map_err(|_| invalid("invalid wildcard domain set"))?;
+            Ok(Self {
+                exact,
+                suffix,
+                wild,
+            })
+        }
+        fn matches(&self, host: &str) -> bool {
+            if host.is_empty() {
+                return false;
+            }
+            if self.exact.contains(host) || self.wild.is_match(host) {
+                return true;
+            }
+            let mut s = host;
+            while let Some((_, rest)) = s.split_once('.') {
+                if self.suffix.contains(rest) {
+                    return true;
+                }
+                s = rest
+            }
+            false
+        }
+    }
+
+
+    fn queries(entries: &[&str], seed: &mut u64) -> Vec<String> {
+        let mut rnd = || {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            *seed
+        };
+        let mut out = Vec::new();
+        for e in entries.iter().take(20000) {
+            let name = e.trim_start_matches("+.").trim_start_matches('.').to_ascii_lowercase();
+            out.push(name.clone());
+            out.push(format!("x{}.{name}", rnd() % 100));
+            out.push(format!("a.b.{name}"));
+            if let Some((_, parent)) = name.split_once('.') {
+                out.push(parent.to_owned());
+            }
+            out.push(format!("{name}x"));
+        }
+        for _ in 0..2000 {
+            out.push(format!("r{}.example{}.com", rnd() % 1000, rnd() % 50));
+        }
+        out
+    }
+
+    fn compare(entries: &[&str], label: &str) {
+        let owned: Vec<String> = entries.iter().map(|s| s.to_string()).collect();
+        let old = OldDomains::new(&owned).unwrap();
+        let new = Domains::new(entries).unwrap();
+        let mut seed = 0x9E3779B97F4A7C15;
+        let qs = queries(entries, &mut seed);
+        let mut hits = 0;
+        for q in &qs {
+            let (a, b) = (old.matches(q), new.matches(q));
+            assert_eq!(a, b, "{label}: 查询 {q} 旧 {a} 新 {b}");
+            hits += a as usize;
+        }
+        println!("{label}: {} 次查询一致（命中 {hits}）", qs.len());
+    }
+
+    #[test]
+    fn same_answers_as_hashset() {
+        let entries = [
+            "+.Example.COM", "example.org", ".sub.example.net", "a..b.com", "+.*.wild.com", "*.star.io",
+            ".*.deep.io", "+.dup.com", "dup.com", ".dup.com", "", "+.", "x.y.z",
+        ];
+        compare(&entries, "边界用例");
+    }
+
+    #[test]
+    fn payload_fast_path() {
+        assert_eq!(
+            payload_list("# c\npayload:\n  - '+.a.com'\n  - \"b.com\"\n  # x\n  - c.com\n\n").unwrap(),
+            vec!["+.a.com", "b.com", "c.com"]
+        );
+        assert!(payload_list("payload:\n  - 'it''s'\n").is_none());
+        assert!(payload_list("payload:\n  - \"a\\u0041\"\n").is_none());
+        assert!(payload_list("payload: ['a.com']\n").is_none());
+        assert!(payload_list("name: x\npayload:\n  - a.com\n").is_none());
+        assert!(payload_list("payload:\n  - a.com\nother: 1\n").is_none());
+        assert!(payload_list("payload:\n  - a.com # note\n").is_none());
+    }
+
+    /// `RULESET_CORPUS=<目录>`：真实列表上快速路径与 serde 逐条相同、新旧实现查询结果相同
+    #[test]
+    fn corpus_equivalence() {
+        let Ok(dir) = std::env::var("RULESET_CORPUS") else { return };
+        let mut paths: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            let body = std::fs::read_to_string(&path).unwrap();
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let fast = payload_list(&body).expect("快速路径应认得");
+            let v: serde_json::Value = serde_yaml_ng::from_str(&body).unwrap();
+            let slow: Vec<String> = serde_json::from_value(v["payload"].clone()).unwrap();
+            assert_eq!(fast, slow, "{name}: 快速路径与 serde 不一致");
+            if !name.contains("cidr") && name != "applications" {
+                compare(&fast, &name);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod memory_tests {
+    /// `RULESET_CORPUS=<目录>`：逐份解析目录里的规则集，报常驻与构建峰值（全局计数分配器的读数）
+    #[test]
+    fn corpus_memory() {
+        let Ok(dir) = std::env::var("RULESET_CORPUS") else { return };
+        let mut keep = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).collect();
+        names.sort();
+        for path in names {
+            let bytes = std::fs::read(&path).unwrap();
+            let name = path.file_stem().unwrap().to_string_lossy().to_string();
+            let behavior = if name.contains("cidr") { "ipcidr" } else if name == "applications" { "classical" } else { "domain" };
+            let cfg = serde_json::json!({"behavior": behavior});
+            let before = crate::heap::in_use();
+            crate::heap::reset_peak();
+            let (set, count) = super::Set::decode(&cfg, Some(&bytes)).unwrap();
+            let after = crate::heap::in_use();
+            println!("{name:14} {count:7} 条  原文 {:6} KB  常驻 {:7} KB  峰值 {:7} KB",
+                bytes.len() / 1024, (after - before) / 1024, (crate::heap::peak() - before) / 1024);
+            keep.push(set);
+        }
+    }
 }

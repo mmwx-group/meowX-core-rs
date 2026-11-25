@@ -11,6 +11,9 @@ mod direct_fetch;
 #[cfg(any(target_os="linux", windows))] mod desktop;
 #[cfg(any(target_os="linux", windows))] mod desktop_plan;
 mod dns;
+mod heap;
+#[global_allocator]
+static ALLOCATOR: heap::Counting = heap::Counting;
 mod ech;
 mod fake_ip;
 mod firewall;

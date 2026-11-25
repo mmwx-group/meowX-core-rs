@@ -66,6 +66,24 @@ pub fn stopped() {
 pub fn config() -> Option<Arc<Config>> {
     STATE.lock().unwrap().config.clone()
 }
+/// 补下本地还没有的提供者。节点提供者等它下完（没有它就没有节点）；规则集最多等 [`RULE_SET_WAIT`]，
+/// 没下完的留在后台接着下，下好即生效（规则匹配时现读规则集内容）。以前整份同步等完才返回：规则集多、
+/// 下载源直连不通（GitHub）时每个等满 20 秒，几十个要卡几分钟，界面一直「读取配置中」、连接时也不弹
+/// VPN 授权（授权在配置加载好之后才申请）。同 iOS 连接前只补缺的、限时 8 秒
+fn missing_providers(catalog: &Catalog, route: Option<Arc<Config>>) {
+    use crate::providers::Kind;
+    catalog.load_kind(Load::Missing, route.as_ref(), Some(Kind::Proxy));
+    let background = catalog.clone();
+    let (done, wait) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        background.load_kind(Load::Missing, route.as_ref(), Some(Kind::Rule));
+        let _ = done.send(());
+    });
+    if wait.recv_timeout(RULE_SET_WAIT).is_err() {
+        observe::log("info", "规则集还在下载，先启动，下好后自动生效");
+    }
+}
+const RULE_SET_WAIT: Duration = Duration::from_secs(8);
 pub fn nameservers(host: &str) -> Vec<String> {
     let s = STATE.lock().unwrap();
     crate::provider_dns::upstreams(&s.raw["dns"], &s.catalog.rules, host)
@@ -434,11 +452,12 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         };
         let raw = read(&home.join("config.yaml"), "")?;
         let catalog = Catalog::new(&raw, &home)?;
-        catalog.load(Load::Missing);
+        catalog.load(Load::Cached);
+        missing_providers(&catalog, None);
         if catalog.iter().any(|p| p.uses_outbound()) {
             catalog.load(Load::Cached);
             let (bootstrap, _) = compiled(&raw, &arg["selected-map"], &catalog)?;
-            catalog.load_with(Load::Missing, Some(&Arc::new(bootstrap)));
+            missing_providers(&catalog, Some(Arc::new(bootstrap)));
         }
         let mut s = STATE.lock().unwrap();
         if s.generation != gen {
@@ -690,7 +709,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         }
         "getMemory" => json!(memory().to_string()),
         "getCoreStatus" => text(
-            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len()}),
+            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len()}),
         ),
         "getExternalProviders" => text(json!(s
             .catalog
@@ -748,20 +767,9 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
     };
     Ok(output)
 }
+/// 内核自己的堆（见 `heap`）；进程常驻内存把同进程的 Flutter 界面也算进去了
 fn memory() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|s| {
-            s.lines().find_map(|l| {
-                l.strip_prefix("VmRSS:")?
-                    .split_whitespace()
-                    .next()?
-                    .parse::<u64>()
-                    .ok()
-            })
-        })
-        .unwrap_or(0)
-        * 1024
+    crate::heap::in_use()
 }
 #[derive(Serialize)]
 struct Reply<'a> {
