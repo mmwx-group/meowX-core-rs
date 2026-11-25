@@ -29,6 +29,7 @@ pub enum Kind {
     Hysteria2,
     Vless,
     Vmess,
+    Ssh,
 }
 
 #[derive(Deserialize)]
@@ -145,6 +146,8 @@ pub struct Proxy {
     wg_opts: crate::wireguard::Options,
     #[serde(skip)]
     pub wg: Option<crate::wireguard::Peer>,
+    #[serde(skip)]
+    pub ssh: Option<crate::ssh::Plan>,
 }
 fn proxy_uuid<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<uuid::Uuid>, D::Error> {
     let Some(id) = Option::<String>::deserialize(de)? else {
@@ -240,6 +243,7 @@ impl Proxy {
         let hy_options = crate::hysteria2::Options::take(&mut fields)?;
         let shadow_tls = crate::shadow_tls::Plan::take(&mut fields)?;
         let obfs = crate::obfs::Plan::take(&mut fields)?;
+        let ssh = crate::ssh::Options::take(&mut fields)?;
         let mut p: Self = serde_json::from_value(fields).map_err(|err| {
             // A type error may quote a password, key or identifier. Report only field names.
             let message = err.to_string();
@@ -259,6 +263,11 @@ impl Proxy {
             io::Error::new(io::ErrorKind::InvalidData, detail)
         })?;
         p.hy_options = hy_options;
+        if p.kind == Kind::Ssh {
+            p.ssh = Some(crate::ssh::Plan::build(ssh, p.password.as_deref())?);
+        } else if ssh.is_some() {
+            return Err(invalid("SSH options on other protocol"));
+        }
         p.shadow_tls = shadow_tls;
         if let Some(options) = obfs {
             p.obfs = options.build(p.kind, p.port)?;
@@ -409,6 +418,9 @@ impl Proxy {
                     && [&p.username, &p.password]
                         .iter()
                         .all(|v| v.as_ref().is_none_or(|s| !s.is_empty() && s.len() <= 255))
+            }
+            Kind::Ssh => {
+                !tls && p.uuid.is_none() && p.username.as_ref().is_some_and(|s| !s.is_empty())
             }
             Kind::Vless | Kind::Vmess => {
                 p.username.is_none() && p.password.is_none() && p.uuid.is_some()

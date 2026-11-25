@@ -21,8 +21,7 @@ webpki-roots = "1"
 rustls-pemfile = "2"
 ring = "0.17"
 boringtun = {version="0.7", default-features=false}
-ml-kem = {version="0.2",features=["zeroize"]}
-kem = "0.3.0-pre.0"
+ml-kem = {version="0.3",features=["zeroize","getrandom"]}
 rand_core06 = {package="rand_core",version="0.6",features=["getrandom"]}
 ctr = "0.9"
 zeroize = "1"
@@ -67,6 +66,8 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 chacha20poly1305 = "0.10"
+# SSH outbound (type: ssh). Apache-2.0; ring backend so no C toolchain beyond the NDK.
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

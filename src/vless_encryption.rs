@@ -10,8 +10,7 @@ use base64::{
     Engine,
 };
 use blake3::hazmat::HasherExt;
-use kem::{Decapsulate, Encapsulate};
-use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem768, TryKeyInit};
 use ring::aead;
 use std::{
     io,
@@ -24,7 +23,7 @@ use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
 
-type KemPublic = <MlKem768 as KemCore>::EncapsulationKey;
+type KemPublic = <MlKem768 as Kem>::EncapsulationKey;
 type Ctr = ctr::Ctr128BE<aes::Aes256>;
 fn ctr(key: &[u8], iv: &[u8]) -> Ctr {
     Ctr::new((&blake3::derive_key("VLESS", key)).into(), iv[..16].into())
@@ -228,9 +227,9 @@ impl Plan {
                     }) {
                         return Err(invalid("noncanonical VLESS ML-KEM public key"));
                     }
-                    Peer::MlKem(Box::new(KemPublic::from_bytes(
-                        raw.as_slice().try_into().unwrap(),
-                    )))
+                    Peer::MlKem(Box::new(KemPublic::new_from_slice(&raw).map_err(|_| {
+                        invalid("invalid VLESS ML-KEM public key")
+                    })?))
                 }
                 _ => return Err(invalid("invalid VLESS encryption key length")),
             };
@@ -263,9 +262,7 @@ impl Plan {
                     )
                 }
                 Peer::MlKem(pk) => {
-                    let (ct, key) = pk
-                        .encapsulate(&mut rand_core06::OsRng)
-                        .map_err(|_| invalid("VLESS ML-KEM encapsulation failed"))?;
+                    let (ct, key) = pk.encapsulate();
                     (ct.to_vec(), key.to_vec())
                 }
             };
@@ -352,16 +349,16 @@ impl Plan {
             let send = Cipher::new(&encrypted_ticket, &united);
             (united, send, ReceiveState::Resuming(ticket.bytes))
         } else {
-            let (dk, pk) = MlKem768::generate(&mut rand_core06::OsRng);
+            let (dk, pk) = MlKem768::generate_keypair();
             let x = xkey();
-            let mut public = pk.as_bytes().to_vec();
+            let mut public = pk.to_bytes().to_vec();
             public.extend(PublicKey::from(&x).as_bytes());
             head.extend(auth.seal(&((public.len() + 16) as u16).to_be_bytes(), &[])?);
             head.extend(auth.seal(&public, &[])?);
             self.padded(&mut wire, head, &mut auth).await?;
             let server = auth.open(block(&mut wire, 1136).await?, &[], true)?;
             let ml = dk
-                .decapsulate(server[..1088].try_into().unwrap())
+                .decapsulate_slice(&server[..1088])
                 .map_err(|_| invalid("VLESS ML-KEM decapsulation failed"))?;
             let pfs = Zeroizing::new([ml.as_slice(), &shared(&x, &server[1088..])?].concat());
             let united = Zeroizing::new([pfs.as_slice(), nfs.as_slice()].concat());
@@ -611,6 +608,18 @@ impl AsyncWrite for Writer {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn ml_kem_wire_sizes_and_round_trip() {
+        use ml_kem::{Decapsulate, Encapsulate, Kem, KeyExport, MlKem768, TryKeyInit};
+        let (dk, ek) = MlKem768::generate_keypair();
+        let public = ek.to_bytes();
+        assert_eq!(public.len(), 1184);
+        let peer = super::KemPublic::new_from_slice(&public).unwrap();
+        let (ct, key) = peer.encapsulate();
+        assert_eq!(ct.len(), 1088);
+        assert_eq!(dk.decapsulate_slice(&ct).unwrap(), key);
+        assert!(super::KemPublic::new_from_slice(&public[1..]).is_err());
+    }
     #[test]
     fn binary_context_matches_standard_blake3_for_both_tree_depths() {
         for n in [16, 32, 64, 1024, 1120, 1216] {
