@@ -709,7 +709,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         }
         "getMemory" => json!(memory().to_string()),
         "getCoreStatus" => text(
-            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len()}),
+            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len(),"app-rss":process_rss()}),
         ),
         "getExternalProviders" => text(json!(s
             .catalog
@@ -770,6 +770,22 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
 /// 内核自己的堆（见 `heap`）；进程常驻内存把同进程的 Flutter 界面也算进去了
 fn memory() -> u64 {
     crate::heap::in_use()
+}
+/// 整个 App 进程的常驻内存（内核与 Flutter 界面、GPU 在同一个进程里），内存明细里与内核堆并列显示
+fn process_rss() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("VmRSS:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .unwrap_or(0)
+        * 1024
 }
 #[derive(Serialize)]
 struct Reply<'a> {
