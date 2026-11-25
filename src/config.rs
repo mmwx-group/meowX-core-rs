@@ -230,6 +230,13 @@ impl Proxy {
     }
     pub fn decode(node: &Value, roots: &[String]) -> io::Result<Self> {
         let mut fields = node.clone();
+        // 妙妙屋X 主控给 AnyTLS 等节点同时下发 fingerprint 与 tls-fingerprint（同一个证书指纹）；后者是前者的别名，
+        // 两个都在时 serde 报重复字段、整个节点被丢掉。有 fingerprint 时以它为准
+        if let Some(map) = fields.as_object_mut() {
+            if map.contains_key("fingerprint") {
+                map.remove("tls-fingerprint");
+            }
+        }
         let hy_options = crate::hysteria2::Options::take(&mut fields)?;
         let shadow_tls = crate::shadow_tls::Plan::take(&mut fields)?;
         let obfs = crate::obfs::Plan::take(&mut fields)?;

@@ -303,3 +303,15 @@ rules: ['DST-PORT,123,REJECT', 'SUB-RULE,(NETWORK,UDP),nested', 'MATCH,pick', 'M
     let global = Config::parse(format!("mode: global\n{base}").as_bytes()).unwrap();
     assert!(matches!(global.select_udp(src, dst), Target::Proxy(0)));
 }
+
+#[test]
+fn anytls_node_with_both_fingerprint_spellings_is_kept() {
+    // 妙妙屋X 主控的 AnyTLS 节点同时带 fingerprint 与 tls-fingerprint（同一个值）
+    let pin = "dcf2567f2b6b9f8b91d5113bffc45fba742eabdadfadb6c95299808b1520253a";
+    let node = serde_json::json!({
+        "name": "anytls-hol", "type": "anytls", "server": "2405:84c0:8032:5a00::", "port": 40201,
+        "password": "p", "udp": true, "tls": true, "skip-cert-verify": true, "network": "tcp",
+        "tls-fingerprint": pin, "fingerprint": pin,
+    });
+    assert!(crate::config::Proxy::decode(&node, &[]).is_ok());
+}
