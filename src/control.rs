@@ -443,6 +443,9 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
     s.checks.update(&cfg,&catalog,&view);
+    if let Some(old) = &s.config {
+        cfg.groups.inherit(&old.groups);
+    }
     if let Some(old)=s.config.replace(cfg) {old.dns_cache.clear();}
     crate::dns_trace::clear();
     s.catalog = catalog;
