@@ -187,6 +187,7 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         "dns",
         "ipv6",
         "unified-delay",
+        "tcp-concurrent",
         "priority-rules",
         "sub-rules",
         "tls",
@@ -378,6 +379,7 @@ fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
 }
 fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<()> {
     let Prepared { catalog, cfg, view } = prepared;
+    crate::socket::configure_keepalive(&raw);
     configure_listener(s, &raw)?;
     crate::fake_ip::configure_sets(
         &raw["dns"],

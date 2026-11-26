@@ -454,3 +454,68 @@ async fn reject_drop_holds_tcp_silently_until_app_closes() -> io::Result<()> {
     assert!(result.is_err());
     Ok(())
 }
+
+/// 只放行回环地址的网络：别的地址在 protect 这一步就失败，模拟「这个候选连不上」
+#[derive(Clone, Copy)]
+struct LoopbackOnly;
+impl Network for LoopbackOnly {
+    fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+        Ok(())
+    }
+    fn protect_to(&self, _: crate::socket::Handle, ip: std::net::IpAddr) -> io::Result<()> {
+        if ip.is_loopback() {
+            Ok(())
+        } else {
+            Err(io::Error::other("unreachable candidate"))
+        }
+    }
+    async fn resolve(&self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
+        Err(io::Error::other("loopback fixtures use literal endpoints"))
+    }
+}
+
+/// tcp-concurrent：候选地址里排在前面的石沉大海时，开启则同时连接、立刻用上能通的那个；
+/// 关闭则逐个试，但不通的候选最多占 3 秒，不会把整个握手时限耗光
+#[tokio::test]
+async fn tcp_concurrent_races_candidates_and_serial_dial_bounds_each_attempt() -> io::Result<()> {
+    use crate::relay::first_connected;
+    let black_hole: std::net::SocketAddr = "192.0.2.1:443".parse().unwrap();
+    let live: std::net::SocketAddr = "192.0.2.2:443".parse().unwrap();
+    let refused: std::net::SocketAddr = "192.0.2.3:443".parse().unwrap();
+    // 第一个候选永远不返回，第二个立刻连上，第三个立刻被拒
+    let dial = |addr: std::net::SocketAddr| async move {
+        if addr == black_hole {
+            std::future::pending::<()>().await;
+        }
+        if addr == refused {
+            return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "refused"));
+        }
+        Ok(addr)
+    };
+    let started = std::time::Instant::now();
+    assert_eq!(first_connected(&[black_hole, refused, live], true, dial).await?, live);
+    assert!(started.elapsed() < Duration::from_millis(500), "{:?}", started.elapsed());
+
+    let started = std::time::Instant::now();
+    assert_eq!(first_connected(&[black_hole, live], false, dial).await?, live);
+    let serial = started.elapsed();
+    assert!(serial >= Duration::from_millis(2900) && serial < Duration::from_millis(4000), "{serial:?}");
+
+    // 全部失败时报错而不是挂住；只有一个候选时不加单独的时限
+    assert_eq!(first_connected(&[refused, refused], true, dial).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+    assert_eq!(first_connected(&[refused, refused], false, dial).await.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+    assert!(first_connected::<std::net::SocketAddr, _, _>(&[], true, dial).await.is_err());
+    assert_eq!(first_connected(&[live], false, dial).await?, live);
+
+    // 接到真实拨号上：节点域名在 hosts 里有两个地址，第一个连不上，两种模式都落到能通的那个
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let port = listener.local_addr()?.port();
+    for concurrent in [true, false] {
+        let profile = serde_json::json!({"tcp-concurrent":concurrent,"hosts":{"node.test":["192.0.2.1","127.0.0.1"]},"rules":["MATCH,DIRECT"]});
+        let cfg = Config::parse(&serde_json::to_vec(&profile)?)?;
+        assert_eq!(cfg.tcp_concurrent, concurrent);
+        let stream = tokio::time::timeout(Duration::from_secs(5), crate::relay::dial_host(&cfg, &LoopbackOnly, "node.test", port)).await??;
+        assert_eq!(stream.peer_addr()?, (Ipv4Addr::LOCALHOST, port).into());
+    }
+    Ok(())
+}

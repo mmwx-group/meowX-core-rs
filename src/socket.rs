@@ -38,6 +38,35 @@ pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// keep-alive 设置：高 32 位是空闲多久开始探测，低 32 位是探测间隔，单位秒；0 表示不开。
+/// 进程级，同 mihomo 的 keepalive 包。
+static KEEPALIVE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 按配置里的 keep-alive-interval / keep-alive-idle / disable-keep-alive 设置出站 TCP 的 keepalive，
+/// 对端悄悄消失的连接由系统探测出来并关掉。Android 上不开：同 mihomo（它在 Android 强制
+/// disable-keep-alive），探测包会不停唤醒基带。
+pub fn configure_keepalive(raw: &serde_json::Value) {
+    let seconds = |key: &str| raw[key].as_u64().unwrap_or(0).min(u64::from(u32::MAX));
+    let interval = seconds("keep-alive-interval");
+    let idle = match seconds("keep-alive-idle") {
+        0 => interval,
+        n => n,
+    };
+    let enabled = cfg!(not(target_os = "android")) && raw["disable-keep-alive"] != true && interval > 0;
+    KEEPALIVE.store(if enabled { idle << 32 | interval } else { 0 }, std::sync::atomic::Ordering::Relaxed);
+}
+/// 给一个即将拨出的 TCP socket 套上当前的 keepalive 设置
+pub fn apply_keepalive(socket: &tokio::net::TcpSocket) {
+    let packed = KEEPALIVE.load(std::sync::atomic::Ordering::Relaxed);
+    if packed == 0 {
+        return;
+    }
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(std::time::Duration::from_secs(packed >> 32))
+        .with_interval(std::time::Duration::from_secs(packed & u64::from(u32::MAX)));
+    let _ = socket2::SockRef::from(socket).set_tcp_keepalive(&keepalive);
+}
+
 #[cfg(unix)]
 pub type Handle = std::os::fd::RawFd;
 #[cfg(windows)]
@@ -49,4 +78,26 @@ pub fn handle(socket: &impl std::os::fd::AsRawFd) -> Handle {
 #[cfg(windows)]
 pub fn handle(socket: &impl std::os::windows::io::AsRawSocket) -> Handle {
     socket.as_raw_socket()
+}
+
+#[cfg(test)]
+mod keepalive_tests {
+    use serde_json::json;
+
+    #[test]
+    fn keepalive_follows_config_and_can_be_disabled() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let enabled = |raw: serde_json::Value| {
+            super::configure_keepalive(&raw);
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            super::apply_keepalive(&socket);
+            socket2::SockRef::from(&socket).keepalive().unwrap()
+        };
+        assert!(!enabled(json!({})));
+        assert!(enabled(json!({"keep-alive-interval":30})));
+        assert!(enabled(json!({"keep-alive-interval":15,"keep-alive-idle":600})));
+        assert!(!enabled(json!({"keep-alive-interval":30,"disable-keep-alive":true})));
+        assert!(!enabled(json!({"keep-alive-interval":0})));
+        super::configure_keepalive(&json!({}));
+    }
 }
