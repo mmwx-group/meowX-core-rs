@@ -413,11 +413,13 @@ fn share_links_keep_required_transports_and_tls_constraints() {
     ];
     let nodes =
         crate::provider_nodes::decode(&Value::Null, Some(links.join("\n").as_bytes())).unwrap();
-    assert_eq!(nodes.usable, vec!["good", "Grpc"]);
+    // 最后一条带 alterId 2：按 0 处理，节点可用
+    assert_eq!(nodes.usable, vec!["good", "Grpc", "VM"]);
     assert_eq!(nodes.declared.len(), links.len());
     assert_eq!(nodes.declared[4]["grpc-opts"]["grpc-service-name"], "Meow");
     for (i, bad) in links.iter().enumerate().skip(1) {
-        if i == 4 {
+        // 4 是可用的 gRPC 节点，7 是带 alterId 的 VMess（按 0 处理，可用）
+        if i == 4 || i == 7 {
             continue;
         }
         assert!(crate::provider_nodes::decode(&Value::Null, Some(bad.as_bytes())).is_err());
@@ -466,23 +468,80 @@ fn reality_capability_preserves_nodes_and_group_members() {
 }
 
 #[test]
-fn socket_tuning_keys_are_ignored_with_warning_not_disabled() {
+fn unmodelled_node_keys_are_ignored_with_warning_unless_they_touch_identity_or_wire_format() {
+    let node = |name: &str, extra: Value| {
+        let mut n = json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
+        n.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        n
+    };
     let raw = json!({
         "proxies":[
-            {"name":"tuned","type":"socks5","server":"127.0.0.1","port":1080,
-             "tfo":true,"mptcp":true,"ip-version":"ipv4-prefer","interface-name":"wlan0","routing-mark":6666},
-            {"name":"bad","type":"socks5","server":"127.0.0.1","port":1080,"unknown-param":"x"}],
-        "proxy-groups":[{"name":"G","type":"select","proxies":["tuned","bad"]}]});
+            node("tuned", json!({"tfo":true,"mptcp":true,"ip-version":"ipv4-prefer","interface-name":"wlan0","routing-mark":6666})),
+            // mihomo 文档里 AnyTLS 示例自带的三个键
+            {"name":"anytls","type":"anytls","server":"127.0.0.1","port":443,"password":"p",
+             "idle-session-check-interval":30,"idle-session-timeout":30,"min-idle-session":0},
+            // 常见 WARP 配置
+            {"name":"warp","type":"wireguard","server":"127.0.0.1","port":51820,"ip":"172.16.0.2","udp":true,
+             "private-key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=","public-key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo=",
+             "remote-dns-resolve":true,"dns":["1.1.1.1"]},
+            {"name":"old-vmess","type":"vmess","server":"127.0.0.1","port":443,"uuid":"00112233-4455-6677-8899-aabbccddeeff","alterId":64,"cipher":"auto"},
+            {"name":"grpc","type":"trojan","server":"127.0.0.1","port":443,"password":"p","network":"grpc",
+             "grpc-opts":{"grpc-service-name":"svc","grpc-user-agent":"x","ping-interval":30}},
+            node("future", json!({"some-new-tuning-key":"private-value"})),
+            // 自定义 CA、未建模的选项块：不能悄悄去掉
+            node("custom-ca", json!({"ca-str":"-----BEGIN CERTIFICATE-----"})),
+            node("restls", json!({"restls-opts":{"password":"x"}})),
+            {"name":"reality","type":"vless","server":"127.0.0.1","port":443,"uuid":"00112233-4455-6677-8899-aabbccddeeff",
+             "reality-opts":{"public-key":"jNXHt1yRo0vDuchQlIP6Z0ZvjT3KtzVI-T4E7RoLJS0","unknown-reality-key":1}}],
+        "proxy-groups":[{"name":"G","type":"select","proxies":["tuned","anytls","warp","old-vmess","grpc","future","custom-ca","restls","reality"]}]});
     let catalog = Catalog::new(&raw, Path::new("")).unwrap();
     let view = catalog.expand(&raw).unwrap().0;
-    assert_eq!(view["disabled-nodes"], json!(["bad"]));
-    assert!(view["proxies"].as_array().unwrap().iter().any(|p| p["name"] == "tuned"));
+    assert_eq!(view["disabled-nodes"], json!(["custom-ca", "reality", "restls"]));
     let warnings = view["profile-warnings"].as_array().unwrap();
-    let ignored: Vec<_> = warnings.iter().filter(|w| w["code"] == "ignored-key").collect();
-    assert_eq!(ignored.len(), 1);
-    assert_eq!(ignored[0]["node"], "tuned");
-    assert!(ignored[0]["message"].as_str().unwrap().contains("tfo"));
-    assert!(crate::config::Proxy::decode(&raw["proxies"][0], &[]).is_ok());
+    let ignored = |node: &str| {
+        warnings
+            .iter()
+            .find(|w| w["code"] == "ignored-key" && w["node"] == node)
+            .map(|w| w["message"].as_str().unwrap().to_owned())
+            .unwrap_or_default()
+    };
+    assert!(ignored("tuned").contains("tfo"));
+    for key in ["idle-session-check-interval", "idle-session-timeout", "min-idle-session"] {
+        assert!(ignored("anytls").contains(key), "{key}");
+    }
+    assert!(ignored("warp").contains("remote-dns-resolve") && ignored("warp").contains("dns"));
+    assert!(ignored("old-vmess").contains("alterId"));
+    assert!(ignored("grpc").contains("grpc-user-agent") && ignored("grpc").contains("ping-interval"));
+    assert!(ignored("future").contains("some-new-tuning-key"));
+    // 告警只带键名，不带值
+    assert!(!warnings.iter().any(|w| w.to_string().contains("private-value")));
+    for name in ["custom-ca", "restls", "reality"] {
+        assert!(warnings.iter().any(|w| w["code"] == "node-disabled" && w["node"] == name), "{name}");
+    }
+}
+
+#[test]
+fn direct_nodes_route_directly_and_shadow_tls_requires_v3() {
+    let ss = |name: &str, opts: Value| json!({"name":name,"type":"ss","server":"127.0.0.1","port":443,"cipher":"aes-128-gcm","password":"p","plugin":"shadow-tls","plugin-opts":opts});
+    let raw = json!({
+        "proxies":[
+            {"name":"直连","type":"direct","interface-name":"wlan0"},
+            ss("stls3", json!({"host":"a.com","password":"x","version":3})),
+            ss("stls2", json!({"host":"a.com","password":"x","version":2})),
+            ss("stls-default", json!({"host":"a.com","password":"x"}))],
+        "proxy-groups":[{"name":"G","type":"select","proxies":["直连","stls3","stls2","stls-default"]}],
+        "rules":["DOMAIN,direct.test,直连","MATCH,G"]});
+    let catalog = Catalog::new(&raw, Path::new("")).unwrap();
+    let view = catalog.expand(&raw).unwrap().0;
+    assert_eq!(view["disabled-nodes"], json!(["stls-default", "stls2"]));
+    assert!(view["profile-warnings"].as_array().unwrap().iter().any(|w| w["node"] == "stls2" && w["message"].as_str().unwrap().contains("ShadowTLS v3")));
+    assert_eq!(view["proxy-groups"][0]["proxies"], json!(["直连", "stls3"]));
+    let cfg = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert!(matches!(cfg.target("直连"), Some(Target::Direct)));
+    // 组默认选第一个成员，即直连节点
+    assert!(matches!(cfg.target("G"), Some(Target::Direct)));
+    let (src, dst) = ("10.0.0.1:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+    assert!(matches!(cfg.decide_http(src, dst, false, "direct.test", None, false, true).unwrap().target, Target::Direct));
 }
 
 #[test]

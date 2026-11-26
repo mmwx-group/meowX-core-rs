@@ -23,6 +23,39 @@ impl std::fmt::Display for Diagnostic {
     }
 }
 impl std::error::Error for Diagnostic {}
+/// 模型里没有、又不能安全忽略的节点键：涉及证书与凭据的，或会改变线路格式的。带这些键的节点仍然禁用。
+/// 另外，名字以 -opts / -option / -options 结尾的未建模选项块也不忽略（它们整块改写传输方式）。
+const STRICT_NODE_KEYS: &[&str] = &[
+    "ca", "ca-str", "certificate", "auth", "auth-str", "token",
+    // SSH 的主机密钥校验写在了别的类型的节点上
+    "host-key", "host-key-algorithms",
+    "protocol", "protocol-param", "obfs-param", "obfs-protocol",
+];
+/// 选项块里出现未建模的键时，可以到这些块里去掉它（reality-opts、ech-opts 涉及服务端身份，不在其列）
+const LENIENT_BLOCKS: &[&str] = &["ws-opts", "grpc-opts", "h2-opts", "http-opts", "smux"];
+/// serde 的「unknown field `x`」里的 x（只接受形如键名的内容，报错文本可能带用户数据）
+fn field_in<'a>(message: &'a str, prefix: &str) -> Option<&'a str> {
+    let (name, _) = message.strip_prefix(prefix)?.split_once('`')?;
+    (name.len() <= 48 && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
+        .then_some(name)
+}
+/// 去掉一个可以忽略的未知键；不可忽略或找不到时返回 false
+fn drop_unknown_key(fields: &mut Value, key: &str) -> bool {
+    if STRICT_NODE_KEYS.contains(&key) || ["-opts", "-option", "-options"].iter().any(|s| key.ends_with(s)) {
+        return false;
+    }
+    let Some(map) = fields.as_object_mut() else { return false };
+    if map.remove(key).is_some() {
+        return true;
+    }
+    LENIENT_BLOCKS
+        .iter()
+        .any(|block| map.get_mut(*block).and_then(Value::as_object_mut).is_some_and(|m| m.remove(key).is_some()))
+}
+/// 带一条可以展示给用户的固定说明
+pub(crate) fn diagnostic(msg: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, Diagnostic(msg.into()))
+}
 pub fn invalid(msg: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, Diagnostic(msg.into()))
 }
@@ -248,6 +281,12 @@ impl Proxy {
                 .is_some_and(|s| s.eq_ignore_ascii_case("UDP"))
     }
     pub fn decode(node: &Value, roots: &[String]) -> io::Result<Self> {
+        Self::decode_lenient(node, roots).map(|(proxy, _)| proxy)
+    }
+    /// 同 decode，另外返回被忽略的键。模型里没有的键只要不涉及证书、凭据、不改变线路格式，就去掉并告警，
+    /// 不再因此禁用整个节点（同 concord / meow-rs）；mihomo 新增一个调优键时不必跟着改代码。
+    pub fn decode_lenient(node: &Value, roots: &[String]) -> io::Result<(Self, Vec<String>)> {
+        let mut ignored = Vec::new();
         let mut fields = node.clone();
         // 妙妙屋X 主控给 AnyTLS 等节点同时下发 fingerprint 与 tls-fingerprint（同一个证书指纹）；后者是前者的别名，
         // 两个都在时 serde 报重复字段、整个节点被丢掉。有 fingerprint 时以它为准
@@ -256,7 +295,14 @@ impl Proxy {
                 map.remove("tls-fingerprint");
             }
             for key in IGNORED_NODE_KEYS {
-                map.remove(*key);
+                if map.remove(*key).is_some() {
+                    ignored.push((*key).to_owned());
+                }
+            }
+            // 旧面板仍下发 alterId 1/2/64。服务端只要支持 AEAD（v2ray 4.28 起）就不看它，按 0 处理
+            if map.get("alterId").is_some_and(|v| *v != 0) {
+                map.insert("alterId".into(), Value::from(0));
+                ignored.push("alterId（按 0 处理）".to_owned());
             }
         }
         let hy_options = crate::hysteria2::Options::take(&mut fields)?;
@@ -268,35 +314,36 @@ impl Proxy {
         } else {
             None
         };
-        let mut p: Self = serde_json::from_value(fields).map_err(|err| {
+        let mut p: Self = loop {
+            let err = match serde_json::from_value::<Self>(fields.clone()) {
+                Ok(p) => break p,
+                Err(err) => err,
+            };
             // A type error may quote a password, key or identifier. Report only field names.
             let message = err.to_string();
+            if let Some(key) = field_in(&message, "unknown field `") {
+                if ignored.len() < 24 && drop_unknown_key(&mut fields, key) {
+                    ignored.push(key.to_owned());
+                    continue;
+                }
+            }
             for (prefix, reason) in [
                 ("unknown field `", "无法识别的节点字段"),
                 ("missing field `", "缺少节点字段"),
             ] {
-                if let Some((name, _)) = message
-                    .strip_prefix(prefix)
-                    .and_then(|rest| rest.split_once('`'))
-                {
-                    if name.len() <= 48
-                        && name
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-                    {
-                        return io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            Diagnostic(format!("{reason} {name}").into()),
-                        );
-                    }
+                if let Some(name) = field_in(&message, prefix) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        Diagnostic(format!("{reason} {name}").into()),
+                    ));
                 }
             }
-            if message.starts_with("unknown variant") {
+            return Err(if message.starts_with("unknown variant") {
                 invalid("节点类型或选项不受支持")
             } else {
                 invalid("节点字段值的类型或格式错误")
-            }
-        })?;
+            });
+        };
         p.hy_options = hy_options;
         if p.kind == Kind::Ssh {
             p.ssh = Some(crate::ssh::Plan::build(ssh, p.password.as_deref())?);
@@ -557,7 +604,7 @@ impl Proxy {
         {
             return Err(invalid("unsupported outbound options"));
         }
-        Ok(p)
+        Ok((p, ignored))
     }
 }
 
@@ -618,6 +665,9 @@ struct Document {
     mode: Option<String>,
     #[serde(default, rename = "disabled-nodes")]
     disabled_nodes: Vec<String>,
+    /// type: direct 的具名节点
+    #[serde(default, rename = "direct-nodes")]
+    direct_nodes: Vec<String>,
     #[serde(default)]
     hosts: Value,
     #[serde(default)]
@@ -908,6 +958,11 @@ impl Config {
         for disabled in &doc.disabled_nodes {
             if targets.insert(disabled.clone(), Target::Reject).is_some() {
                 return Err(invalid("reserved or duplicate disabled proxy name"));
+            }
+        }
+        for name in &doc.direct_nodes {
+            if targets.insert(name.clone(), Target::Direct).is_some() {
+                return Err(invalid("reserved or duplicate proxy name"));
             }
         }
         for (i, p) in proxies.iter().enumerate() {

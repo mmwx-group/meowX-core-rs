@@ -174,6 +174,7 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         "proxy-groups",
         "rules",
         "disabled-nodes",
+        "direct-nodes",
         "sniffer",
         "tun",
         "hosts",
@@ -212,6 +213,10 @@ fn proxies(raw: &V, sel: &V) -> V {
         );
         names.push(n.to_string());
     }
+    // 组成员里可能出现这两个内置目标；不进 GLOBAL 的成员列表
+    for (n, t) in [("REJECT-DROP", "RejectDrop"), ("PASS", "Pass")] {
+        map.insert(n.into(), json!({"name":n,"type":t}));
+    }
     for p in rows(raw, "proxies") {
         let n = string(p, "name");
         names.push(n.to_owned());
@@ -221,6 +226,7 @@ fn proxies(raw: &V, sel: &V) -> V {
             "vless" => "Vless",
             "http" => "Http",
             "socks5" => "Socks5",
+            "direct" => "Direct",
             s => s,
         };
         map.insert(n.into(), json!({"name":n,"type":t}));

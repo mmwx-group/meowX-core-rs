@@ -43,6 +43,10 @@ impl Plan {
         if snell && opts["version"] != 3 {
             return Err(invalid("Snell requires ShadowTLS version 3"));
         }
+        // 只实现了 v3。mihomo 不写 version 时是 v2；以前 Shadowsocks 这边不检查，v2 的节点按 v3 握手，连不上也没有提示
+        if opts["version"] != 3 {
+            return Err(crate::config::diagnostic("仅支持 ShadowTLS v3（plugin-opts 里写 version: 3）"));
+        }
         let password = opts["password"]
             .as_str()
             .filter(|s| !s.is_empty())
