@@ -438,7 +438,9 @@ async fn run_network(
                             let (cfg,p)=(config.clone(),platform.clone());
                             tasks.spawn(async move{
                                 let _=client.set_nodelay(true);
-                                let _=relay(client,flow,&cfg,p.as_ref()).await;
+                                // 这条连接 panic 也要还回端口，否则 NAT 条目一直算在用
+                                use futures_util::FutureExt;
+                                let _=std::panic::AssertUnwindSafe(relay(client,flow,&cfg,p.as_ref())).catch_unwind().await;
                                 remote.port()
                             });
                         }
@@ -549,13 +551,15 @@ fn start(
     let (stop, rx) = oneshot::channel();
     let current_platform = p.clone();
     let worker = thread::Builder::new().name("meow-rust-tun".into()).spawn(move || {
-        let result = runtime.block_on(async {
+        // 主循环 panic 也要告诉 Java，交给它原有的自动恢复（以前 abort 会带崩整个 App）
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| runtime.block_on(async {
             tokio::select! {
                 biased;
                 _ = rx => None,
                 result = run(tun, listener, nat, ip, mtu as usize, live, p.clone()) => Some(result),
             }
-        });
+        })))
+        .unwrap_or_else(|_| Some(Err(io::Error::other("内核内部错误，详见日志"))));
         if let Some(result) = result {
             let reason = match result {
                 Ok(()) => "TUN packet stream ended".to_owned(),
@@ -585,7 +589,12 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_start(
     mtu: jint,
     network_handover: jboolean,
 ) -> jlong {
-    match start(&mut env, owner, fd, yaml, local, mtu, network_handover != 0) {
+    crate::control::install_panic_log();
+    let started = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        start(&mut env, owner, fd, yaml, local, mtu, network_handover != 0)
+    }))
+    .unwrap_or_else(|_| Err(io::Error::other("内核内部错误，详见日志")));
+    match started {
         Ok(s) => Box::into_raw(Box::new(s)) as jlong,
         Err(e) => {
             let _ = env.throw_new("java/io/IOException", e.to_string());
@@ -600,7 +609,8 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_rebind(
     // RustTunnel serializes rebind and close on the Java handle.
     let Some(s) = (unsafe { (handle as *const Session).as_ref() }) else { return 0; };
     if s.worker.is_finished() { return 0; }
-    update_network_label();
+    // panic 不能穿出 JNI 边界
+    if std::panic::catch_unwind(update_network_label).is_err() { return 0; }
     if let Some(generation) = &s.live_handover {
         generation.send_modify(|n| *n = n.wrapping_add(1));
         return 1;
@@ -630,7 +640,9 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_reload(
 ) -> jboolean {
     // RustTunnel serializes reload and close on the Java handle.
     let Some(s) = (unsafe { (handle as *const Session).as_ref() }) else { return 0; };
-    match reload(&mut env, s, yaml) {
+    let reloaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| reload(&mut env, s, yaml)))
+        .unwrap_or_else(|_| Err(io::Error::other("内核内部错误，详见日志")));
+    match reloaded {
         Ok(applied) => applied.into(),
         Err(e) => {
             let _ = env.throw_new("java/io/IOException", e.to_string());
@@ -646,9 +658,11 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_stop(
 ) {
     if handle != 0 {
         let s = unsafe { Box::from_raw(handle as *mut Session) };
-        let _ = s.stop.send(());
-        let _ = s.worker.join();
-        CURRENT.lock().unwrap().take();
-        crate::control::stopped();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _ = s.stop.send(());
+            let _ = s.worker.join();
+            CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            crate::control::stopped();
+        }));
     }
 }

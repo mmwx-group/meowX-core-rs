@@ -38,6 +38,8 @@ struct State {
     view: V,
     catalog: Catalog,
     generation: u64,
+    /// 每次提交新配置加一；锁外编译的选择变更据此发现期间有别的提交
+    revision: u64,
     refresh: Option<JoinHandle<()>>,
     checks: crate::providers_health::Checks,
     config: Option<Arc<Config>>,
@@ -46,6 +48,29 @@ struct State {
     listener: Option<Listener>,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
+/// 某次处理中途 panic 会让锁中毒；照样取出状态，不让之后每条控制命令都失败
+fn state() -> std::sync::MutexGuard<'static, State> {
+    STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+/// panic 时记进内核日志。release 改为 unwind 后，单条连接或单次控制命令 panic 只影响它自己，
+/// 不再带崩整个 App（同 concord）
+pub(crate) fn install_panic_log() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            let place = info.location().map(|l| format!(" ({}:{})", l.file(), l.line())).unwrap_or_default();
+            let message = info
+                .payload()
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| info.payload().downcast_ref::<String>().cloned())
+                .unwrap_or_default();
+            observe::try_log("error", &format!("内核内部错误：{}{place}", message.chars().take(200).collect::<String>()));
+            previous(info);
+        }));
+    });
+}
 static START: AtomicU64 = AtomicU64::new(0);
 pub fn started() {
     crate::panel::running(true);
@@ -68,7 +93,7 @@ pub fn stopped() {
     START.store(0, Ordering::Relaxed);
 }
 pub fn config() -> Option<Arc<Config>> {
-    STATE.lock().unwrap().config.clone()
+    state().config.clone()
 }
 /// 补下本地还没有的提供者。节点提供者等它下完（没有它就没有节点）；规则集最多等 [`RULE_SET_WAIT`]，
 /// 没下完的留在后台接着下，下好即生效（规则匹配时现读规则集内容）。以前整份同步等完才返回：规则集多、
@@ -89,7 +114,7 @@ fn missing_providers(catalog: &Catalog, route: Option<Arc<Config>>) {
 }
 const RULE_SET_WAIT: Duration = Duration::from_secs(8);
 pub fn nameservers(host: &str) -> Vec<String> {
-    let s = STATE.lock().unwrap();
+    let s = state();
     crate::provider_dns::upstreams(&s.raw["dns"], &s.catalog.rules, host)
 }
 fn rows<'a>(v: &'a V, k: &str) -> &'a [V] {
@@ -310,10 +335,24 @@ fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Resul
         task: RT.spawn(ingress::listen(socket, updates)),
     })
 }
-fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
-    let catalog = Catalog::new(&raw, s.home.as_deref().unwrap_or(Path::new("")))?;
+/// 解析和编译配置：耗时，不需要 STATE 锁
+struct Prepared {
+    catalog: Catalog,
+    cfg: Config,
+    view: V,
+}
+fn prepare(home: &Path, raw: &V, selected: &V) -> io::Result<Prepared> {
+    let catalog = Catalog::new(raw, home)?;
     catalog.load(Load::Cached);
-    let (cfg, view) = compiled(&raw, &selected, &catalog)?;
+    let (cfg, view) = compiled(raw, selected, &catalog)?;
+    Ok(Prepared { catalog, cfg, view })
+}
+fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
+    let prepared = prepare(s.home.as_deref().unwrap_or(Path::new("")), &raw, &selected)?;
+    commit(s, raw, selected, prepared)
+}
+fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<()> {
+    let Prepared { catalog, cfg, view } = prepared;
     configure_listener(s, &raw)?;
     crate::fake_ip::configure_sets(
         &raw["dns"],
@@ -353,11 +392,73 @@ fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
     s.view = view;
     s.selected = selected;
     s.raw = raw;
+    s.revision += 1;
     Ok(())
+}
+/// 切换代理组成员。配置在锁外编译，提交时只短暂持锁；以前整个编译过程都占着 STATE，
+/// 期间流量、连接查询都要排队。
+fn change_proxy(arg: &V) -> io::Result<V> {
+    let g = string(arg, "group-name");
+    let n = string(arg, "proxy-name");
+    for _ in 0..3 {
+        let (home, raw, selected, revision, unfix) = {
+            let s = state();
+            let nodes = proxies(&s.view, &s.selected);
+            if nodes[g]["type"]=="Relay" {return Err(invalid("relay hops are fixed by the profile"));}
+            let unfix = n.is_empty() && matches!(nodes[g]["type"].as_str(),Some("URLTest"|"Fallback"|"LoadBalance"|"Smart"));
+            if !unfix && !rows(&nodes[g], "all").iter().any(|v| v == n) {
+                return Err(invalid("unknown proxy group member"));
+            }
+            let mut selected = s.selected.clone();
+            if !selected.is_object() {
+                selected = json!({});
+            }
+            selected[g] = json!(n);
+            (s.home.clone().unwrap_or_default(), s.raw.clone(), selected, s.revision, unfix)
+        };
+        let prepared = prepare(&home, &raw, &selected)?;
+        let mut s = state();
+        if s.revision != revision {
+            continue;
+        }
+        commit(&mut s, raw, selected, prepared)?;
+        crate::event_log::record(if unfix {"代理组恢复自动选择"}else{"已手动选择代理组成员"},g);
+        return Ok(json!(""));
+    }
+    Err(invalid("profile changed during proxy selection"))
+}
+/// 只统计代理流量（setState 的 only-statistics-proxy），流量查询不必为它去拿 STATE 锁
+static ONLY_STATISTICS_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 高频、不读 STATE 的查询：直接处理，不排在配置编译等长操作后面
+fn stateless(m: &str, arg: &V, data: &V) -> Option<V> {
+    Some(match m {
+        "getCoreVersion" => json!(kernel_version()),
+        "getConnections" if arg["closed"] == true => text(observe::closed_connections()),
+        "getConnections" => text(observe::connections()),
+        "closeConnections" | "resetConnections" if arg["networkChange"] != true => json!(observe::close(None)),
+        "closeConnection" => json!(data
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .is_some_and(|n| observe::close(Some(n)))),
+        "getTotalTraffic" | "getTraffic" => text(observe::traffic(
+            ONLY_STATISTICS_PROXY.load(Ordering::Relaxed),
+            m == "getTraffic",
+        )),
+        "resetTraffic" => {
+            observe::reset();
+            json!(true)
+        }
+        "startLog" | "stopLog" => {
+            observe::logging(m == "startLog");
+            json!(true)
+        }
+        "getMemory" => json!(memory().to_string()),
+        _ => return None,
+    })
 }
 static GENERATION: AtomicU64 = AtomicU64::new(1);
 fn reapply(generation: u64) -> io::Result<()> {
-    let mut s = STATE.lock().unwrap();
+    let mut s = state();
     if s.generation != generation {
         return Ok(());
     }
@@ -377,7 +478,7 @@ fn update_geo(arg: &V) -> io::Result<()> {
     let name = string(arg, "geo-name");
     let resource = crate::geodata::Resource::parse(string(arg, "geo-type"), name)?;
     let (home, url) = {
-        let state = STATE.lock().unwrap();
+        let state = state();
         let home = state.home.clone().ok_or(invalid("内核尚未初始化"))?;
         let url = state.raw["geox-url"][resource.key()]
             .as_str()
@@ -385,7 +486,7 @@ fn update_geo(arg: &V) -> io::Result<()> {
         (home, url.to_owned())
     };
     let file = resource.download(&home, &url)?;
-    let mut state = STATE.lock().unwrap();
+    let mut state = state();
     if state.home.as_ref() != Some(&home) || state.raw["geox-url"][resource.key()] != url {
         return Err(invalid("下载期间地理库来源已变更"));
     }
@@ -452,7 +553,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
     }
     if m == "asyncTestDelay" {
         let (cfg, target) = {
-            let s = STATE.lock().unwrap();
+            let s = state();
             let cfg = s.config.clone().ok_or(invalid("no active profile"))?;
             let t = cfg
                 .target(string(&arg, "proxy-name"))
@@ -474,9 +575,15 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
     if m == "events" {
         return Ok(observe::events());
     }
+    if let Some(output) = stateless(m, &arg, data) {
+        return Ok(output);
+    }
+    if m == "changeProxy" {
+        return change_proxy(&arg);
+    }
     if m == "setupConfig" {
         let (home, gen) = {
-            let mut s = STATE.lock().unwrap();
+            let mut s = state();
             let home = s.home.clone().ok_or(invalid("core not initialized"))?;
             s.generation = GENERATION.fetch_add(1, Ordering::Relaxed);
             (home, s.generation)
@@ -490,7 +597,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             let (bootstrap, _) = compiled(&raw, &arg["selected-map"], &catalog)?;
             missing_providers(&catalog, Some(Arc::new(bootstrap)));
         }
-        let mut s = STATE.lock().unwrap();
+        let mut s = state();
         if s.generation != gen {
             return Err(invalid("profile changed during setup"));
         }
@@ -502,7 +609,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             s.refresh = Some(RT.spawn(async move {
                 loop {
                     let current = {
-                        let s = STATE.lock().unwrap();
+                        let s = state();
                         if s.generation != gen {
                             return;
                         }
@@ -538,7 +645,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             data.as_str().unwrap_or("")
         };
         let (p, gen, config) = {
-            let s = STATE.lock().unwrap();
+            let s = state();
             (
                 s.catalog
                     .lookup(&arg, name)
@@ -567,7 +674,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             Err(e) => e.to_string(),
         }));
     }
-    let mut s = STATE.lock().unwrap();
+    let mut s = state();
     let output = match m {
         "initClash" => {
             let dir = PathBuf::from(
@@ -586,9 +693,9 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             s.home = Some(dir);
             json!(true)
         }
-        "getCoreVersion" => json!(kernel_version()),
         "getIsInit" => json!(s.home.is_some()),
         "setState" => {
+            ONLY_STATISTICS_PROXY.store(arg["only-statistics-proxy"] == true, Ordering::Relaxed);
             s.state = arg;
             json!(true)
         }
@@ -632,25 +739,6 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 compile(&raw, &V::Null)?;
                 json!("")
             }
-        }
-        "changeProxy" => {
-            let g = string(&arg, "group-name");
-            let n = string(&arg, "proxy-name");
-            let nodes = proxies(&s.view, &s.selected);
-            if nodes[g]["type"]=="Relay" {return Err(invalid("relay hops are fixed by the profile"));}
-            let unfix = n.is_empty() && matches!(nodes[g]["type"].as_str(),Some("URLTest"|"Fallback"|"LoadBalance"|"Smart"));
-            if !unfix && !rows(&nodes[g], "all").iter().any(|v| v == n) {
-                return Err(invalid("unknown proxy group member"));
-            }
-            let mut selected = s.selected.clone();
-            if !selected.is_object() {
-                selected = json!({});
-            }
-            selected[g] = json!(n);
-            let raw = s.raw.clone();
-            apply(&mut s, raw, selected)?;
-            crate::event_log::record(if unfix {"代理组恢复自动选择"}else{"已手动选择代理组成员"},g);
-            json!("")
         }
         "updateConfig" => {
             if s.config.is_some() {
@@ -739,30 +827,10 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 json!({"enable":v["enable"].as_bool().unwrap_or(true),"accessControl":v.get("accessControl").cloned().unwrap_or(json!({"enable":false,"mode":"rejectSelected","acceptList":[],"rejectList":[]})),"allowBypass":v["allowBypass"].as_bool().unwrap_or(false),"systemProxy":v["systemProxy"].as_bool().unwrap_or(false),"ipv4Address":"198.51.100.1/30","ipv6Address":if s.raw["ipv6"].as_bool().unwrap_or(true){crate::ip_stack::ADDRESS6}else{""},"routeMode":if v["bypassPrivateRoute"]==true{"bypassPrivate"}else{"config"},"routeAddress":rows(&s.raw["tun"],"route-address"),"routeExcludeAddress":rows(&s.raw["tun"],"route-exclude-address"),"mtu":s.raw["tun"]["mtu"].as_u64().unwrap_or(4064).clamp(1280,65535),"dnsServerAddress":"192.0.0.53","bypassDomain":rows(&s.state,"bypass-domain"),"port":s.raw["mixed-port"].as_u64().unwrap_or(0),"dozeSuspend":v["dozeSuspend"].as_bool().unwrap_or(false)}),
             )
         }
-        "getConnections" if arg["closed"] == true => text(observe::closed_connections()),
-        "getConnections" => text(observe::connections()),
         "closeConnections" if arg["networkChange"] == true => {
             if let Some(cfg)=&s.config {crate::dns::network_changed(cfg);}
             json!(observe::close_for_handover())
         },
-        "closeConnections" | "resetConnections" => json!(observe::close(None)),
-        "closeConnection" => json!(data
-            .as_str()
-            .and_then(|s| s.parse().ok())
-            .is_some_and(|n| observe::close(Some(n)))),
-        "getTotalTraffic" | "getTraffic" => text(observe::traffic(
-            s.state["only-statistics-proxy"] == true,
-            m == "getTraffic",
-        )),
-        "resetTraffic" => {
-            observe::reset();
-            json!(true)
-        }
-        "startLog" | "stopLog" => {
-            observe::logging(m == "startLog");
-            json!(true)
-        }
-        "getMemory" => json!(memory().to_string()),
         "subscriptionRefreshFailed" => {crate::event_log::record("订阅刷新失败", "");crate::failure_log::note("订阅刷新失败");json!(true)}
         "getCoreStatus" if arg["traffic-history"]==true => text(json!({"traffic":observe::ledger::history()?})),
         "getCoreStatus" if arg["events"]==true => text(json!({"events":crate::event_log::entries()?})),
@@ -857,7 +925,10 @@ struct Reply<'a> {
 fn action(raw: &[u8]) -> String {
     let v: V = serde_json::from_slice(raw).unwrap_or_default();
     let m = string(&v, "method");
-    let (id, ret) = (string(&v, "id"), dispatch(m, &v["data"]));
+    install_panic_log();
+    let ret = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| dispatch(m, &v["data"])))
+        .unwrap_or_else(|_| Err(invalid("内核内部错误，详见日志")));
+    let id = string(&v, "id");
     let (data, code) = match ret {
         Ok(v) => (v, 0),
         Err(e) => (json!(e.to_string()), -1),
@@ -1014,5 +1085,59 @@ mod tests {
         assert!(response(http).0.contains(" 403 "));
         dispatch("shutdown", &V::Null).unwrap();
         fs::remove_dir_all(tmp).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod change_proxy_tests {
+    use super::*;
+
+    fn selected(group: &str) -> String {
+        state().selected[group].as_str().unwrap_or("").to_owned()
+    }
+
+    /// 锁外编译的切换要生效；并发切换不同组时互不覆盖（修订号变了就基于最新状态重算）
+    #[test]
+    fn change_proxy_compiles_outside_lock_and_keeps_concurrent_selections() {
+        let _g = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let node = |name: &str| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
+        let raw = json!({
+            "proxies":[node("a"),node("b"),node("c"),node("d")],
+            "proxy-groups":[
+                {"name":"G1","type":"select","proxies":["a","b"]},
+                {"name":"G2","type":"select","proxies":["c","d"]}],
+            "rules":["MATCH,G1"]});
+        {
+            let mut s = state();
+            s.home = Some(dir.path().to_owned());
+            apply(&mut s, raw, json!({})).unwrap();
+        }
+        let before = state().revision;
+        dispatch("changeProxy", &json!({"group-name":"G1","proxy-name":"b"})).unwrap();
+        assert_eq!(selected("G1"), "b");
+        assert!(dispatch("changeProxy", &json!({"group-name":"G1","proxy-name":"zzz"})).is_err());
+
+        let threads: Vec<_> = (0..8)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let (group, member) = if i % 2 == 0 { ("G1", "a") } else { ("G2", "d") };
+                    dispatch("changeProxy", &json!({"group-name":group,"proxy-name":member}))
+                })
+            })
+            .collect();
+        for t in threads {
+            // 重试三次仍冲突才报错；这里只要求最终两组的选择都在
+            let _ = t.join().unwrap();
+        }
+        assert_eq!(selected("G1"), "a");
+        assert_eq!(selected("G2"), "d");
+        assert!(state().revision > before);
+        // 无锁快路径：持着 STATE 锁时流量查询照样返回
+        let s = state();
+        assert!(dispatch("getTraffic", &json!(null)).is_ok());
+        drop(s);
+        let mut s = state();
+        *s = State::default();
     }
 }
