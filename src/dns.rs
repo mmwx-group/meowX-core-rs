@@ -493,11 +493,24 @@ fn parse_ipv4(reply: &[u8], query: &[u8]) -> Vec<(Ipv4Addr, u32)> {
     out
 }
 
-/// 认得的上游写法：udp / tcp / tls / https（不带协议 = udp）与 system。其余（quic、h3、dhcp、ts、rcode 等）跳过并告警一次，
+/// `rcode://success` 这类上游：不发任何查询，直接回这个应答码（mihomo 常用来在 nameserver-policy 里屏蔽域名）
+fn fixed_rcode(address: &str) -> Option<u8> {
+    Some(match address.strip_prefix("rcode://")? {
+        "success" => 0,
+        "format_error" => 1,
+        "server_failure" => 2,
+        "name_error" => 3,
+        "not_implemented" => 4,
+        "refused" => 5,
+        _ => return None,
+    })
+}
+
+/// 认得的上游写法：udp / tcp / tls / https / quic / h3（不带协议 = udp）、system 与 rcode。其余（dhcp、ts 等）跳过并告警一次，
 /// 以前照样去问、每次都报「unknown DNS transport」，只写了这些的订阅所有解析都失败
 pub(crate) fn supported(entry: &str) -> bool {
     let (address, _) = split_outbound(entry);
-    if matches!(address, "system" | "system://") {
+    if matches!(address, "system" | "system://") || fixed_rcode(address).is_some() {
         return true;
     }
     let scheme = address.split_once("://").map_or("udp", |(s, _)| s);
@@ -917,6 +930,10 @@ async fn exchange(
     cfg: &Config,
     trace: Option<&std::sync::OnceLock<String>>,
 ) -> io::Result<Vec<u8>> {
+    if let Some(rcode) = fixed_rcode(split_outbound(endpoint).0) {
+        let end = crate::mesh_dns::question(q).map_or(12, |(_, end, _)| end);
+        return Ok(header_reply(q, end, rcode));
+    }
     let params=response::Params::parse(endpoint)?;
     if let Some(wire)=params.empty(q){return Ok(wire);}
     let rewritten=params.query(q)?;
@@ -1805,6 +1822,27 @@ mod parity_tests {
             assert_eq!(&a[a.len() - 4..], &last);
         }
     }
+    /// rcode:// 上游不发查询，直接回指定的应答码；策略没点名的域名照常问上游
+    #[tokio::test]
+    async fn rcode_upstream_answers_locally_with_the_given_code() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::fake_ip::configure(&serde_json::Value::Null).unwrap();
+        let primary = fake_dns("192.0.2.10".parse().unwrap()).await;
+        let profile = serde_json::json!({"dns":{"nameserver":[primary],
+            "nameserver-policy":{"blocked.test":"rcode://name_error","refused.test":["rcode://refused"],"empty.test":"rcode://success"}},
+            "rules":["MATCH,DIRECT"]});
+        let cfg = Config::parse(&serde_json::to_vec(&profile).unwrap()).unwrap();
+        for (host, code) in [("blocked.test", 3), ("refused.test", 5), ("empty.test", 0)] {
+            let reply = lookup(&cfg, &query(host, 1), &NoNet).await.unwrap();
+            assert_eq!(rcode(&reply), code, "{host}");
+            // 应答位已置，没有答案记录
+            assert!(reply[2] & 0x80 != 0 && reply[6..8] == [0, 0], "{host}");
+        }
+        let normal = lookup(&cfg, &query("normal.test", 1), &NoNet).await.unwrap();
+        assert_eq!(&normal[normal.len() - 4..], &[192, 0, 2, 10]);
+    }
     #[tokio::test]
     async fn fake6_datagram_keeps_first_payload_and_replies_as_virtual_address() {
         let _guard = crate::CONNECTION_TEST
@@ -1971,6 +2009,8 @@ mod parity_tests {
     fn unsupported_upstreams_are_skipped() {
         assert!(supported("quic://dns.adguard.com"));
         assert!(!supported("dhcp://en0"));
+        assert!(supported("rcode://name_error") && supported("rcode://success"));
+        assert!(!supported("rcode://bogus"));
         assert!(supported("https://8.8.8.8/dns-query#PROXY"));
         assert!(supported("223.5.5.5"));
         assert!(supported("system"));
