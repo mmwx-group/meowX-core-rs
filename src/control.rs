@@ -434,6 +434,7 @@ fn stateless(m: &str, arg: &V, data: &V) -> Option<V> {
     Some(match m {
         "getCoreVersion" => json!(kernel_version()),
         "getConnections" if arg["closed"] == true => text(observe::closed_connections()),
+        "getConnections" if arg["counts"] == true => text(observe::connection_counts()),
         "getConnections" => text(observe::connections()),
         "closeConnections" | "resetConnections" if arg["networkChange"] != true => json!(observe::close(None)),
         "closeConnection" => json!(data
@@ -951,6 +952,13 @@ pub unsafe extern "C" fn meow_action(input: *const c_char) -> *mut c_char {
         return std::ptr::null_mut();
     }
     CString::new(action(s.to_bytes())).map_or(std::ptr::null_mut(), CString::into_raw)
+}
+/// 订阅内核事件：`port` 是 Dart ReceivePort 的原生端口号，`post` 是 NativeApi.postCObject。
+/// 之后每条事件（日志、延迟结果、连接关闭等）作为一条 JSON 字符串直接投递到该端口。
+/// `post` 传空指针取消订阅。
+#[no_mangle]
+pub unsafe extern "C" fn meow_subscribe(port: i64, post: Option<observe::subscriber::Post>) {
+    let _ = std::panic::catch_unwind(|| observe::subscriber::set(post.map(|post| (port, post))));
 }
 #[no_mangle]
 pub unsafe extern "C" fn meow_free(p: *mut c_char) {
