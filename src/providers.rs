@@ -598,6 +598,15 @@ impl Catalog {
             Proxy::normalize(&mut node);
             match Proxy::decode(&node, &roots) {
                 Ok(mut p) => {
+                    let ignored: Vec<_> = crate::config::IGNORED_NODE_KEYS
+                        .iter()
+                        .filter(|k| node.get(**k).is_some())
+                        .copied()
+                        .collect();
+                    if !ignored.is_empty() && warnings.len() < 128 {
+                        warnings.push(json!({"code":"ignored-key","node":name,
+                            "message":format!("当前内核未实现 {}，已忽略，不影响节点使用", ignored.join("、"))}));
+                    }
                     p.provider_activity = activity.remove(&name);
                     parsed.push(p);
                     usable.push(node);

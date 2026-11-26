@@ -8,6 +8,10 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::{collections::HashMap, io, net::SocketAddrV4};
 
+/// mihomo 节点上只调本机 socket 的选项：不改变流量走哪个节点，也不涉及服务端身份校验。
+/// 内核没实现它们，解析时去掉并告警，不因此禁用整个节点（同 concord）。
+pub const IGNORED_NODE_KEYS: &[&str] = &["tfo", "fast-open", "mptcp", "ip-version", "interface-name", "routing-mark"];
+
 #[derive(Debug)]
 pub struct Diagnostic(std::borrow::Cow<'static, str>);
 impl std::fmt::Display for Diagnostic {
@@ -247,6 +251,9 @@ impl Proxy {
         if let Some(map) = fields.as_object_mut() {
             if map.contains_key("fingerprint") {
                 map.remove("tls-fingerprint");
+            }
+            for key in IGNORED_NODE_KEYS {
+                map.remove(*key);
             }
         }
         let hy_options = crate::hysteria2::Options::take(&mut fields)?;

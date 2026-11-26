@@ -466,6 +466,26 @@ fn reality_capability_preserves_nodes_and_group_members() {
 }
 
 #[test]
+fn socket_tuning_keys_are_ignored_with_warning_not_disabled() {
+    let raw = json!({
+        "proxies":[
+            {"name":"tuned","type":"socks5","server":"127.0.0.1","port":1080,
+             "tfo":true,"mptcp":true,"ip-version":"ipv4-prefer","interface-name":"wlan0","routing-mark":6666},
+            {"name":"bad","type":"socks5","server":"127.0.0.1","port":1080,"unknown-param":"x"}],
+        "proxy-groups":[{"name":"G","type":"select","proxies":["tuned","bad"]}]});
+    let catalog = Catalog::new(&raw, Path::new("")).unwrap();
+    let view = catalog.expand(&raw).unwrap().0;
+    assert_eq!(view["disabled-nodes"], json!(["bad"]));
+    assert!(view["proxies"].as_array().unwrap().iter().any(|p| p["name"] == "tuned"));
+    let warnings = view["profile-warnings"].as_array().unwrap();
+    let ignored: Vec<_> = warnings.iter().filter(|w| w["code"] == "ignored-key").collect();
+    assert_eq!(ignored.len(), 1);
+    assert_eq!(ignored[0]["node"], "tuned");
+    assert!(ignored[0]["message"].as_str().unwrap().contains("tfo"));
+    assert!(crate::config::Proxy::decode(&raw["proxies"][0], &[]).is_ok());
+}
+
+#[test]
 fn subscription_diagnostics_cover_policy_upstreams_and_hide_field_values() {
     let raw = json!({
         "dns":{"nameserver":"system","nameserver-policy":{"only.test":"unknown://private.internal/query?key=private-value"}},
