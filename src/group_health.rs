@@ -29,6 +29,12 @@ struct Health {
     recovery: Option<(Instant, Duration)>,
     used: Option<Instant>,
 }
+/// 被动摘除：真实连接的连续失败只在这么长的窗口里累计
+const PASSIVE_WINDOW: Duration = Duration::from_secs(60);
+/// 被动摘除后提前复测全组，两次提前复测至少隔这么久（免得一个打不开的站点引得不停测速）
+const RECHECK_GAP: Duration = Duration::from_secs(30);
+/// 一次测速的结果：节点（或嵌套组）名、测试地址、期望状态码、延迟（None 为失败）
+type Probed = (String, String, Vec<(u16, u16)>, Option<u64>);
 static POOL: LazyLock<Mutex<HashMap<String, Weak<Mutex<Health>>>>> =
     LazyLock::new(Default::default);
 pub struct Group {
@@ -364,12 +370,16 @@ impl Groups {
     pub fn feedback(&self, groups: &[String],exit:&str,success:bool){self.site_feedback(groups,exit,None,success);}
     pub fn site_feedback(&self, groups: &[String], exit: &str, site:Option<&str>, success: bool) {
         for (i, name) in groups.iter().enumerate() {
-            if let Some(g) = self.groups.get(name).filter(|g| g.kind == "smart") {
+            if let Some(g) = self.groups.get(name).filter(|g| g.dynamic()) {
                 let member = groups.get(i + 1).map(String::as_str).unwrap_or(exit);
                 if !g.members.iter().any(|m| m == member) {
                     continue;
                 }
                 let mut health = g.health.lock().unwrap();
+                if g.kind != "smart" {
+                    g.passive(&mut health, member, success);
+                    continue;
+                }
                 if let Some(host)=site.filter(|s|!s.is_empty()){
                     let normalized=host.trim_end_matches('.').to_ascii_lowercase();
                     let site=psl::domain_str(&normalized).unwrap_or(&normalized);
@@ -393,8 +403,29 @@ impl Groups {
             }
         }
     }
+    /// 一轮测速的结果。测了两个以上却全部失败，多半是本机这会儿没网（电梯里、切网的瞬间），整轮作废、
+    /// 保留原有结果，不把所有节点都记成不可用（同 concord）。
+    fn record_round(&self, results: Vec<Probed>) {
+        if results.len() >= 2 && results.iter().all(|r| r.3.is_none()) {
+            return;
+        }
+        for (name, url, status, ms) in results {
+            self.record_delay(&name, &url, &status, ms);
+        }
+    }
+    /// 把一次测速结果写给所有含这个节点、测试地址和期望状态码都相同的自动组：同一节点不必每个组各测一遍，
+    /// 各组依据的延迟也一致。手动测速的结果也经这里回写。
+    pub(crate) fn record_delay(&self, name: &str, url: &str, status: &[(u16, u16)], ms: Option<u64>) {
+        for group in self.groups.values().filter(|g| {
+            g.dynamic() && g.url == url && g.status == status && g.members.iter().any(|m| m == name)
+        }) {
+            group.health.lock().unwrap().ms.insert(name.to_owned(), ms);
+        }
+    }
     pub async fn check(cfg: Arc<Config>) {
         let mut jobs = tokio::task::JoinSet::new();
+        let mut probes = tokio::task::JoinSet::new();
+        let mut asked = std::collections::HashSet::new();
         let limit = Arc::new(tokio::sync::Semaphore::new(8));
         for group in cfg.groups.groups.values() {
             if !group.dynamic() {
@@ -426,32 +457,61 @@ impl Groups {
                 }
             }
             for name in group.due_probes(Instant::now()) {
+                // 多个组含同一节点、测试地址也相同时只测一次
+                if !asked.insert((name.clone(), group.url.clone(), group.status.clone())) {
+                    continue;
+                }
                 let Some(target) = cfg.target(name) else {
                     continue;
                 };
-                let (limit, cfg, url, name, health, status) = (
+                let (limit, cfg, url, name, status) = (
                     limit.clone(),
                     cfg.clone(),
                     group.url.clone(),
                     name.clone(),
-                    group.health.clone(),
                     group.status.clone(),
                 );
-                jobs.spawn(async move {
-                    let Ok(_slot) = limit.acquire_owned().await else {
-                        return;
-                    };
+                probes.spawn(async move {
+                    let _slot = limit.acquire_owned().await.ok()?;
                     let mode = ingress::DelayMode::parse("", cfg.unified_delay);
                     let ms = ingress::measure(cfg, target, &url, mode, Some(&status), Duration::from_secs(5)).await.ok();
-                    health.lock().unwrap().ms.insert(name, ms);
+                    Some((name, url, status, ms))
                 });
             }
         }
         crate::chain_health::Paths::check(&cfg).await;
         while jobs.join_next().await.is_some() {}
+        let mut results: Vec<Probed> = Vec::new();
+        while let Some(done) = probes.join_next().await {
+            results.extend(done.ok().flatten());
+        }
+        cfg.groups.record_round(results);
     }
 }
 impl Group {
+    /// url-test / fallback / load-balance 根据真实连接的结果摘除成员：窗口内连续失败够 max-failed-times 次
+    /// （中间有一次成功就清零），按测速失败处理并尽快复测全组。以前这几种组只看定时测速（默认 300 秒一轮），
+    /// 当前节点中途挂掉最多要黑一整轮。用连续次数而不是单次失败，是因为目标站自己打不开也会表现为失败。
+    fn passive(&self, health: &mut Health, member: &str, success: bool) {
+        if success {
+            health.failures.remove(member);
+            return;
+        }
+        let failed = health
+            .failures
+            .get(member)
+            .filter(|(_, at)| at.elapsed() < PASSIVE_WINDOW)
+            .map_or(1, |(n, _)| n + 1);
+        if failed < self.max_failures {
+            health.failures.insert(member.to_owned(), (failed, Instant::now()));
+            return;
+        }
+        health.failures.remove(member);
+        health.ms.insert(member.to_owned(), None);
+        if health.checked.is_none_or(|at| at.elapsed() >= RECHECK_GAP) {
+            health.checked = None;
+        }
+    }
     fn due_probes(&self, now: Instant) -> Vec<&String> {
         let mut health = self.health.lock().unwrap();
         if self.lazy
@@ -541,19 +601,23 @@ impl Group {
             {
                 return Some(member.clone());
             }
+            let score = |n: &&String| {
+                let scale = self
+                    .priority
+                    .iter()
+                    .find(|(r, _)| r.is_match(n))
+                    .map_or(1.0, |(_, f)| *f);
+                let site_penalty=key.as_ref().is_some_and(|s|h.evidence.avoids(n,s));
+                (site_penalty, ((h.ms.get(*n).copied().flatten().unwrap_or(1000) as f64 / scale) as u64).saturating_add((failures(n) as u64).saturating_mul(1000)))
+            };
+            // 全员都被判不可用时仍按同一评分选一个放行（失败最少的优先），不整组拒绝：
+            // 多半是本机断过网，真都挂了也不比拒绝更差
             let selected = self
                 .members
                 .iter()
                 .filter(|n| healthy(n))
-                .min_by_key(|n| {
-                    let scale = self
-                        .priority
-                        .iter()
-                        .find(|(r, _)| r.is_match(n))
-                        .map_or(1.0, |(_, f)| *f);
-                    let site_penalty=key.as_ref().is_some_and(|s|h.evidence.avoids(n,s));
-                    (site_penalty, ((h.ms.get(*n).copied().flatten().unwrap_or(1000) as f64 / scale) as u64).saturating_add((failures(n) as u64).saturating_mul(1000)))
-                })?
+                .min_by_key(score)
+                .or_else(|| self.members.iter().min_by_key(score))?
                 .clone();
             if mark {
                 if let Some(key) = key {
@@ -584,9 +648,11 @@ impl Group {
                             }
                         }
                     }
+                    // 没有可用成员时照轮转顺序放行，不整组拒绝
                     let i = (0..self.members.len())
                         .map(|n| (h.cursor + n) % self.members.len())
-                        .find(|&i| h.ms.get(&self.members[i]) != Some(&None))?;
+                        .find(|&i| h.ms.get(&self.members[i]) != Some(&None))
+                        .unwrap_or(h.cursor % self.members.len());
                     if mark {
                         h.cursor = (i + 1) % self.members.len();
                         if let Some(key) = assoc {
@@ -605,13 +671,13 @@ impl Group {
                     key.update(&[0]);
                     key.update(destination.as_bytes());
                     key.update(&[0]);
+                    let rank = |(_, n): &(usize, &String)| *key.clone().update(n.as_bytes()).finalize().as_bytes();
                     self.members
                         .iter()
                         .enumerate()
                         .filter(|(_, n)| h.ms.get(*n) != Some(&None))
-                        .max_by_key(|(_, n)| {
-                            *key.clone().update(n.as_bytes()).finalize().as_bytes()
-                        })
+                        .max_by_key(rank)
+                        .or_else(|| self.members.iter().enumerate().max_by_key(rank))
                         .map(|(i, _)| i)?
                 }
                 _ => {
@@ -756,6 +822,70 @@ mod balance_tests {
         g.health.lock().unwrap().ms.extend([("A".into(), Some(100)), ("B".into(), Some(150))]);
         assert_eq!(g.pick(true, Some(&flow("third.test", false))).unwrap(), "B");
     }
+    /// url-test / fallback 按真实连接的连续失败摘除成员并提前复测；中间有一次成功就清零
+    #[test]
+    fn auto_groups_evict_a_member_after_consecutive_real_failures() {
+        let groups = Groups::new(&serde_json::json!({"proxy-groups":[
+            {"name":"AUTO","type":"url-test","proxies":["A","B"],"max-failed-times":3},
+            {"name":"FB","type":"fallback","proxies":["A","B"]},
+            {"name":"PICK","type":"select","proxies":["A","B"]}]})).unwrap();
+        let g = &groups.groups["AUTO"];
+        {
+            let mut h = g.health.lock().unwrap();
+            h.ms.extend([("A".into(), Some(50)), ("B".into(), Some(90))]);
+            h.checked = Some(Instant::now() - Duration::from_secs(120));
+        }
+        let pick = || g.pick(true, None).unwrap();
+        assert_eq!(pick(), "A");
+        let fail = |n| (0..n).for_each(|_| groups.feedback(&["AUTO".into()], "A", false));
+        // 两次失败后来了一次成功：清零，不摘
+        fail(2);
+        groups.feedback(&["AUTO".into()], "A", true);
+        fail(2);
+        assert_eq!(pick(), "A");
+        // 第三次连续失败：按测速失败处理，换到 B，并让下一轮健康检查立刻重测全组
+        fail(1);
+        assert_eq!(pick(), "B");
+        assert_eq!(g.health.lock().unwrap().ms.get("A"), Some(&None));
+        assert!(g.health.lock().unwrap().checked.is_none());
+        assert_eq!(g.due_probes(Instant::now()).len(), 2);
+        // 手选组不受影响；别的自动组各记各的
+        groups.feedback(&["PICK".into()], "A", false);
+        assert!(groups.groups["FB"].health.lock().unwrap().ms.is_empty());
+    }
+
+    /// 全员都被判不可用时仍放行一个；一轮测速全失败视为本机断网，整轮作废
+    #[test]
+    fn dead_groups_still_pass_and_an_all_failed_round_is_discarded() {
+        let groups = Groups::new(&serde_json::json!({"proxy-groups":[
+            {"name":"SMART","type":"smart","proxies":["A","B"]},
+            {"name":"RR","type":"load-balance","strategy":"round-robin","proxies":["A","B"]},
+            {"name":"HASH","type":"load-balance","strategy":"consistent-hashing","proxies":["A","B"]}]})).unwrap();
+        for name in ["SMART", "RR", "HASH"] {
+            let g = &groups.groups[name];
+            g.health.lock().unwrap().ms.extend([("A".into(), None), ("B".into(), None)]);
+            assert!(g.pick(true, Some(&flow("site.test", false))).is_some(), "{name}");
+        }
+        let url = "https://www.gstatic.com/generate_204".to_owned();
+        let probed = |a: Option<u64>, b: Option<u64>| vec![("A".to_owned(), url.clone(), vec![], a), ("B".to_owned(), url.clone(), vec![], b)];
+        let ms = |name: &str| groups.groups[name].health.lock().unwrap().ms.clone();
+        // 一轮里只要有一个通，结果照常写入，并且写给所有含这些节点、测试地址相同的组（只测一次）
+        groups.record_round(probed(Some(40), None));
+        for name in ["SMART", "RR", "HASH"] {
+            assert_eq!((ms(name)["A"], ms(name)["B"]), (Some(40), None), "{name}");
+        }
+        // 全失败：保留上一轮的结果
+        groups.record_round(probed(None, None));
+        assert_eq!(ms("SMART")["A"], Some(40));
+        // 只测了一个且失败：照常写入（不是「全网不通」的证据不足，但单个结果就是它自己的）
+        groups.record_round(vec![("A".to_owned(), url.clone(), vec![], None)]);
+        assert_eq!(ms("RR")["A"], None);
+        // 测试地址或期望状态码不同的组不共用结果
+        groups.record_delay("A", "https://other.test/", &[], Some(1));
+        groups.record_delay("A", &url, &[(204, 204)], Some(2));
+        assert_eq!(ms("RR")["A"], None);
+    }
+
     #[test]
     fn consistent_hash_uses_registrable_sites_and_separates_private_suffixes() {
         let groups = group("consistent-hashing");

@@ -591,13 +591,15 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             (cfg, t)
         };
         let url = string(&arg, "test-url");
-        let delay = RT.block_on(async {
-            let mode = ingress::DelayMode::parse(string(&arg, "mode"), cfg.unified_delay);
-            ingress::measure(cfg, target, url, mode, None,
-                Duration::from_millis(arg["timeout"].as_u64().unwrap_or(5000).clamp(100, 10000)))
-            .await.ok()
-            .map_or(-1, |v| v as i64)
-        });
+        let mode = ingress::DelayMode::parse(string(&arg, "mode"), cfg.unified_delay);
+        let measured = RT.block_on(ingress::measure(cfg.clone(), target, url, mode, None,
+            Duration::from_millis(arg["timeout"].as_u64().unwrap_or(5000).clamp(100, 10000)))).ok();
+        // 手动测速成功的结果回写给自动组（测法、测试地址相同且没设期望状态码的），界面看到的延迟就是它们选节点依据的延迟。
+        // 失败不回写：用户可能正好断着网点了「全部测速」
+        if let Some(ms) = measured.filter(|_| mode == ingress::DelayMode::parse("", cfg.unified_delay)) {
+            cfg.groups.record_delay(string(&arg, "proxy-name"), url, &[], Some(ms));
+        }
+        let delay = measured.map_or(-1, |v| v as i64);
         return Ok(text(
             json!({"name":arg["proxy-name"],"url":url,"value":delay}),
         ));
