@@ -5,6 +5,9 @@ use crate::{
     transport::BoxStream,
 };
 
+/// REJECT-DROP 把 TCP 连接挂多久再断。mihomo 是 12 × 默认 TCP 超时（5 秒）
+const DROP_HOLD: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy)]
 pub(crate) enum Command<'a> {
     Tcp(Option<&'a str>),
@@ -318,7 +321,13 @@ pub(crate) fn forward<'a, N: Network>(
         }
         let proxy = match target {
             Target::Reject => return Err(invalid("rejected")),
-            Target::Direct => None,
+            Target::Drop => {
+                // REJECT-DROP：什么都不回，读掉 App 发来的数据，到时限或 App 自己关了再断（同 mihomo 的 dropConn）
+                let mut client = client;
+                let _ = timeout(DROP_HOLD, tokio::io::copy(&mut client, &mut tokio::io::sink())).await;
+                return Err(invalid("rejected"));
+            }
+            Target::Direct | Target::Pass => None,
             Target::Proxy(i) => Some(&config.proxies[i]),
         };
         if let Target::Proxy(i) = target {
@@ -406,8 +415,8 @@ pub(crate) fn forward<'a, N: Network>(
             let parent = client.probe.as_ref().and_then(|p|p.parent(exit)).or_else(||config.dialer(parent,exit))
                 .ok_or(invalid("unavailable dialer-proxy"))?;
             match parent {
-                Target::Reject => return Err(invalid("dialer-proxy rejected")),
-                Target::Direct => {}
+                Target::Reject | Target::Drop => return Err(invalid("dialer-proxy rejected")),
+                Target::Direct | Target::Pass => {}
                 Target::Proxy(i) => {
                     let first = &config.proxies[i];
                     let name_capable = first.kind.resolves_names();
@@ -517,7 +526,7 @@ async fn xhttp_dial(
         None => None,
     };
     let result = async {
-        if matches!(parent, Target::Reject) {
+        if parent.rejects() {
             return Err(invalid("XHTTP dialer rejected"));
         }
         let ips = if let Some(ips) = crate::panel::override_ips(&req.server, req.port) {

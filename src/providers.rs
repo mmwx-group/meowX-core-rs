@@ -345,7 +345,7 @@ impl Provider {
             let target = config
                 .target(outbound)
                 .ok_or(invalid("unknown provider outbound"))?;
-            if matches!(target, Target::Reject) {
+            if target.rejects() {
                 return Err(invalid("provider outbound rejected"));
             }
             let bytes = crate::control::RT.block_on(async {
@@ -533,7 +533,7 @@ impl Catalog {
         let mut used: HashSet<String> = top_names
             .iter()
             .cloned()
-            .chain(["DIRECT".into(), "REJECT".into(), "COMPATIBLE".into()])
+            .chain(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].map(String::from))
             .collect();
         let groups = list("proxy-groups")?;
         used.extend(names(&groups));
@@ -576,7 +576,7 @@ impl Catalog {
         let roots = crate::config::outbound_roots(&doc)?;
         let mut registered: HashSet<String> = names(&groups)
             .into_iter()
-            .chain(["DIRECT".into(), "REJECT".into(), "COMPATIBLE".into()])
+            .chain(["DIRECT", "REJECT", "REJECT-DROP", "PASS", "COMPATIBLE"].map(String::from))
             .collect();
         let mut disabled = std::collections::BTreeSet::new();
         let mut parsed = Vec::new();

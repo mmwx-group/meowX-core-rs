@@ -309,7 +309,8 @@ impl Traffic {
         let target = decision.target;
         let (name, proxied) = match target {
             Target::Reject => ("REJECT", false),
-            Target::Direct => ("DIRECT", false),
+            Target::Drop => ("REJECT-DROP", false),
+            Target::Direct | Target::Pass => ("DIRECT", false),
             Target::Proxy(i) => (config.proxies[i].name.as_str(), true),
         };
         let mut chains = vec![name.to_owned()];

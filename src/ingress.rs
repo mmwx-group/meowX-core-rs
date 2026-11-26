@@ -388,7 +388,7 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
         .flatten();
     let remote_name = |t: &Option<crate::config::Decision>| matches!(t.as_ref().map(|r|r.target), Some(Target::Proxy(i)) if cfg.proxies[i].kind.resolves_names());
     if literal.is_none() && v6.is_none()
-        && !matches!(target.as_ref().map(|r|r.target), Some(Target::Reject))
+        && !target.as_ref().is_some_and(|r|r.target.rejects())
         && (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
     {
         match timeout(Duration::from_secs(8), endpoint(&req.host, req.port)).await {
@@ -400,7 +400,7 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
                 // Failed DNS is not an address. Skip individual IP rules, preserving domain rules.
                 if target.is_none() { target = cfg.decide_unresolved(src, dst, &req.host, http); }
                 if (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
-                    && !matches!(target.as_ref().map(|r|r.target), Some(Target::Reject))
+                    && !target.as_ref().is_some_and(|r|r.target.rejects())
                 {
                     if req.socks {
                         client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -420,7 +420,7 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
         if cfg.ipv6 {cfg.decide_v6(local,remote,false,&req.host)}else{Target::Reject.into()}
     } else {target.ok_or(invalid("unresolved route target"))?};
     let target = decision.target;
-    if matches!(target, Target::Reject) {
+    if target.rejects() {
         if req.socks {
             client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         } else {

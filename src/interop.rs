@@ -430,3 +430,27 @@ async fn outbound_dispatch_keeps_socks5_and_vless_handshakes() -> io::Result<()>
     }
     Ok(())
 }
+
+/// REJECT-DROP 的 TCP 连接不回任何数据，App 关掉后转发随即结束（不必等满时限）
+#[tokio::test]
+async fn reject_drop_holds_tcp_silently_until_app_closes() -> io::Result<()> {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = std::sync::Arc::new(Config::parse(b"rules: ['MATCH,REJECT-DROP']")?);
+    let entry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    let mut app = TcpStream::connect(entry.local_addr()?).await?;
+    let (incoming, _) = entry.accept().await?;
+    let flow = Flow {
+        src: "198.51.100.1:52335".parse().unwrap(),
+        dst: "192.0.2.9:443".parse().unwrap(),
+    };
+    let relayed = tokio::spawn(async move { relay(incoming, flow, &cfg, &Loopback).await });
+    app.write_all(b"hello").await?;
+    // 半秒内既没有数据也没有被断开
+    let mut byte = [0; 1];
+    assert!(tokio::time::timeout(Duration::from_millis(500), app.read(&mut byte)).await.is_err());
+    assert!(!relayed.is_finished());
+    drop(app);
+    let result = tokio::time::timeout(Duration::from_secs(3), relayed).await?.unwrap();
+    assert!(result.is_err());
+    Ok(())
+}
