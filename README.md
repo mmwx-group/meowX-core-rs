@@ -47,4 +47,13 @@ rustup target add aarch64-linux-android
 bash build.sh
 ```
 
+```sh
+# 性能基准（规则匹配、记录层加密），平时不随 cargo test 跑
+cargo test --release --locked bench_ -- --ignored --nocapture
+# 依赖治理：许可证、来源、禁用的 crate、已知漏洞（配置见 deny.toml）
+cargo deny check
+# 模糊测试：规则行、分享链接、整份配置（需要 nightly 与 cargo-fuzz）
+cd fuzz && cargo +nightly fuzz run config -- -max_total_time=60
+```
+
 产物为 `build/MeowRustTunnel-arm64.aar`，最低 API 28。Android 实际服务入口为 android/app/src/rustTun/ 下的 RustTunBackend，桌面实际入口为 lib/clash/service.dart。

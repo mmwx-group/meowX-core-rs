@@ -1,10 +1,10 @@
 use std::{
-    io::{self, Cursor},
+    io,
     sync::Arc,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::{
-    rustls::{self, pki_types::ServerName},
+    rustls::{self, pki_types::{pem::PemObject, ServerName}},
     TlsConnector,
 };
 
@@ -58,8 +58,8 @@ impl Tls {
             rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for pem in extra_roots {
             let mut count = 0;
-            for cert in rustls_pemfile::certs(&mut Cursor::new(pem.as_bytes())) {
-                roots.add(cert?).map_err(io::Error::other)?;
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                roots.add(cert.map_err(io::Error::other)?).map_err(io::Error::other)?;
                 count += 1;
             }
             if count == 0 {
@@ -114,8 +114,8 @@ impl Tls {
             .collect();
         c.reality = self.reality.as_ref().map(|v| v.browser_config());
         for pem in roots {
-            for cert in rustls_pemfile::certs(&mut Cursor::new(pem.as_bytes())) {
-                c.additional_roots.push(cert?.to_vec());
+            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
+                c.additional_roots.push(cert.map_err(io::Error::other)?.to_vec());
             }
         }
         self.browser = Some(crate::browser_tls::Browser::new(c)?);

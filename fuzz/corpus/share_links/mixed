@@ -1,0 +1,3 @@
+vless://00000000-0000-0000-0000-000000000000@example.com:443?security=reality&pbk=AAAA&sid=01&flow=xtls-rprx-vision&type=grpc&serviceName=a#n1
+ss://YWVzLTEyOC1nY206cGFzcw@1.2.3.4:8388#n2
+trojan://pw@example.com:443?sni=a.com&ws=1#n3

@@ -1,0 +1,11 @@
+proxies:
+  - {name: a, type: socks5, server: 127.0.0.1, port: 1080, tfo: true}
+proxy-groups:
+  - {name: G, type: select, proxies: [a, DIRECT]}
+rules:
+  - DOMAIN-SUFFIX,example.com,G
+  - SUB-RULE,(NETWORK,UDP),S
+  - MATCH,DIRECT
+sub-rules:
+  S: [DST-PORT,53,DIRECT]
+dns: {enable: true, enhanced-mode: fake-ip, nameserver: [1.1.1.1]}

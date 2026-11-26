@@ -23,7 +23,6 @@ chrono = {version="0.4",default-features=false,features=["clock"]}
 time = {version="0.3",features=["parsing","formatting"]}
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 webpki-roots = "1"
-rustls-pemfile = "2"
 ring = "0.17"
 boringtun = {version="0.7", default-features=false}
 ml-kem = {version="0.3",features=["zeroize","getrandom"]}
@@ -64,7 +63,7 @@ maxminddb = "0.24"
 regex = "1"
 psl = "2.1"
 prost = "0.14"
-ruzstd = "0.8"
+ruzstd = "0.9.1"
 ureq = { version = "2.12", default-features = false, features = ["tls", "gzip"] }
 tempfile = "3"
 url = "2"
@@ -90,6 +89,10 @@ quinn-udp = { version = "0.5", default-features = false, features = ["fast-apple
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = {version="0.61",features=["Win32_Networking_WinSock","Win32_Foundation","Win32_Security_Cryptography","Win32_NetworkManagement_IpHelper","Win32_System_Threading","Win32_System_IO","Win32_NetworkManagement_WindowsFilteringPlatform","Win32_System_Rpc","Win32_NetworkManagement_Ndis","Win32_Security"]}
+
+[lints.rust]
+# fuzz/ 下的模糊测试经 cargo fuzz 传入 --cfg fuzzing
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
 
 [profile.release]
 lto = "thin"
