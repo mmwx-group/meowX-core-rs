@@ -531,7 +531,22 @@ fn start(
     if !(1280..=65535).contains(&mtu) || !matches!(local & 3, 1 | 2) {
         return Err(invalid("invalid MTU or /30 address"));
     }
-    let mut cfg = Config::parse(&env.convert_byte_array(yaml).map_err(io::Error::other)?)?;
+    let yaml = env.convert_byte_array(yaml).map_err(io::Error::other)?;
+    // 和控制面当前的配置是同一批输入时直接共用它（见 control::shared_config）。含组网节点的不共用：
+    // 下面要往节点里写入经 JNI 取到的身份
+    let shared = crate::control::shared_config(&yaml)
+        .filter(|cfg| cfg.proxies.iter().all(|p| p.tailscale.is_none()));
+    let cfg = match shared {
+        Some(cfg) => cfg,
+        None => Arc::new(private_config(env, &owner, &yaml, network_handover)?),
+    };
+    let has_mesh = cfg.proxies.iter().any(|proxy| proxy.tailscale.is_some());
+    let (config, live) = tokio::sync::watch::channel(cfg);
+    start_with(env, owner, fd, ip, mtu, has_mesh, config, live)
+}
+/// 隧道自己解析一份配置，并给组网节点装上身份
+fn private_config(env: &mut JNIEnv, owner: &JObject, yaml: &[u8], network_handover: bool) -> io::Result<Config> {
+    let mut cfg = Config::parse(yaml)?;
     for proxy in &mut cfg.proxies {
         if let Some(node) = proxy.tailscale.as_mut() {
             node.network_handover = network_handover;
@@ -573,8 +588,19 @@ fn start(
                 })?;
         }
     }
-    let has_mesh = cfg.proxies.iter().any(|proxy| proxy.tailscale.is_some());
-    let (config, live) = tokio::sync::watch::channel(Arc::new(cfg));
+    Ok(cfg)
+}
+#[allow(clippy::too_many_arguments)]
+fn start_with(
+    env: &mut JNIEnv,
+    owner: JObject,
+    fd: jint,
+    ip: Ipv4Addr,
+    mtu: jint,
+    has_mesh: bool,
+    config: tokio::sync::watch::Sender<Arc<Config>>,
+    live: Live,
+) -> io::Result<Session> {
     let (generation, _) = tokio::sync::watch::channel(0);
     let live_handover = has_mesh.then(|| generation.clone());
     let p = Arc::new(Platform {
@@ -686,11 +712,18 @@ fn reload(env: &mut JNIEnv, s: &Session, yaml: JByteArray) -> io::Result<bool> {
     if s.worker.is_finished() || mesh(&s.config.borrow()) {
         return Ok(false);
     }
-    let cfg = Config::parse(&env.convert_byte_array(yaml).map_err(io::Error::other)?)?;
+    let yaml = env.convert_byte_array(yaml).map_err(io::Error::other)?;
+    // 控制面已经编好同一份配置时直接换上它，不再编译第二份（见 control::shared_config）
+    let cfg = match crate::control::shared_config(&yaml) {
+        Some(cfg) => cfg,
+        None => Arc::new(Config::parse(&yaml)?),
+    };
     if mesh(&cfg) {
         return Ok(false);
     }
-    s.config.send_replace(Arc::new(cfg));
+    if !Arc::ptr_eq(&cfg, &s.config.borrow()) {
+        s.config.send_replace(cfg);
+    }
     Ok(true)
 }
 #[no_mangle]

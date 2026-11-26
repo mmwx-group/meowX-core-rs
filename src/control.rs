@@ -97,6 +97,49 @@ pub fn stopped() {
 pub fn config() -> Option<Arc<Config>> {
     state().config.clone()
 }
+/// 两条编译路径都会用到的顶层键。隧道的配置里这些键的内容和控制面的原始配置一致，编出来的结果才等价
+const COMPILED_KEYS: &[&str] = &[
+    "mode", "proxies", "proxy-groups", "rules", "priority-rules", "sub-rules", "rule-providers",
+    "proxy-providers", "dns", "hosts", "ipv6", "unified-delay", "tcp-concurrent", "global-ua",
+    "sniffer", "global-client-fingerprint",
+];
+/// Android 上隧道（rust-tun.yaml）和控制面（config.yaml）以前各编译、各持有一份 Config：节点的 TLS 上下文、
+/// 规则表、代理组都是两份，切节点时还要编译两次。两份配置由 App 从同一份数据写出，内容通常一致——
+/// 一致时隧道直接共用控制面这个 Arc<Config>（桌面端本来就是一份）。任何一项对不上就返回 None，隧道照旧自己解析。
+pub(crate) fn shared_config(tun_yaml: &[u8]) -> Option<Arc<Config>> {
+    // 没写、null、空对象、空数组算一回事：App 写隧道配置时会省掉空的键
+    fn blank(v: Option<&V>) -> bool {
+        match v {
+            None | Some(V::Null) => true,
+            Some(V::Object(m)) => m.is_empty(),
+            Some(V::Array(a)) => a.is_empty(),
+            _ => false,
+        }
+    }
+    fn same(a: Option<&V>, b: Option<&V>) -> bool {
+        (blank(a) && blank(b)) || a == b
+    }
+    let tun = yaml(tun_yaml).ok()?;
+    let s = state();
+    let cfg = s.config.clone()?;
+    let keys = tun.as_object()?;
+    // 隧道配置里出现了这里不认识的键：不敢断定等价
+    if keys.keys().any(|k| {
+        !COMPILED_KEYS.contains(&k.as_str())
+            && !matches!(k.as_str(), "tun" | "tls" | "selected-map" | "android-dns-port")
+    }) {
+        return None;
+    }
+    let icmp = |raw: &V| raw["tun"]["disable-icmp-forwarding"].as_bool().unwrap_or(false);
+    let equivalent = tun["android-dns-port"] == 10053
+        && COMPILED_KEYS.iter().all(|k| same(tun.get(*k), s.raw.get(*k)))
+        && icmp(&tun) == icmp(&s.raw)
+        && ["custom-certificates", "custom-certifactes"]
+            .iter()
+            .all(|k| same(tun["tls"].get(*k), s.raw["tls"].get(*k)))
+        && same(tun.get("selected-map"), Some(&s.selected));
+    equivalent.then_some(cfg)
+}
 /// 补下本地还没有的提供者。节点提供者等它下完（没有它就没有节点）；规则集最多等 [`RULE_SET_WAIT`]，
 /// 没下完的留在后台接着下，下好即生效（规则匹配时现读规则集内容）。以前整份同步等完才返回：规则集多、
 /// 下载源直连不通（GitHub）时每个等满 20 秒，几十个要卡几分钟，界面一直「读取配置中」、连接时也不弹
@@ -867,7 +910,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         "getCoreStatus" if arg["traffic-history"]==true => text(json!({"traffic":observe::ledger::history()?})),
         "getCoreStatus" if arg["events"]==true => text(json!({"events":crate::event_log::entries()?})),
         "getCoreStatus" => text(
-            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len(),"app-rss":process_rss(),"udpQueueDrops":crate::udp::queue_drops(),"failureJournal":crate::failure_log::entries(),"profile-warnings":s.view["profile-warnings"]}),
+            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len(),"app-rss":match process_pss() {0=>process_rss(),pss=>pss},"udpQueueDrops":crate::udp::queue_drops(),"failureJournal":crate::failure_log::entries(),"profile-warnings":s.view["profile-warnings"]}),
         ),
         "getExternalProviders" => text(json!(s
             .catalog
@@ -932,6 +975,24 @@ fn memory() -> u64 {
     crate::heap::in_use()
 }
 /// 整个 App 进程的常驻内存（内核与 Flutter 界面、GPU 在同一个进程里），内存明细里与内核堆并列显示
+/// 整个进程按共享折算后的占用（PSS）：和别的进程共用的页按比例摊。常驻内存（RSS）把系统框架、启动镜像、
+/// 系统字体这些每个应用都映射的共享文件全算在自己头上，实测比 PSS 多出一百多 MB，拿去和别的客户端比不公平。
+/// 读不到（非 Linux / Android）时返回 0。
+fn process_pss() -> u64 {
+    std::fs::read_to_string("/proc/self/smaps_rollup")
+        .ok()
+        .and_then(|s| {
+            s.lines().find_map(|l| {
+                l.strip_prefix("Pss:")?
+                    .split_whitespace()
+                    .next()?
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .unwrap_or(0)
+        * 1024
+}
 fn process_rss() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .ok()
@@ -1178,5 +1239,82 @@ mod change_proxy_tests {
         drop(s);
         let mut s = state();
         *s = State::default();
+    }
+}
+
+#[cfg(test)]
+mod shared_config_tests {
+    use super::*;
+
+    /// 隧道配置与控制面的输入一致时共用同一个 Config；任何一项对不上都不共用
+    #[test]
+    fn tunnel_shares_the_control_config_only_when_inputs_match() {
+        let _g = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let node = |name: &str| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
+        // 控制面读的 config.yaml：比隧道那份多出入站、外部控制器等键
+        let control = json!({
+            "mixed-port":7890,"allow-lan":false,"mode":"rule","ipv6":false,"unified-delay":true,"tcp-concurrent":true,
+            "tun":{"enable":true,"stack":"system","disable-icmp-forwarding":false},
+            "dns":{"enable":true,"nameserver":["223.5.5.5"]},
+            "hosts":{},
+            "proxies":[node("a"),node("b")],
+            "proxy-groups":[{"name":"G","type":"select","proxies":["a","b"]}],
+            "rules":["DOMAIN-SUFFIX,example.com,G","MATCH,DIRECT"]});
+        let selected = json!({"G":"b"});
+        // App 写隧道配置时的样子：只挑一部分键、省掉空的，再带上选中表和固定的 DNS 端口
+        let tunnel = |edit: &dyn Fn(&mut V)| {
+            let mut t = json!({"android-dns-port":10053,"tun":{"disable-icmp-forwarding":false},"selected-map":selected});
+            for k in ["mode","proxies","proxy-groups","rules","dns","unified-delay","tcp-concurrent","ipv6"] {
+                t[k] = control[k].clone();
+            }
+            edit(&mut t);
+            serde_json::to_vec(&t).unwrap()
+        };
+        {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            *s = State::default();
+            s.home = Some(dir.path().to_owned());
+            apply(&mut s, control.clone(), selected.clone()).unwrap();
+        }
+        let ours = config().unwrap();
+        let shared = shared_config(&tunnel(&|_| {})).expect("identical inputs share one Config");
+        assert!(Arc::ptr_eq(&shared, &ours));
+        // 共用的这份与隧道自己解析出来的分流结果相同
+        let private = Config::parse(&tunnel(&|_| {})).unwrap();
+        let (src, dst) = ("10.0.0.1:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+        for host in ["www.example.com", "other.test"] {
+            let pick = |c: &Config| {
+                let d = c.decide_http(src, dst, false, host, None, false, true).unwrap();
+                match d.target {
+                    crate::config::Target::Proxy(i) => c.proxies[i].name.clone(),
+                    crate::config::Target::Direct => "DIRECT".to_owned(),
+                    _ => "other".to_owned(),
+                }
+            };
+            assert_eq!(pick(&shared), pick(&private), "{host}");
+        }
+        assert_eq!(shared.tcp_concurrent, private.tcp_concurrent);
+        // 对不上的情况
+        for (why, edit) in [
+            ("选中的节点不同", (&|t: &mut V| t["selected-map"]["G"] = json!("a")) as &dyn Fn(&mut V)),
+            ("规则不同", &|t: &mut V| t["rules"] = json!(["MATCH,DIRECT"])),
+            ("节点不同", &|t: &mut V| t["proxies"][0]["port"] = json!(1081)),
+            ("ICMP 开关不同", &|t: &mut V| t["tun"]["disable-icmp-forwarding"] = json!(true)),
+            ("DNS 端口不是约定值", &|t: &mut V| t["android-dns-port"] = json!(5353)),
+            ("带了这里不认识的键", &|t: &mut V| t["something-new"] = json!(1)),
+        ] {
+            assert!(shared_config(&tunnel(edit)).is_none(), "{why}");
+        }
+        // 控制面有而隧道配置里没带的键（嗅探、全局指纹）会让两边编出不同的结果：不共用
+        {
+            let mut s = STATE.lock().unwrap_or_else(|e| e.into_inner());
+            let mut with_sniffer = control.clone();
+            with_sniffer["sniffer"] = json!({"enable":true,"sniff":{"TLS":{"ports":[443]}}});
+            apply(&mut s, with_sniffer, selected.clone()).unwrap();
+        }
+        assert!(shared_config(&tunnel(&|_| {})).is_none());
+        *STATE.lock().unwrap_or_else(|e| e.into_inner()) = State::default();
+        assert!(shared_config(&tunnel(&|_| {})).is_none());
     }
 }
