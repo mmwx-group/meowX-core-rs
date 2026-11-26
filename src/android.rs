@@ -33,6 +33,51 @@ static CURRENT: std::sync::Mutex<Option<Arc<Platform>>> = std::sync::Mutex::new(
 pub(crate) fn underlying() -> Option<Arc<Platform>> {
     CURRENT.lock().unwrap().clone()
 }
+fn update_network_label() {
+    let label=(||{
+        let platform=underlying()?;
+        let mut env=platform.vm.attach_current_thread_as_daemon().ok()?;
+        env.with_local_frame(4,|env|->jni::errors::Result<String>{
+            let value=env.call_method(platform.owner.as_obj(),"networkLabel","()Ljava/lang/String;",&[])?.l()?;
+            let text=jni::objects::JString::from(value);
+            let label=env.get_string(&text)?.into();Ok(label)
+        }).ok()
+    })().unwrap_or_default();
+    crate::observe::ledger::network(label);
+}
+pub(crate) fn flow_owner(key: crate::flow_context::Key) -> crate::flow_context::Owner {
+    fn lookup(key: crate::flow_context::Key) -> Option<crate::flow_context::Owner> {
+        let platform = underlying()?;
+        let mut env = platform.vm.attach_current_thread_as_daemon().ok()?;
+        let src = env.new_string(key.src.ip().to_string()).ok()?;
+        let dst = env.new_string(key.dst.ip().to_string()).ok()?;
+        let result = env.call_method(
+            platform.owner.as_obj(),
+            "flowOwner",
+            "(ILjava/lang/String;ILjava/lang/String;I)Ljava/lang/String;",
+            &[
+                JValue::Int(if key.udp { 17 } else { 6 }),
+                JValue::Object(&src),
+                JValue::Int(key.src.port().into()),
+                JValue::Object(&dst),
+                JValue::Int(key.dst.port().into()),
+            ],
+        );
+        if env.exception_check().unwrap_or(false) {
+            let _ = env.exception_clear();
+            return None;
+        }
+        let value = jni::objects::JString::from(result.ok()?.l().ok()?);
+        let text: String = env.get_string(&value).ok()?.into();
+        let mut values = text.splitn(3, '|');
+        Some(crate::flow_context::Owner {
+            uid: values.next()?.parse().ok(),
+            name: values.next()?.to_owned(),
+            path: values.next().unwrap_or_default().to_owned(),
+        })
+    }
+    lookup(key).unwrap_or_default()
+}
 struct OverlayRegistration(Arc<Platform>, crate::nat::Flow);
 impl Drop for OverlayRegistration {
     fn drop(&mut self) {
@@ -262,6 +307,7 @@ async fn run(
         }
         // TCP proxies, DNS requests and ordinary UDP sockets bound to the old
         // transport have their original reset semantics. Mesh peers outlive them.
+        crate::dns::network_changed(&config);
         crate::xhttp::invalidate();
         let listener = TcpListener::bind((local, 0)).await?;
         let nat = Nat::new(local, listener.local_addr()?.port());
@@ -269,6 +315,19 @@ async fn run(
     }
 }
 
+#[derive(Default)]
+struct Tun6Counters {
+    input: std::sync::atomic::AtomicU64,
+    allocated: std::sync::atomic::AtomicU64,
+    reused: std::sync::atomic::AtomicU64,
+    dropped: std::sync::atomic::AtomicU64,
+}
+static V6_COUNTS: std::sync::LazyLock<Tun6Counters> = std::sync::LazyLock::new(Default::default);
+pub(crate) fn tun6_counters() -> serde_json::Value {
+    use std::sync::atomic::Ordering::Relaxed;
+    serde_json::json!({"input": V6_COUNTS.input.load(Relaxed),"allocated":V6_COUNTS.allocated.load(Relaxed),
+        "reused":V6_COUNTS.reused.load(Relaxed),"queueDrops":V6_COUNTS.dropped.load(Relaxed)})
+}
 async fn run_network(
     tun: &AsyncFd<OwnedFd>,
     listener: TcpListener,
@@ -284,13 +343,15 @@ async fn run_network(
     let mut fragments6 = crate::ipv6_packets::Decoder::default();
     let mut fragments = crate::ipv4_fragments::Reassembly::default();
     let mut tasks = JoinSet::new();
-    let dns_jobs = Arc::new(tokio::sync::Semaphore::new(64));
+    let dns_jobs = Arc::new(tokio::sync::Semaphore::new(256));
     let mut dns_tasks = JoinSet::new();
     let (dns_tx, mut dns_rx) = tokio::sync::mpsc::channel(64);
-    let mut buf = vec![0u8; 65535];
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut buf = vec![0u8; mtu];
+    let mut spare = Vec::<Vec<u8>>::new();
     let (v6_tx,v6_input) = tokio::sync::mpsc::channel(128);
     let (v6_reply,mut v6_output) = tokio::sync::mpsc::channel(128);
-    let v6 = crate::ip_stack::run(v6_input,v6_reply,config.clone(),platform.clone(),mtu);
+    let v6 = crate::ip_stack::run(v6_input,v6_reply,config.clone(),platform.clone(),mtu,true);
     tokio::pin!(v6);
     let mut sweep = Instant::now();
     loop {
@@ -304,18 +365,53 @@ async fn run_network(
                         Ok(r)=>r?,Err(_)=>break
                     };
                     if bytes==0{return Ok(())}
-                    if buf[0] >> 4 == 6 { let Some(packet)=fragments6.accept(buf[..bytes].to_vec(),now) else {continue}; if !wg.accept(&packet,local,config,platform){let _ = v6_tx.try_send(packet); } continue; }
+                    if buf[0] >> 4 == 6 {
+                        V6_COUNTS.input.fetch_add(1,Relaxed);
+                        let simple = bytes >= 40 && matches!(buf[6],6|17|58);
+                        if simple {
+                            let n = 40 + usize::from(u16::from_be_bytes([buf[4],buf[5]]));
+                            if n > bytes { continue }
+                            if wg.accept(&buf[..n],local,config,platform) { continue }
+                        }
+                        let next = if let Some(mut recycled) = spare.pop() {
+                            recycled.resize(mtu,0);
+                            V6_COUNTS.reused.fetch_add(1,Relaxed);
+                            recycled
+                        } else {
+                            V6_COUNTS.allocated.fetch_add(1,Relaxed);
+                            vec![0;mtu]
+                        };
+                        let mut packet = std::mem::replace(&mut buf,next);
+                        packet.truncate(bytes);
+                        if simple {
+                            packet.truncate(40 + usize::from(u16::from_be_bytes([packet[4],packet[5]])));
+                        } else {
+                            let Some(decoded) = fragments6.accept(packet,now) else { continue };
+                            packet = decoded;
+                            if wg.accept(&packet,local,config,platform) {continue}
+                        }
+                        if let Err(err) = v6_tx.try_send(packet) {
+                            V6_COUNTS.dropped.fetch_add(1,Relaxed);
+                            let packet = err.into_inner();
+                            if spare.len()<16 && packet.capacity()>=mtu && packet.capacity()<=2*mtu {spare.push(packet)}
+                        }
+                        continue;
+                    }
                     let Some(packet)=fragments.accept(&buf[..bytes],local,now) else {continue};
                     if wg.accept(&packet,local,config,platform){continue;}
-                    if let Some((flow,data))=crate::udp::parse(&packet,local){if config.local_dns(flow.dst).is_some() && crate::control::config().is_some(){
+                    crate::flow_context::observe_packet(&packet);
+                    if let Some((flow,data))=crate::udp::parse(&packet,local){if (config.local_dns(flow.dst).is_some() || config.hijacks_dns(flow.dst.port())) && crate::control::config().is_some(){
                             if let Ok(slot)=dns_jobs.clone().try_acquire_owned(){let (cfg,net,tx,q)=(config.clone(),platform.clone(),dns_tx.clone(),data.to_vec());
-                            dns_tasks.spawn(async move{let _slot=slot;if let Ok(a)=crate::dns::lookup(&cfg,&q,net.as_ref()).await {if let Some(packet)=crate::udp::response(flow,&a,mtu){let _=tx.send(packet).await;}}});}
+                            dns_tasks.spawn(async move{let _slot=slot;if let Ok(a)=crate::dns::tun_lookup(flow,&cfg,&q,net.as_ref()).await {let a=crate::dns::fit_udp(a,&q,mtu.saturating_sub(28));if let Some(packet)=crate::udp::response(flow,&a,mtu){let _=tx.send(packet).await;}}});} else if let Some(answer)=crate::dns::busy(flow.src.into(),flow.dst.into(),config,data) {if let Some(packet)=crate::udp::response(flow,&answer,mtu){write_packet(tun,&packet).await?;}}
                         }else{udp.send(flow,data,config,platform.clone());}continue;}
                     if let Some(n)=nat.rewrite(&mut buf[..bytes],now){write_packet(tun,&buf[..n]).await?;}
                 }
             },
             result=&mut v6=>return result,
-            Some(packet)=v6_output.recv()=>write_packet(tun,&packet).await?,
+            Some(packet)=v6_output.recv()=>{
+                write_packet(tun,&packet).await?;
+                if spare.len()<16 && packet.capacity()>=mtu && packet.capacity()<=2*mtu { spare.push(packet); }
+            },
             Some(packet)=dns_rx.recv()=>{write_packet(tun,&packet).await?;},
             _=dns_tasks.join_next(),if !dns_tasks.is_empty()=>{},
             Some(packet)=wg_replies.recv()=>{write_packet(tun,&packet).await?;},
@@ -451,6 +547,7 @@ fn start(
         runtime.shutdown_timeout(Duration::from_millis(100));
     })?;
     *CURRENT.lock().unwrap() = Some(current_platform);
+    update_network_label();
     crate::control::started();
     Ok(Session { stop, worker, live_handover })
 }
@@ -479,6 +576,7 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_rebind(
     // RustTunnel serializes rebind and close on the Java handle.
     let Some(s) = (unsafe { (handle as *const Session).as_ref() }) else { return 0; };
     if s.worker.is_finished() { return 0; }
+    update_network_label();
     if let Some(generation) = &s.live_handover {
         generation.send_modify(|n| *n = n.wrapping_add(1));
         return 1;

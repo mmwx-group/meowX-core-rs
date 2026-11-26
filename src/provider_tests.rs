@@ -366,16 +366,16 @@ fn mixed_subscription_routes_reject_unusable_nodes_from_each_source() {
     let (view, _) = c.expand(&raw).unwrap();
     assert_eq!(view["proxy-groups"][0]["proxies"], json!(["working"]));
     assert_eq!(view["disabled-nodes"], json!(["grpc", "pinned"]));
-    for cfg in [
-        Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap(),
-        crate::control::compile(&raw, &json!({"mixed":"pinned"})).unwrap(),
-    ] {
+    let automatic = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    let pinned = crate::control::compile(&raw, &json!({"mixed":"pinned"})).unwrap();
+    assert!(
+        matches!(automatic.target("mixed"),Some(Target::Proxy(i)) if automatic.proxies[i].name=="working")
+    );
+    assert!(matches!(pinned.target("mixed"), Some(Target::Reject)));
+    for cfg in [automatic, pinned] {
         for n in ["pinned", "grpc", "broken", "chain"] {
             assert!(matches!(cfg.target(n), Some(Target::Reject)), "{n}");
         }
-        assert!(
-            matches!(cfg.target("mixed"),Some(Target::Proxy(i)) if cfg.proxies[i].name=="working")
-        );
     }
     for invalid in [
         json!({"proxies":{"oops":1}}),
@@ -463,4 +463,78 @@ fn reality_capability_preserves_nodes_and_group_members() {
         assert_eq!(provider.usable, vec!["vision"]);
         assert_eq!(provider.declared[0]["reality-opts"]["support-x25519mlkem768"], expected);
     }
+}
+
+#[test]
+fn subscription_diagnostics_cover_policy_upstreams_and_hide_field_values() {
+    let raw = json!({
+        "dns":{"nameserver":"system","nameserver-policy":{"only.test":"unknown://private.internal/query?key=private-value"}},
+        "proxies":[
+            {"name":"ok","type":"socks5","server":"127.0.0.1","port":1080},
+            {"name":"bad","type":"socks5","server":"localhost","port":1080,"unknown-param":"private-value"}]});
+    let catalog = Catalog::new(&raw, Path::new("")).unwrap();
+    let view = catalog.expand(&raw).unwrap().0;
+    let warnings = &view["profile-warnings"];
+    assert!(warnings
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["node"] == "dns.nameserver-policy · only.test"));
+    let text = warnings.to_string();
+    assert!(text.contains("unknown-param"));
+    assert!(!text.contains("private-value") && !text.contains("private.internal"));
+}
+
+#[test]
+fn unavailable_pinned_selector_blocks_until_reselected_or_recovered() {
+    let mut raw = json!({
+        "proxies":[{"name":"A","type":"future"},{"name":"B","type":"socks5","server":"127.0.0.1","port":1234}],
+        "proxy-groups":[{"name":"pick","type":"select","proxies":["A","DIRECT","B"]},
+                        {"name":"outer","type":"select","proxies":["pick"]},
+                        {"name":"auto","type":"fallback","proxies":["A","B"]}],
+        "rules":["MATCH,outer"]});
+    let selected = json!({"pick":"A","auto":"A"});
+    let cfg = crate::control::compile(&raw, &selected).unwrap();
+    assert_eq!(cfg.groups.selected("pick", false).as_deref(), Some("A"));
+    assert!(matches!(cfg.target("outer"), Some(Target::Reject)));
+    assert!(matches!(cfg.target("auto"), Some(Target::Proxy(_))));
+    raw["selected-map"] = selected.clone();
+    assert!(matches!(
+        Config::parse(&serde_json::to_vec(&raw).unwrap())
+            .unwrap()
+            .target("outer"),
+        Some(Target::Reject)
+    ));
+    assert!(matches!(
+        crate::control::compile(&raw, &json!({"pick":"DIRECT"}))
+            .unwrap()
+            .target("outer"),
+        Some(Target::Direct)
+    ));
+    let mut only = raw.clone();
+    only["proxies"].as_array_mut().unwrap().truncate(1);
+    only["proxy-groups"] = json!([{"name":"pick","type":"select","proxies":["A","DIRECT"]}]);
+    only["rules"] = json!(["MATCH,pick"]);
+    assert!(matches!(
+        crate::control::compile(&only, &selected)
+            .unwrap()
+            .target("pick"),
+        Some(Target::Reject)
+    ));
+    raw["proxies"][0] = json!({"name":"A","type":"socks5","server":"127.0.0.1","port":1235});
+    assert!(matches!(
+        crate::control::compile(&raw, &selected)
+            .unwrap()
+            .target("outer"),
+        Some(Target::Proxy(0))
+    ));
+}
+
+#[test]
+fn wireguard_private_key_is_decoded_by_wireguard() {
+    use base64::Engine;
+    let key=base64::engine::general_purpose::STANDARD.encode([13u8;32]);
+    let node=serde_json::json!({"name":"private-key-test","type":"wireguard","server":"127.0.0.1",
+        "port":51820,"ip":"10.0.0.2/32","public-key":key,"private-key":key,"udp":true});
+    assert!(crate::config::Proxy::decode(&node,&[]).unwrap().wg.is_some());
 }

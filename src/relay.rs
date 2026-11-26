@@ -50,7 +50,12 @@ pub(crate) async fn dial_address(net:&impl Network,addr:std::net::SocketAddr)->i
     net.protect_to(crate::socket::handle(&sock),addr.ip())?;
     sock.connect(addr).await
 }
-pub(crate) async fn dial_host(cfg:&Config,net:&impl Network,host:&str,port:u16)->io::Result<tokio::net::TcpStream>{
+pub(crate) async fn dial_host(
+    cfg: &Config,
+    net: &impl Network,
+    host: &str,
+    port: u16,
+) -> io::Result<tokio::net::TcpStream> {
     let host=host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip)=host.parse::<std::net::IpAddr>(){
         if ip.is_ipv6() && !cfg.ipv6{return Err(invalid("IPv6 disabled"))}
@@ -65,11 +70,12 @@ pub(crate) async fn dial_host(cfg:&Config,net:&impl Network,host:&str,port:u16)-
         }
         return Err(last);
     }
-    match net.resolve(host).await {
+    // 节点服务器的域名按 proxy-server-nameserver（→ direct → default → nameserver）解析，都没写才用系统解析（同 iOS）
+    match crate::dns::resolve_proxy_server(cfg,host,net).await {
         Ok(ips)=>for ip in ips {match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}},
         Err(e)=>last=e,
     }
-    if cfg.ipv6 {if let Ok(ips)=net.resolve6(host).await{for ip in ips{match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}}}}
+    if cfg.ipv6 {if let Ok(ips)=net.resolve6(cfg.hosts.alias(host).unwrap_or(host)).await{for ip in ips{match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}}}}
     Err(last)
 }
 
@@ -79,18 +85,64 @@ pub async fn relay(
     config: &std::sync::Arc<Config>,
     network: &impl Network,
 ) -> io::Result<()> {
+    crate::flow_context::Facts::new(flow.src.into(), flow.dst.into(), false, "Tun")
+        .scope(relay_tun(client, flow, config, network))
+        .await
+}
+async fn relay_tun(
+    mut client: impl crate::transport::Stream + 'static,
+    flow: Flow,
+    config: &std::sync::Arc<Config>,
+    network: &impl Network,
+) -> io::Result<()> {
     let mut flow = flow;
+    // 任意地址的 TCP 53：改成内核 DNS 的地址，forward 里就地按 DNS over TCP 应答（同 iOS DNSOverTCP）。只在隧道入口改，
+    // 不放进 forward——经出站查 DNS（`udp://8.8.8.8#代理`）的连接也走 forward，改了会绕回自己
+    if config.hijacks_dns(flow.dst.port()) {
+        flow.dst = Config::DNS_ADDRESS;
+    }
     let mapped = crate::fake_ip::resolve(*flow.dst.ip())?;
+    if let Some((host, None)) = &mapped {
+        let fake = *flow.dst.ip();
+        let target = fake_ip_target(&mut flow, fake, host, config, network).await?;
+        return relay_selected(
+            client,
+            flow,
+            config,
+            network,
+            target,
+            "Tun",
+            host,
+            true,
+            Vec::new(),
+        )
+        .await;
+    }
     let host = mapped
         .as_ref()
         .map(|(name, _)| name.clone())
         .or_else(|| crate::dns::name(*flow.dst.ip()))
         .unwrap_or_default();
     let original_ip = mapped.is_none();
-    if let Some((_, ip)) = mapped {
+    if let Some((_, Some(ip))) = mapped {
         flow.dst.set_ip(ip);
     }
-    let target = config.select_with_origin(flow.src, flow.dst, false, &host, original_ip);
+    let preface = config
+        .sniffer
+        .inspect(&mut client, (*flow.src.ip()).into(), flow.dst.into(), &host)
+        .await?;
+    let host = if preface.host.is_empty() {
+        host
+    } else {
+        preface.host
+    };
+    let http = preface
+        .http
+        .as_ref()
+        .map(|(agent, url)| (agent.as_str(), url.as_str()));
+    let target = config
+        .decide_http(flow.src, flow.dst, false, &host, http, original_ip, true)
+        .unwrap_or_else(|| Target::Reject.into());
     relay_selected(
         client,
         flow,
@@ -99,10 +151,52 @@ pub async fn relay(
         target,
         "Tun",
         &host,
-        !original_ip,
-        Vec::new(),
+        !original_ip || preface.replace,
+        preface.bytes,
     )
     .await
+}
+
+/// fake-ip 立即应答的假地址还没有真实地址：先只按域名分流（同 mihomo / iOS：规则走到要 IP 的那条才解析）；
+/// 规则要 IP、或选中直连要拨号时，才用 direct-nameserver（→ default → nameserver）解析，解析到的记回 fake_ip 复用。
+/// 走代理时目标地址置 0.0.0.0，域名交给出站在远端解析（relay_selected 的 remote_name）
+pub(crate) async fn fake_ip_target(
+    flow: &mut Flow,
+    fake: Ipv4Addr,
+    host: &str,
+    config: &Config,
+    network: &impl Network,
+) -> io::Result<crate::config::Decision> {
+    let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, flow.dst.port());
+    let target = config.decide_http(flow.src, unresolved, false, host, None, false, false);
+    if let Some(t) = target.filter(|t| !matches!(t.target, Target::Direct)) {
+        flow.dst = unresolved;
+        return Ok(t);
+    }
+    match timeout(
+        Duration::from_secs(8),
+        crate::dns::resolve_rule(config, host, network),
+    )
+    .await
+    {
+        Ok(Ok(ips)) if !ips.is_empty() => {
+            crate::fake_ip::set_real(fake, ips[0]);
+            flow.dst.set_ip(ips[0]);
+            Ok(config
+                .decide_http(flow.src, flow.dst, false, host, None, false, true)
+                .unwrap_or_else(|| Target::Reject.into()))
+        }
+        _ => {
+            // 解析失败：只看域名规则；还是直连（或选不出）就没法拨
+            match config.decide_unresolved(flow.src, unresolved, host, None) {
+                Some(t) if !matches!(t.target, Target::Direct) => {
+                    flow.dst = unresolved;
+                    Ok(t)
+                }
+                _ => Err(invalid("fake-ip destination unresolved")),
+            }
+        }
+    }
 }
 
 pub async fn relay_selected(
@@ -110,21 +204,26 @@ pub async fn relay_selected(
     flow: Flow,
     config: &std::sync::Arc<Config>,
     network: &impl Network,
-    target: Target,
+    decision: crate::config::Decision,
     inbound: &str,
     host: &str,
     destination_was_named: bool,
     early: Vec<u8>,
 ) -> io::Result<()> {
+    let target = decision.target;
+    let groups = decision.groups.clone();
     let (client, mut stop) =
-        crate::observe::Metered::new(client, flow, config, target, inbound, host, early);
+        crate::observe::Metered::new(client, flow, config, decision, inbound, host, early);
+    let session = client.session();
     let remote_name = (destination_was_named
         && host.parse::<Ipv4Addr>().is_err()
         && config.hosts.get(host).is_none()
         && crate::config::valid_server(host))
-        .then_some(host);
+        .then_some(config.hosts.alias(host).unwrap_or(host));
     tokio::select! {
         result = forward(client,flow,config,network,target,Command::Tcp(remote_name), Vec::new()) => {
+            if let (Target::Proxy(i),Some(outcome))=(target,session.as_ref().and_then(|s|s.outcome(&result))) { config.groups.site_feedback(&groups,&config.proxies[i].name,Some(host),outcome); }
+            if let Some(s)=&session{s.finish(&result);}
             if let Err(err)=&result {crate::observe::log("warning",&format!("{} {}",flow.dst,err));}
             result
         },
@@ -226,6 +325,7 @@ pub(crate) fn forward<'a, N: Network>(
                 .quic
                 .relay(
                     client,
+                    config,
                     p,
                     flow.dst,
                     if let Command::Tcp(host) = command {
@@ -238,8 +338,8 @@ pub(crate) fn forward<'a, N: Network>(
                 .await;
         }
         if let Some((p, parent)) = proxy.and_then(|p| p.dialer.as_ref().map(|name| (p, name))) {
-            let parent = config
-                .target(parent)
+            let exit=*path.last().ok_or(invalid("missing dialer exit"))?;
+            let parent = client.probe.as_ref().and_then(|p|p.parent(exit)).or_else(||config.dialer(parent,exit))
                 .ok_or(invalid("unavailable dialer-proxy"))?;
             match parent {
                 Target::Reject => return Err(invalid("dialer-proxy rejected")),
@@ -273,7 +373,10 @@ pub(crate) fn forward<'a, N: Network>(
                                 None,
                             )
                         };
+                    let trace = client.trace();
+                    if let Some(t) = &trace { t.record(path.len()-1, &first.name); }
                     let hop = WireSource::Hop {
+                        trace,
                         target: parent,
                         flow: Flow { src: flow.src, dst },
                         host: name.map(str::to_owned),
@@ -297,7 +400,7 @@ pub(crate) fn forward<'a, N: Network>(
 }
 
 async fn xhttp_dial(
-    req: crate::xhttp::Dial,
+    req: crate::xhttp::Open,
     proxy: &Proxy,
     flow: Flow,
     config: &std::sync::Arc<Config>,
@@ -307,6 +410,37 @@ async fn xhttp_dial(
     let parent = match proxy.dialer.as_ref() {
         Some(n) => config.target(n).unwrap_or(Target::Reject),
         None => Target::Direct,
+    };
+    let req = match req {
+        crate::xhttp::Open::Tcp(req) => req,
+        crate::xhttp::Open::Packet{server,port,ech,reply} => {
+            let result = async {
+                let ip = server.trim_matches(['[',']']).parse::<std::net::IpAddr>().ok()
+                    .or_else(||config.hosts.get(&server)?.iter().copied().find(|ip| ip.is_ipv4() || config.ipv6));
+                let mode = match ech {Some(e)=>Some(e.mode(config,network).await?),None=>None};
+                if matches!(parent,Target::Direct) {
+                    let ip = match ip {
+                        Some(ip) => ip,
+                        None => match network.resolve(&server).await.unwrap_or_default().first() {
+                            Some(ip) => (*ip).into(),
+                            None if config.ipv6 => network.resolve6(&server).await?.into_iter().next().ok_or(invalid("missing XHTTP/3 address"))?.into(),
+                            None => return Err(invalid("missing XHTTP/3 address")),
+                        }
+                    };
+                    if ip.is_ipv6() && !config.ipv6 {return Err(invalid("IPv6 disabled"))}
+                    let s=std::net::UdpSocket::bind(if ip.is_ipv6() {"[::]:0"} else {"0.0.0.0:0"})?;
+                    s.set_nonblocking(true)?;
+                    network.protect_to(crate::socket::handle(&s),ip)?;
+                    return Ok((s,(ip,port).into(),None,mode))
+                }
+                let dst=(ip.unwrap_or(Ipv4Addr::LOCALHOST.into()),port).into();
+                let outer = crate::udp::packet_channel(config,parent,dst,ip.is_none().then_some(server),network).await?;
+                let (s,peer,bridge)=crate::quic_path::bridge(outer).await?;
+                Ok((s,peer,Some(bridge),mode))
+            }.await;
+            let _=reply.send(result);
+            return Ok(())
+        }
     };
     let ech = match req.ech.as_deref() {
         Some(plan) => match plan.mode(config, network).await {
@@ -417,6 +551,7 @@ enum WireSource {
     Direct,
     Opened(BoxStream),
     Hop {
+        trace: Option<crate::observe::HopTrace>,
         target: Target,
         flow: Flow,
         host: Option<String>,
@@ -431,6 +566,7 @@ impl WireSource {
     ) -> io::Result<Option<BoxStream>> {
         let Self::Hop {
             target: Target::Proxy(i),
+            trace,
             flow,
             host,
             path,
@@ -450,17 +586,22 @@ impl WireSource {
         let (config, network, host, path) =
             (config.clone(), network.clone(), host.clone(), path.clone());
         let (flow, target) = (*flow, Target::Proxy(*i));
+        let trace = trace.clone();
+        let via = *i;
+        let exit = path.last().copied();
         Ok(Some(crate::carrier::pipe(move |inner| async move {
-            forward(
-                crate::observe::Metered::hop(inner),
+            let activity=std::sync::Arc::<[std::sync::atomic::AtomicBool;2]>::default();
+            let result=forward(
+                crate::observe::Metered::hop(inner).with_trace(trace,activity.clone()),
                 flow,
                 &config,
                 &network,
                 target,
                 Command::Tcp(host.as_deref()),
                 path,
-            )
-            .await
+            ).await;
+            if (result.is_err() || activity[0].load(std::sync::atomic::Ordering::Relaxed)) && !activity[1].load(std::sync::atomic::Ordering::Relaxed){if let Some(exit)=exit{config.groups.failed_path(via,exit);}}
+            result
         })))
     }
 }
@@ -483,6 +624,20 @@ async fn stream_relay(
     let record_switch = proxy
         .filter(|p| (p.flow.is_some() && udp.is_none()) || p.kind == Kind::Miu)
         .map(|_| std::sync::Arc::<crate::record_tls::Switch>::default());
+    let plain_tcp_trojan = udp.is_none() && proxy.is_some_and(|p| {
+        p.kind == Kind::Trojan && matches!(p.carrier, crate::carrier::Carrier::Tcp) && p.transport.is_some()
+    });
+    let standard_trojan = plain_tcp_trojan && proxy.is_some_and(|p| {
+        p.xhttp.is_none() && p.transport.as_ref().is_some_and(|tls| {
+            tls.browser.is_none() && tls.ech.is_none() && tls.reality.is_none()
+        })
+    });
+    let plain_aes128 = udp.is_none() && proxy.is_some_and(|p| {
+        p.ss.as_ref().is_some_and(|ss| ss.classic_aes128())
+            && matches!(p.carrier, crate::carrier::Carrier::Tcp)
+            && p.transport.is_none() && p.obfs.is_none() && p.shadow_tls.is_none() && p.xhttp.is_none()
+    });
+    let session = client.session();
     let connect = async {
         if proxy.is_some_and(|p| p.xhttp.is_some()) {
             return match source {
@@ -511,8 +666,30 @@ async fn stream_relay(
                     Some(p)=>dial_host(config,network,&p.server,p.dial_port()?).await?,
                 };
                 tcp.set_nodelay(true)?;
-                Box::new(tcp)
+                if udp.is_none() && proxy.is_some_and(|p| p.kind == Kind::Trojan) && tls.is_some() {
+                    // TLS requests headers and bodies separately. Keep ciphertext
+                    // reads bounded independently of the larger plaintext writes.
+                    let capacity = if standard_trojan {
+                        // One full unpadded TLS 1.3 AEAD record, including its TLS
+                        // header, inner content type and tag. Other sizes still stream.
+                        16 * 1024 + 5 + 1 + 16
+                    } else if plain_tcp_trojan {
+                        24_609
+                    } else {
+                        128 * 1024
+                    };
+                    Box::new(BufReader::with_capacity(capacity, tcp)) as BoxStream
+                } else if plain_aes128 {
+                    Box::new(crate::cooperative_read::CooperativeRead::new(tcp, 384 * 1024))
+                } else {
+                    Box::new(tcp)
+                }
             };
+            if !chained {
+                if let Some(s) = &session {
+                    s.ready();
+                }
+            }
             let Some(tls) = tls else {
                 break raw;
             };
@@ -644,6 +821,15 @@ async fn stream_relay(
             )
             .await;
     }
+    if proxy.is_none() && udp.is_none() {
+        let remote = timeout(Duration::from_secs(10), connect).await??;
+        if chained {
+            if let Some(s) = &session {
+                s.ready();
+            }
+        }
+        return direct_copy(client, remote).await;
+    }
     let mut remote = timeout(Duration::from_secs(10), async {
         let wire = connect.await?;
         let wire = if let Some(enc) = proxy.and_then(|p| p.vless_encryption.as_ref()) {
@@ -704,6 +890,11 @@ async fn stream_relay(
         Ok::<_, io::Error>(s)
     })
     .await??;
+    if chained {
+        if let Some(s) = &session {
+            s.ready();
+        }
+    }
     if proxy.is_some_and(|p| p.kind == Kind::Vless) {
         // The peer may wait for application data before sending its response header.
         let (mut from_app, mut to_app) = client.split();
@@ -746,9 +937,114 @@ async fn stream_relay(
         };
         tokio::try_join!(upload, download)?;
     } else {
-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, 32768, 32768).await?;
+        let download_capacity = match proxy.filter(|p| p.kind == Kind::Trojan && udp.is_none()) {
+            Some(_) if standard_trojan => 112 * 1024,
+            Some(_) if plain_tcp_trojan => 128 * 1024,
+            Some(_) => 40 * 1024,
+            _ => 32 * 1024,
+        };
+        let upload_capacity = if standard_trojan { 128 * 1024 } else { 32 * 1024 };
+        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, upload_capacity, download_capacity).await?;
     }
     Ok(())
+}
+
+// Most direct connections are short. Reserve a larger downstream buffer only
+// after enough data has passed to amortize it across a sustained transfer.
+async fn direct_copy(mut client: crate::observe::Metered, remote: BoxStream) -> io::Result<()> {
+    use futures_util::FutureExt;
+    let (from_app, mut to_app) = client.split();
+    let (mut from_peer, mut to_peer) = tokio::io::split(remote);
+    let upload = async {
+        let mut input = BufReader::with_capacity(32 * 1024, from_app);
+        tokio::io::copy_buf(&mut input, &mut to_peer).await?;
+        to_peer.shutdown().await
+    };
+    let download = async {
+        const BULK_SIZE: usize = 512 * 1024;
+        let mut buffer = vec![0; 32 * 1024];
+        let mut transferred = 0;
+        loop {
+            let read = from_peer.read(&mut buffer);
+            tokio::pin!(read);
+            let mut used = match read.as_mut().now_or_never() {
+                Some(result) => result?,
+                None => {
+                    to_app.flush().await?;
+                    read.await?
+                }
+            };
+            if used == 0 {
+                break;
+            }
+            // Drain immediately available bytes without delaying a short reply.
+            let mut terminal = None;
+            while used < buffer.len() {
+                match from_peer.read(&mut buffer[used..]).now_or_never() {
+                    Some(Ok(0)) => {
+                        terminal = Some(Ok(()));
+                        break;
+                    }
+                    Some(Ok(n)) => used += n,
+                    Some(Err(err)) => {
+                        terminal = Some(Err(err));
+                        break;
+                    }
+                    None => break,
+                }
+            }
+            to_app.write_all(&buffer[..used]).await?;
+            if let Some(result) = terminal {
+                result?;
+                break;
+            }
+            if buffer.len() < BULK_SIZE {
+                transferred += used;
+                if transferred >= 256 * 1024 {
+                    buffer.resize(BULK_SIZE, 0);
+                }
+            }
+        }
+        to_app.shutdown().await
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod direct_copy_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn half_closed_upload_still_receives_short_and_bulk_replies() {
+        let (mut app, input) = tokio::io::duplex(257);
+        let (wire, mut peer) = tokio::io::duplex(1021);
+        let relay = direct_copy(crate::observe::Metered::hop(input), Box::new(wire));
+        let payload: Vec<u8> = (0..600_000).map(|i| (i % 251) as u8).collect();
+        let client = async {
+            app.write_all(b"hello").await.unwrap();
+            let mut reply = [0; 2];
+            app.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"ok");
+            app.shutdown().await.unwrap();
+            let mut received = Vec::new();
+            app.read_to_end(&mut received).await.unwrap();
+            assert_eq!(received, payload);
+        };
+        let server = async {
+            let mut hello = [0; 5];
+            peer.read_exact(&mut hello).await.unwrap();
+            assert_eq!(&hello, b"hello");
+            peer.write_all(b"ok").await.unwrap();
+            assert_eq!(peer.read(&mut [0; 1]).await.unwrap(), 0);
+            peer.write_all(&payload).await.unwrap();
+            peer.shutdown().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (result, _, _) = tokio::join!(relay, client, server);
+            result.unwrap();
+        }).await.unwrap();
+    }
 }
 
 async fn http(

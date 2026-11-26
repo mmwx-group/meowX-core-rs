@@ -141,6 +141,7 @@ pub async fn connect(tls: &Tls, raw: BoxStream, switch: Arc<Switch>) -> io::Resu
         left: 0,
         switch: switch.clone(),
     };
+    if let Some(browser)=&tls.browser {return browser.connect(Box::new(record),Some(switch)).await;}
     let tls = tls.handshake(Box::new(record)).await?;
     Ok(Box::new(Layer { tls, switch }))
 }
@@ -166,7 +167,11 @@ mod tests {
             0x30, 0x2e, 2, 1, 0, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 4, 0x22, 4, 0x20,
         ];
         der.extend_from_slice(&[42; 32]);
-        let server = ServerConfig::builder()
+        let server = ServerConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
             .with_no_client_auth()
             .with_single_cert(
                 vec![CertificateDer::from(&cert[..])],

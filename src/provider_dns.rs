@@ -13,40 +13,181 @@ fn servers(value: &Value) -> Vec<String> {
         .collect()
 }
 
-pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
-    let host = name.trim_end_matches('.').to_ascii_lowercase();
-    let mut best: Option<((usize, bool), &Value)> = None;
-    if let Some(policies) = dns["nameserver-policy"].as_object() {
-        for (key, value) in policies {
-            if key.starts_with("geosite:") || key.starts_with("rule-set:") {
-                if let Some((_, v)) = best {
-                    return servers(v);
-                }
-                let hit = if let Some(tags) = key.strip_prefix("geosite:") {
-                    tags.split(',')
-                        .any(|t| crate::geodata::sites(t.trim()).is_ok_and(|s| s.matches(&host)))
-                } else {
-                    crate::fake_ip::matches(&host, key, sets)
-                };
-                if hit {
-                    return servers(value);
-                }
-            } else {
-                let pattern = key.to_ascii_lowercase();
-                if crate::fake_ip::matches(&host, &pattern, sets) {
-                    let score = (
-                        pattern
-                            .split('.')
-                            .filter(|s| !s.is_empty() && *s != "*" && *s != "+")
-                            .count(),
-                        pattern == host,
-                    );
-                    if best.as_ref().is_none_or(|(s, _)| &score > s) {
-                        best = Some((score, value))
-                    }
-                }
-            }
+#[derive(Default)]
+struct DomainNode {
+    labels: std::collections::HashMap<String, DomainNode>,
+    exact: Option<usize>,
+    descendants: Option<usize>,
+}
+
+impl DomainNode {
+    fn insert(&mut self, pattern: &str, index: usize) {
+        if pattern == "*" {
+            self.descendants = Some(index);
+            return;
+        }
+        let pattern = pattern.trim_end_matches('.');
+        let suffix = pattern.starts_with("+.") || pattern.starts_with('.');
+        let exact = !pattern.starts_with('.');
+        let name = pattern
+            .strip_prefix("+.")
+            .or_else(|| pattern.strip_prefix('.'))
+            .unwrap_or(pattern);
+        if name.is_empty()
+            || name.len() > 253
+            || name
+                .split('.')
+                .any(|label| label.is_empty() || label.len() > 63)
+        {
+            return;
+        }
+        let mut node = self;
+        for label in name.rsplit('.') {
+            node = node.labels.entry(label.to_ascii_lowercase()).or_default();
+        }
+        if exact {
+            node.exact = Some(index);
+        }
+        if suffix {
+            node.descendants = Some(index);
         }
     }
-    servers(best.map_or(&dns["nameserver"], |(_, v)| v))
+
+    fn lookup(&self, mut labels: std::str::RSplit<'_, char>) -> Option<usize> {
+        let Some(label) = labels.next() else {
+            return self.exact;
+        };
+        self.labels
+            .get(label)
+            .and_then(|n| n.lookup(labels.clone()))
+            .or_else(|| self.labels.get("*").and_then(|n| n.lookup(labels)))
+            .or(self.descendants)
+    }
+}
+
+enum Segment {
+    Domains(DomainNode),
+    Set(String, usize),
+}
+
+#[derive(Default)]
+pub struct NameserverPolicy {
+    segments: Vec<Segment>,
+    servers: Vec<Vec<String>>,
+}
+
+impl NameserverPolicy {
+    pub fn new(dns: &Value) -> Self {
+        let mut policy = Self::default();
+        for (key, value) in dns["nameserver-policy"].as_object().into_iter().flatten() {
+            let index = policy.servers.len();
+            policy.servers.push(servers(value));
+            if key.starts_with("geosite:") || key.starts_with("rule-set:") {
+                policy.segments.push(Segment::Set(key.clone(), index));
+                continue;
+            }
+            if !matches!(policy.segments.last(), Some(Segment::Domains(_))) {
+                policy
+                    .segments
+                    .push(Segment::Domains(DomainNode::default()));
+            }
+            if let Some(Segment::Domains(tree)) = policy.segments.last_mut() {
+                tree.insert(key, index);
+            }
+        }
+        policy
+    }
+
+    pub fn select(&self, sets: &List, name: &str) -> Option<&[String]> {
+        let host = name.trim_end_matches('.').to_ascii_lowercase();
+        for segment in &self.segments {
+            let index = match segment {
+                Segment::Domains(tree) => tree.lookup(host.rsplit('.')),
+                Segment::Set(key, index) => {
+                    let matched = if let Some(tags) = key.strip_prefix("geosite:") {
+                        tags.split(',').any(|tag| {
+                            crate::geodata::sites(tag.trim()).is_ok_and(|s| s.matches(&host))
+                        })
+                    } else {
+                        crate::fake_ip::matches(&host, key, sets)
+                    };
+                    matched.then_some(*index)
+                }
+            };
+            if let Some(index) = index {
+                return Some(&self.servers[index]);
+            }
+        }
+        None
+    }
+}
+
+pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
+    NameserverPolicy::new(dns)
+        .select(sets, name)
+        .map(<[_]>::to_vec)
+        .unwrap_or_else(|| servers(&dns["nameserver"]))
+}
+
+/// dns 段里几组专用上游（同 iOS DNSConfig 的 directVariant / proxyServerVariant）。都不套 nameserver-policy
+#[derive(Default, Clone, Debug, PartialEq)]
+pub struct DnsServers {
+    pub nameserver: Vec<String>,
+    pub default: Vec<String>,
+    pub direct: Vec<String>,
+    pub proxy_server: Vec<String>,
+}
+impl DnsServers {
+    pub fn new(dns: &Value) -> Self {
+        Self {
+            nameserver: servers(&dns["nameserver"]),
+            default: servers(&dns["default-nameserver"]),
+            direct: servers(&dns["direct-nameserver"]),
+            proxy_server: servers(&dns["proxy-server-nameserver"]),
+        }
+    }
+    /// 直连要拨的域名用哪组：direct-nameserver → default-nameserver → nameserver
+    pub fn direct_chain(&self) -> &[String] {
+        [&self.direct, &self.default, &self.nameserver]
+            .into_iter()
+            .find(|v| !v.is_empty())
+            .map_or(&[][..], Vec::as_slice)
+    }
+    /// 节点服务器的域名用哪组：proxy-server-nameserver → direct-nameserver → default-nameserver → nameserver
+    pub fn proxy_server_chain(&self) -> &[String] {
+        [
+            &self.proxy_server,
+            &self.direct,
+            &self.default,
+            &self.nameserver,
+        ]
+        .into_iter()
+        .find(|v| !v.is_empty())
+        .map_or(&[][..], Vec::as_slice)
+    }
+}
+
+#[cfg(test)]
+mod chain_tests {
+    use super::DnsServers;
+
+    #[test]
+    fn direct_and_proxy_server_chains_follow_ios_priority() {
+        let s = |v: serde_json::Value| DnsServers::new(&v);
+        let all = s(serde_json::json!({
+            "nameserver":["https://8.8.8.8/dns-query#PROXY"],
+            "default-nameserver":["223.5.5.5"],
+            "direct-nameserver":["https://120.53.53.53/dns-query"],
+            "proxy-server-nameserver":"https://1.12.12.12/dns-query"
+        }));
+        assert_eq!(all.direct_chain(), ["https://120.53.53.53/dns-query"]);
+        assert_eq!(all.proxy_server_chain(), ["https://1.12.12.12/dns-query"]);
+        let only_default =
+            s(serde_json::json!({"nameserver":["1.1.1.1"],"default-nameserver":["223.5.5.5"]}));
+        assert_eq!(only_default.direct_chain(), ["223.5.5.5"]);
+        assert_eq!(only_default.proxy_server_chain(), ["223.5.5.5"]);
+        let only_ns = s(serde_json::json!({"nameserver":["1.1.1.1"]}));
+        assert_eq!(only_ns.direct_chain(), ["1.1.1.1"]);
+        assert!(s(serde_json::json!({})).direct_chain().is_empty());
+    }
 }

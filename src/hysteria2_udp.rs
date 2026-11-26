@@ -50,10 +50,17 @@ impl Decoder {
         }
         let offset = 8 + width + n;
         let text = std::str::from_utf8(wire.get(8 + width..offset)?).ok()?;
-        let source = text.parse::<SocketAddrV4>().ok().or_else(|| {
-            let (_, port) = text.rsplit_once(':')?;
-            assoc.named_reply(port.parse().ok()?)
-        })?;
+        let source = text
+            .parse::<SocketAddrV4>()
+            .ok()
+            .and_then(|ip| assoc.v4_reply(ip))
+            .or_else(|| {
+                if let Ok(addr) = text.parse::<std::net::SocketAddrV6>() {
+                    return assoc.v6_reply(&addr.ip().octets(), addr.port());
+                }
+                let (host, port) = text.rsplit_once(':')?;
+                assoc.domain_reply(host.as_bytes(),port.parse().ok()?)
+            })?;
         let bytes = wire.slice(offset..);
         if count == 1 {
             return Some((source, bytes));
@@ -91,12 +98,13 @@ impl Decoder {
     }
 }
 pub(crate) async fn relay(
+    cfg: &std::sync::Arc<crate::config::Config>,
     node: &Proxy,
     net: &impl Network,
     assoc: &Association,
     mut queue: mpsc::Receiver<Datagram>,
 ) -> io::Result<()> {
-    let session = timeout(Duration::from_secs(10), Pool::dial(node, net, true)).await??;
+    let session = timeout(Duration::from_secs(10), Pool::dial(cfg,cfg.packet_parent(node)?,node,net,true)).await??;
     if !session.udp {
         return Err(invalid("Hysteria2 server has disabled UDP"));
     }

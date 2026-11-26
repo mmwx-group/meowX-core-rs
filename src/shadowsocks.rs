@@ -1,3 +1,5 @@
+#[path = "shadowsocks_read.rs"]
+mod read;
 #[path = "shadowsocks_udp.rs"]
 mod udp;
 use crate::record::Cipher;
@@ -14,9 +16,7 @@ use std::{
     net::SocketAddrV4,
     time::{SystemTime, UNIX_EPOCH},
 };
-use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 pub struct Method {
     alg: &'static aead::Algorithm,
@@ -61,7 +61,7 @@ impl Method {
         }
         Ok(Self { alg, modern, keys })
     }
-    fn direction(&self, salt: &[u8]) -> io::Result<Cipher> {
+    fn subkey(&self, salt: &[u8]) -> io::Result<Vec<u8>> {
         let master = self.keys.last().unwrap();
         let mut key = vec![0; self.alg.key_len()];
         if self.modern {
@@ -74,7 +74,16 @@ impl Method {
                 .and_then(|okm| okm.fill(&mut key))
                 .map_err(|_| invalid("Shadowsocks HKDF failed"))?;
         }
-        Cipher::new(self.alg, &key)
+        Ok(key)
+    }
+    pub(crate) fn classic_aes128(&self) -> bool {
+        !self.modern && self.alg == &aead::AES_128_GCM
+    }
+    fn direction(&self, salt: &[u8]) -> io::Result<Cipher> {
+        Cipher::new(self.alg, &self.subkey(salt)?)
+    }
+    fn stream_direction(&self, salt: &[u8]) -> io::Result<Cipher> {
+        Cipher::stream(self.alg, &self.subkey(salt)?)
     }
     fn identities(&self, salt: &[u8], dst: &mut Vec<u8>) {
         for pair in self.keys.windows(2) {
@@ -107,7 +116,7 @@ impl Method {
         let rng = SystemRandom::new();
         rng.fill(&mut salt)
             .map_err(|_| invalid("random salt unavailable"))?;
-        let mut enc = self.direction(&salt)?;
+        let mut enc = self.stream_direction(&salt)?;
         let mut addr = crate::datagram::socks_address(dst, hostname)?;
         let mut intro = salt.clone();
         if self.modern {
@@ -129,20 +138,19 @@ impl Method {
         remote.write_all(&intro).await?;
         remote.flush().await?;
         let (mut ra, mut wa) = app.split();
-        let (read, mut wr) = tokio::io::split(remote);
-        let mut rr = tokio::io::BufReader::with_capacity(64 * 1024, read);
+        let (mut rr, mut wr) = tokio::io::split(remote);
         let limit = if self.modern { 65535 } else { 16383 };
         let upload = async {
-            let mut buffer = vec![0; limit];
-            let mut wire = Vec::with_capacity(limit + 34);
+            let mut wire = vec![0; limit + 34];
             loop {
-                let n = ra.read(&mut buffer).await?;
+                let n = ra.read(&mut wire[18..18 + limit]).await?;
                 if n == 0 {
                     break;
                 }
-                wire.clear();
-                enc.record(&buffer[..n], &mut wire)?;
-                wr.write_all(&wire).await?;
+                wire[..2].copy_from_slice(&(n as u16).to_be_bytes());
+                enc.seal_record_part(&mut wire[..18], &[])?;
+                enc.seal_record_part(&mut wire[18..18 + n + 16], &[])?;
+                wr.write_all(&wire[..n + 34]).await?;
             }
             wr.shutdown().await
         };
@@ -154,7 +162,12 @@ impl Method {
             if salt == server_salt {
                 return Err(invalid("reflected Shadowsocks salt"));
             }
-            let mut dec = self.direction(&server_salt)?;
+            let classic_aes128 = self.classic_aes128();
+            let mut dec = if classic_aes128 {
+                self.direction(&server_salt)?
+            } else {
+                self.stream_direction(&server_salt)?
+            };
             let mut wire = Vec::new();
             if self.modern {
                 let len = 11 + salt.len();
@@ -170,17 +183,7 @@ impl Method {
                 rr.read_exact(&mut wire).await?;
                 wa.write_all(dec.open(&mut wire)?).await?;
             }
-            let mut head = [0; 18];
-            while read_record_start(&mut rr, &mut head).await? {
-                let n = u16::from_be_bytes(dec.open(&mut head)?.try_into().unwrap()) as usize;
-                if n > limit {
-                    return Err(invalid("oversized Shadowsocks record"));
-                }
-                wire.resize(n + 16, 0);
-                rr.read_exact(&mut wire).await?;
-                wa.write_all(dec.open(&mut wire)?).await?;
-            }
-            wa.shutdown().await
+            read::download(rr, wa, dec, limit, classic_aes128).await
         };
         tokio::try_join!(upload, download)?;
         Ok(())
@@ -193,9 +196,10 @@ fn epoch() -> io::Result<u64> {
         .as_secs())
 }
 async fn read_record_start<R: AsyncRead + Unpin>(r: &mut R, buf: &mut [u8]) -> io::Result<bool> {
-    if r.read(&mut buf[..1]).await? == 0 {
+    let n = r.read(buf).await?;
+    if n == 0 {
         return Ok(false);
     }
-    r.read_exact(&mut buf[1..]).await?;
+    r.read_exact(&mut buf[n..]).await?;
     Ok(true)
 }

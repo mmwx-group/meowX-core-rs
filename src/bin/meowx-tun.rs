@@ -3,6 +3,9 @@
 #[cfg(any(target_os = "linux", windows))]
 #[path = "../desktop_plan.rs"]
 mod desktop_plan;
+#[cfg(windows)]
+#[path = "../desktop_windows_dns.rs"]
+mod strict_dns;
 #[cfg(any(target_os = "linux", windows))]
 mod broker {
     use super::desktop_plan::{Plan, LOCAL, LOCAL6, NAME};
@@ -45,7 +48,7 @@ mod broker {
         }
     }
     #[derive(Default)]
-    struct Routes(Vec<Vec<String>>);
+    struct Routes(Vec<Vec<String>>, #[cfg(windows)] Option<super::strict_dns::DnsFilters>);
     impl Drop for Routes {
         fn drop(&mut self) {
             for undo in self.0.iter().rev() {
@@ -130,6 +133,13 @@ mod broker {
         let dev = b.build_async()?;
         let mut routes = Routes::default();
         routes.install(p)?;
+        #[cfg(windows)]
+        if p.strict_route {
+            let set=["interface","ipv4","set","dnsservers","name=MeowX-Tun","source=static","address=192.0.0.53","register=none","validate=no"];
+            command(&set.map(str::to_owned))?;
+            routes.0.push(["interface","ipv4","delete","dnsservers","name=MeowX-Tun","address=192.0.0.53","validate=no"].map(str::to_owned).to_vec());
+            routes.1=Some(super::strict_dns::DnsFilters::install(dev.if_index()?)?);
+        }
         Ok((dev, routes))
     }
     pub async fn run() -> io::Result<()> {

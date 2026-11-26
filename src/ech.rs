@@ -26,13 +26,18 @@ pub struct Options {
     config: Option<String>,
     query_server_name: Option<String>,
 }
+#[derive(Clone)]
+pub struct Selected {
+    pub mode:EchConfig,
+    pub bytes:Vec<u8>,
+}
 pub struct Plan {
     query: String,
-    fixed: Option<EchConfig>,
-    cached: Mutex<Option<(Instant, EchConfig)>>,
+    fixed: Option<Selected>,
+    cached: Mutex<Option<(Instant, Selected)>>,
 }
-fn decode(bytes: &[u8]) -> io::Result<EchConfig> {
-    EchConfig::new(EchConfigListBytes::from(bytes), hpke::SUITES).map_err(io::Error::other)
+fn decode(bytes: &[u8]) -> io::Result<Selected> {
+    Ok(Selected{mode:EchConfig::new(EchConfigListBytes::from(bytes), hpke::SUITES).map_err(io::Error::other)?,bytes:bytes.to_vec()})
 }
 impl Options {
     pub fn plan(self, sni: &str) -> io::Result<Option<Arc<Plan>>> {
@@ -71,7 +76,7 @@ impl Options {
 }
 
 impl Plan {
-    pub async fn mode(&self, cfg: &Config, net: &impl Network) -> io::Result<EchConfig> {
+    pub async fn mode(&self, cfg: &Config, net: &impl Network) -> io::Result<Selected> {
         if let Some((_, mode)) = self
             .cached
             .lock()
@@ -107,14 +112,14 @@ impl Plan {
         ));
         Ok(mode)
     }
-    pub fn remember(&self, retry: &EchConfig) {
+    pub fn remember(&self, retry: &Selected) {
         *self.cached.lock().unwrap() =
             Some((Instant::now() + Duration::from_secs(300), retry.clone()));
     }
 }
 
 /// Only rustls emits this error after authenticating the outer handshake.
-pub fn retry(err: &io::Error) -> Option<EchConfig> {
+pub fn retry(err: &io::Error) -> Option<Selected> {
     let rustls::Error::PeerIncompatible(
         rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs)),
     ) = err.get_ref()?.downcast_ref::<rustls::Error>()?

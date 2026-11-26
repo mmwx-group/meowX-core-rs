@@ -22,10 +22,20 @@ pub struct Dial {
     pub server: String,
     pub port: u16,
     pub ech: Option<Arc<crate::ech::Plan>>,
-    pub reply:
-        oneshot::Sender<io::Result<(BoxStream, Option<tokio_rustls::rustls::client::EchConfig>)>>,
+    pub reply: oneshot::Sender<io::Result<(BoxStream, Option<crate::ech::Selected>)>>,
 }
-type Factory = mpsc::Sender<Dial>;
+#[path = "xhttp_h3.rs"]
+mod http3;
+pub(crate) enum Open {
+    Tcp(Dial),
+    Packet {
+        server: String,
+        port: u16,
+        ech: Option<Arc<crate::ech::Plan>>,
+        reply: oneshot::Sender<io::Result<http3::Socket>>,
+    },
+}
+type Factory = mpsc::Sender<Open>;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     One,
@@ -44,6 +54,7 @@ struct Endpoint {
     path: String,
     tls: Option<Tls>,
     h2: bool,
+    h3: bool,
     pool: Option<pool::Pool>,
     headers: HeaderMap,
     padding: (usize, usize),
@@ -170,7 +181,19 @@ impl Plan {
             } else {
                 None
             };
+            let up_h3 = if up.h3 {
+                Some(Arc::new(
+                    timeout(Duration::from_secs(12), http3::Session::open(up, &factory)).await??,
+                ))
+            } else {
+                None
+            };
             if plan.mode == Mode::One {
+                if let Some(session) = &up_h3 {
+                    return session
+                        .request(up.request("POST", "", None)?, &mut input, &mut output)
+                        .await;
+                }
                 let (resp, mut tx) = up
                     .h2_request(up_h2.as_ref().unwrap().clone(), "POST", "", false, None)
                     .await?;
@@ -186,7 +209,29 @@ impl Plan {
             } else {
                 Some(down.h2_session(&factory, share).await?)
             };
+            let down_h3 = if !down.h3 {
+                None
+            } else if plan.down.is_none() {
+                up_h3.clone()
+            } else {
+                Some(Arc::new(
+                    timeout(
+                        Duration::from_secs(12),
+                        http3::Session::open(down, &factory),
+                    )
+                    .await??,
+                ))
+            };
             let download = async {
+                if let Some(session) = &down_h3 {
+                    return session
+                        .request(
+                            down.request("GET", &sid, None)?,
+                            &mut tokio::io::empty(),
+                            &mut output,
+                        )
+                        .await;
+                }
                 if let Some(session) = &down_h2 {
                     let (resp, _) = down
                         .h2_request(session.clone(), "GET", &sid, true, None)
@@ -205,6 +250,16 @@ impl Plan {
             };
             let upload = async {
                 if plan.mode == Mode::Stream {
+                    if let Some(session) = &up_h3 {
+                        return session
+                            .request(
+                                up.request("POST", &sid, None)?,
+                                &mut input,
+                                &mut tokio::io::sink(),
+                            )
+                            .await;
+                    }
+
                     let (resp, mut tx) = up
                         .h2_request(up_h2.as_ref().unwrap().clone(), "POST", &sid, false, None)
                         .await?;
@@ -222,6 +277,18 @@ impl Plan {
                     }
                     let segment = format!("{sid}/{seq}");
                     seq += 1;
+                    if let Some(session) = &up_h3 {
+                        timeout(
+                            Duration::from_secs(15),
+                            session.request(
+                                up.request("POST", &segment, Some(n))?,
+                                &mut &buf[..n],
+                                &mut tokio::io::sink(),
+                            ),
+                        )
+                        .await??;
+                        continue;
+                    }
                     let bytes = Bytes::copy_from_slice(&buf[..n]);
                     if let Some(session) = up_h2.clone() {
                         let (resp, mut tx) = up
@@ -308,7 +375,15 @@ impl Endpoint {
         if http1 {
             mode = Mode::Packet
         }
-        let h2 = if secure { !http1 } else { mode != Mode::Packet };
+        let h3 = cfg("alpn")
+            .as_array()
+            .and_then(|a| a.first())
+            .and_then(Value::as_str)
+            == Some("h3");
+        if h3 && (!secure || !reality.is_null()) {
+            return Err(invalid("XHTTP/3 requires ordinary QUIC TLS"));
+        }
+        let h2 = !h3 && if secure { !http1 } else { mode != Mode::Packet };
         let tls = if secure {
             let pin = cfg("fingerprint")
                 .as_str()
@@ -321,7 +396,14 @@ impl Endpoint {
             let mut tls = Tls::with_trust(
                 sni.into(),
                 roots,
-                &[if h2 { "h2" } else { "http/1.1" }.into()],
+                &[if h3 {
+                    "h3"
+                } else if h2 {
+                    "h2"
+                } else {
+                    "http/1.1"
+                }
+                .into()],
                 pin,
                 cfg("skip-cert-verify").as_bool().unwrap_or(false),
             )?;
@@ -337,6 +419,7 @@ impl Endpoint {
                     .map_err(|_| invalid("invalid ECH options"))?;
                 tls.ech = opts.plan(sni)?;
             }
+            tls.set_profile(cfg("client-fingerprint").as_str(), roots)?;
             Some(tls)
         } else {
             None
@@ -384,6 +467,7 @@ impl Endpoint {
             path,
             tls,
             h2,
+            h3,
             pool: pool::Pool::parse(opt("reuse-settings"))?,
             headers,
             padding,
@@ -399,12 +483,12 @@ impl Endpoint {
             loop {
                 let (tx, rx) = oneshot::channel();
                 let ech = self.tls.as_ref().and_then(|t| t.ech.clone());
-                f.send(Dial {
+                f.send(Open::Tcp(Dial {
                     ech: if retry.is_none() { ech.clone() } else { None },
                     server: self.server.clone(),
                     port: self.port,
                     reply: tx,
-                })
+                }))
                 .await
                 .map_err(|_| invalid("XHTTP session closed"))?;
                 let (raw, initial) = rx.await.map_err(|_| invalid("XHTTP dial cancelled"))??;
@@ -444,12 +528,14 @@ impl Endpoint {
             .map_err(io::Error::other)?;
         let mut r = Request::builder()
             .method(method)
-            .uri(if self.h2 {
+            .uri(if self.h2 || self.h3 {
                 uri
             } else {
                 path.parse().map_err(io::Error::other)?
             })
-            .version(if self.h2 {
+            .version(if self.h3 {
+                Version::HTTP_3
+            } else if self.h2 {
                 Version::HTTP_2
             } else {
                 Version::HTTP_11
@@ -457,7 +543,7 @@ impl Endpoint {
             .body(())
             .map_err(io::Error::other)?;
         *r.headers_mut() = self.headers.clone();
-        if !self.h2 {
+        if !self.h2 && !self.h3 {
             r.headers_mut()
                 .insert("host", self.host.parse().map_err(io::Error::other)?);
         }

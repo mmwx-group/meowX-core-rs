@@ -403,7 +403,7 @@ pub async fn udp(
             pkt=rx.recv()=>{let Some(p)=pkt else{return Ok(())};
                 if let Some((flow,true,h,n))=crate::wireguard::endpoints(&p) {
                     if dst6.is_some_and(|dst|flow.src==std::net::SocketAddr::V6(dst)){assoc.deliver(assoc.endpoint,&p[h+8..n]).await?;}
-                    if let std::net::SocketAddr::V4(src)=flow.src {if let Some((_,data))=crate::udp::parse(&p,*src.ip()){assoc.deliver(src,data).await?;}}
+                    if let std::net::SocketAddr::V4(src)=flow.src {if dst6.is_none() {if let Some((_,data))=crate::udp::parse(&p,*src.ip()){assoc.deliver(src,data).await?;}}}
                 }
             },
             _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),

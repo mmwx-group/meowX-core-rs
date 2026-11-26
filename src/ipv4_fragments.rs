@@ -9,7 +9,7 @@ use std::{
 
 #[derive(Default)]
 pub(crate) struct Reassembly {
-    pending: HashMap<(Ipv4Addr, Ipv4Addr, u16), Pieces>,
+    pending: HashMap<(Ipv4Addr, Ipv4Addr, u16, u8), Pieces>,
 }
 #[derive(Default)]
 struct Pieces {
@@ -45,7 +45,7 @@ impl Reassembly {
     ) -> Option<Cow<'a, [u8]>> {
         if packet.len() < 20
             || packet[0] >> 4 != 4
-            || packet[9] != 17
+            || !matches!(packet[9], 1 | 17)
             || word(packet, 6) & 0x3fff == 0
         {
             return Some(Cow::Borrowed(packet));
@@ -69,7 +69,7 @@ impl Reassembly {
             return None;
         }
         let dst = Ipv4Addr::new(packet[16], packet[17], packet[18], packet[19]);
-        let key = (local, dst, word(packet, 4));
+        let key = (local, dst, word(packet, 4), packet[9]);
         if self.pending.get(&key).is_some_and(|p| {
             p.started
                 .is_some_and(|at| now.duration_since(at) >= Duration::from_secs(15))

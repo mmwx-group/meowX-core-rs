@@ -3,7 +3,7 @@ use crate::{config::invalid, http_carrier::random_index, relay::Network};
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use quinn::{
     udp::{RecvMeta, Transmit},
-    AsyncUdpSocket, Runtime, UdpPoller,
+    AsyncUdpSocket, UdpPoller,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
@@ -161,34 +161,66 @@ impl Options {
         }
         Err(invalid("empty Hysteria2 port list"))
     }
-    pub fn socket(
+    pub(super) async fn socket(
         &self,
         net: &impl Network,
+        cfg: &Arc<crate::config::Config>,
+        parent: crate::config::Target,
         logical: SocketAddrV4,
         actual: u16,
         rate: Arc<Rate>,
+        runtime: &super::io_worker::IoWorker,
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
-        s.set_nonblocking(true)?;
-        net.protect(crate::socket::handle(&s))?;
-        if self.ports.is_empty() && self.salt_key.is_none() && self.up == 0 {
-            return quinn::TokioRuntime.wrap_udp_socket(s);
-        }
+        let destination = SocketAddrV4::new(*logical.ip(), actual);
+        let (s, actual, bridge) = if matches!(parent, crate::config::Target::Direct) {
+            let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+            // Give a burst of QUIC packets room while the reactor is processing a
+            // previous batch. Keep a larger system default and respect OS limits.
+            let socket = socket2::SockRef::from(&s);
+            if let Ok(current) = socket.recv_buffer_size() {
+                for size in [4 << 20, 2 << 20, 1 << 20] {
+                    if current >= size || socket.set_recv_buffer_size(size).is_ok() {
+                        break;
+                    }
+                }
+            }
+            s.set_nonblocking(true)?;
+            net.protect_to(crate::socket::handle(&s), (*logical.ip()).into())?;
+            if self.ports.is_empty() && self.salt_key.is_none() && self.up == 0 {
+                #[cfg(target_os="macos")]
+                return super::macos::wrap(runtime,s);
+                #[cfg(not(target_os="macos"))]
+                return quinn::Runtime::wrap_udp_socket(runtime, s);
+            }
+            (s, destination.into(), None)
+        } else {
+            let outer = crate::udp::packet_socket(cfg, parent, destination.into(), net).await?;
+            let (s, addr, task) = crate::quic_path::bridge(outer).await?;
+            (s, addr, Some(task))
+        };
+        let udp = {
+            let _entered = runtime.handle.enter();
+            tokio::net::UdpSocket::from_std(s)?
+        };
         Ok(Arc::new(Path {
-            udp: tokio::net::UdpSocket::from_std(s)?,
+            udp,
             logical: logical.into(),
-            actual: SocketAddrV4::new(*logical.ip(), actual).into(),
+            actual,
+            bridge: bridge,
             key: self.salt_key.clone(),
             rate,
             scratch: std::sync::Mutex::new(vec![0; 65535]),
         }))
     }
-    pub fn hop(
+    pub(super) fn hop(
         &self,
         net: impl Network,
+        cfg: std::sync::Weak<crate::config::Config>,
+        parent: crate::config::Target,
         ep: quinn::Endpoint,
         logical: SocketAddrV4,
         rate: Arc<Rate>,
+        runtime: Arc<super::io_worker::IoWorker>,
     ) -> Option<tokio::task::JoinHandle<()>> {
         if self.ports.is_empty() {
             return None;
@@ -201,10 +233,15 @@ impl Options {
                     break;
                 };
                 tokio::time::sleep(Duration::from_secs(lo + jitter as u64)).await;
-                let next = this
-                    .choose(logical.port())
-                    .and_then(|p| this.socket(&net, logical, p, rate.clone()))
-                    .and_then(|socket| ep.rebind_abstract(socket));
+                let Some(cfg) = cfg.upgrade() else { break };
+                let next = async {
+                    let port = this.choose(logical.port())?;
+                    let socket = this
+                        .socket(&net, &cfg, parent, logical, port, rate.clone(), &*runtime)
+                        .await?;
+                    ep.rebind_abstract(socket)
+                }
+                .await;
                 if let Err(e) = next {
                     crate::observe::log("warning", &format!("Hysteria2 port hop: {e}"));
                 }
@@ -215,6 +252,7 @@ impl Options {
 
 struct Path {
     udp: tokio::net::UdpSocket,
+    bridge: Option<Arc<crate::quic_path::Bridge>>,
     logical: SocketAddr,
     actual: SocketAddr,
     key: Option<Arc<[u8]>>,
@@ -293,7 +331,11 @@ impl AsyncUdpSocket for Path {
         } else {
             t.contents
         };
-        let n = self.udp.try_send_to(data, self.actual)?;
+        let n = if self.bridge.is_some() {
+            self.udp.try_send(data)?
+        } else {
+            self.udp.try_send_to(data, self.actual)?
+        };
         self.rate.sent(n);
         Ok(())
     }
