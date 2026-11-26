@@ -85,6 +85,11 @@ pub(crate) fn try_log(level: &str, message: &str) {
     if !LOG.load(Relaxed) {
         return;
     }
+    let data = json!({"LogLevel":level,"Payload":message,"dateTime":now()});
+    let message = json!({"id":"","method":"message","code":0,"data":{"type":"log","data":data}});
+    if subscriber::post(&message) {
+        return;
+    }
     let mut q = match EVENTS.try_lock() {
         Ok(q) => q,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -93,15 +98,90 @@ pub(crate) fn try_log(level: &str, message: &str) {
     if q.len() == 512 {
         q.pop_front();
     }
-    let data = json!({"LogLevel":level,"Payload":message,"dateTime":now()});
-    q.push_back(json!({"id":"","method":"message","code":0,"data":{"type":"log","data":data}}));
+    q.push_back(message);
 }
 pub(crate) fn push(kind: &str, data: Value) {
-    let mut q = EVENTS.lock().unwrap();
+    push_raw(json!({"id":"","method":"message","code":0,"data":{"type":kind,"data":data}}));
+}
+
+/// 向 Dart 推送事件的原生端口（同 concord 的 concord_open(port)）。Dart 把 ReceivePort 的端口号和
+/// NativeApi.postCObject 交过来，之后每条事件产生时直接投递成一条字符串消息；以前事件只在队列里攒着，
+/// 等 Dart 下一次请求后再发一个 events 请求整批取走。
+pub(crate) mod subscriber {
+    use serde_json::Value;
+    use std::{
+        ffi::{c_char, CString},
+        sync::Mutex,
+    };
+
+    /// dart_native_api.h 的 Dart_CObject：类型标签加一个联合体。联合体里最大的成员是外部类型化数据
+    /// （类型、长度、数据、peer、回调，五个机器字），这里只用字符串成员。
+    #[repr(C)]
+    pub struct DartCObject {
+        kind: i32,
+        value: DartValue,
+    }
+    #[repr(C)]
+    union DartValue {
+        string: *const c_char,
+        _largest: [usize; 5],
+    }
+    /// Dart_CObject_kString
+    const STRING: i32 = 5;
+    /// Dart_PostCObject：把消息拷进目标 isolate 的队列，任何线程可调；端口已关时返回 false
+    pub type Post = unsafe extern "C" fn(i64, *mut DartCObject) -> u8;
+
+    static CURRENT: Mutex<Option<(i64, Post)>> = Mutex::new(None);
+
+    /// 设置或取消（None）订阅者，并把队列里攒着的事件补推过去
+    pub fn set(target: Option<(i64, Post)>) {
+        *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = target;
+        if target.is_some() {
+            let queued: Vec<Value> = super::EVENTS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for message in queued {
+                super::push_raw(message);
+            }
+        }
+    }
+    /// 推给订阅者。没有订阅者或投递失败返回 false，由调用方放进队列
+    pub fn post(message: &Value) -> bool {
+        let Some((port, post)) = *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) else {
+            return false;
+        };
+        let Ok(text) = CString::new(message.to_string()) else {
+            return true;
+        };
+        let mut object = DartCObject {
+            kind: STRING,
+            value: DartValue { string: text.as_ptr() },
+        };
+        // SAFETY: `post` is the Dart_PostCObject pointer the subscriber supplied; it copies the string
+        // before returning, and `object` and `text` outlive the call.
+        if unsafe { post(port, &mut object) } != 0 {
+            return true;
+        }
+        // 端口关了（Dart 侧 isolate 退出）：取消订阅，这条和之后的事件回到队列
+        let mut current = CURRENT.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(*current, Some((p, _)) if p == port) {
+            *current = None;
+        }
+        false
+    }
+}
+/// 已经包好信封的事件：有订阅者就直接推过去；没有（或对方的端口已关）才进队列，等 events 请求来取
+fn push_raw(message: Value) {
+    if subscriber::post(&message) {
+        return;
+    }
+    let mut q = EVENTS.lock().unwrap_or_else(|e| e.into_inner());
     if q.len() == 512 {
         q.pop_front();
     }
-    q.push_back(json!({"id":"","method":"message","code":0,"data":{"type":kind,"data":data}}));
+    q.push_back(message);
 }
 pub fn events() -> Value {
     Value::Array(EVENTS.lock().unwrap().drain(..).collect())
@@ -137,6 +217,20 @@ pub fn connections() -> Value {
     #[cfg(target_os="android")]
     let result = { let mut result=result; result["tunIPv6"]=crate::android::tun6_counters(); result };
     result
+}
+/// 只要三个连接计数时用，不序列化整张连接表。口径同界面：chains 首项是 DIRECT 记直连，
+/// REJECT 开头的两边都不记，其余记代理。
+pub fn connection_counts() -> Value {
+    let (mut total, mut proxied, mut direct) = (0u32, 0u32, 0u32);
+    for c in ACTIVE.lock().unwrap().values() {
+        total += 1;
+        match c.metadata["chains"][0].as_str().unwrap_or("") {
+            "DIRECT" => direct += 1,
+            first if first.starts_with("REJECT") => {}
+            _ => proxied += 1,
+        }
+    }
+    json!({"total":total,"proxied":proxied,"direct":direct})
 }
 pub fn close(id: Option<u64>) -> bool {
     close_matching(id, false)
@@ -523,5 +617,94 @@ mod handover_tests {
         assert!(reset.try_recv().is_ok());
         close(None);
         assert!(keep.try_recv().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod subscriber_tests {
+    use super::subscriber::{self, DartCObject};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    static RECEIVED: Mutex<Vec<(i64, String)>> = Mutex::new(Vec::new());
+    static ACCEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// 测试里顶替 Dart_PostCObject：按 C 布局读出字符串
+    unsafe extern "C" fn post(port: i64, object: *mut DartCObject) -> u8 {
+        if !ACCEPT.load(std::sync::atomic::Ordering::SeqCst) {
+            return 0;
+        }
+        let raw = object.cast::<u8>();
+        assert_eq!(unsafe { raw.cast::<i32>().read() }, 5);
+        let text = unsafe { raw.add(std::mem::align_of::<usize>().max(4)).cast::<*const std::ffi::c_char>().read() };
+        let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_str().unwrap().to_owned();
+        RECEIVED.lock().unwrap().push((port, text));
+        1
+    }
+    fn mine(kind: &str) -> Vec<serde_json::Value> {
+        RECEIVED
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(port, _)| *port == 77)
+            .map(|(_, text)| serde_json::from_str::<serde_json::Value>(text).unwrap())
+            .filter(|m| m["data"]["type"] == kind)
+            .collect()
+    }
+
+    #[test]
+    fn events_go_to_subscriber_and_fall_back_to_queue_when_port_closes() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(std::mem::size_of::<DartCObject>(), 8 + 5 * std::mem::size_of::<usize>());
+        // 订阅前产生的事件在队列里，订阅时补推
+        super::push("subscriberTestQueued", json!(1));
+        subscriber::set(Some((77, post)));
+        super::push("subscriberTestLive", json!({"n":2}));
+        assert_eq!(mine("subscriberTestQueued").len(), 1);
+        let live = mine("subscriberTestLive");
+        assert_eq!(live.len(), 1);
+        assert_eq!(live[0], json!({"id":"","method":"message","code":0,"data":{"type":"subscriberTestLive","data":{"n":2}}}));
+        assert!(!super::events().as_array().unwrap().iter().any(|e| e["data"]["type"] == "subscriberTestLive"));
+
+        // 端口关了：这条回到队列，并且不再往那个端口推
+        ACCEPT.store(false, std::sync::atomic::Ordering::SeqCst);
+        super::push("subscriberTestClosed", json!(3));
+        ACCEPT.store(true, std::sync::atomic::Ordering::SeqCst);
+        super::push("subscriberTestAfter", json!(4));
+        assert!(mine("subscriberTestClosed").is_empty() && mine("subscriberTestAfter").is_empty());
+        let queued = super::events();
+        for kind in ["subscriberTestClosed", "subscriberTestAfter"] {
+            assert!(queued.as_array().unwrap().iter().any(|e| e["data"]["type"] == kind), "{kind}");
+        }
+        subscriber::set(None);
+    }
+}
+
+#[cfg(test)]
+mod count_tests {
+    use crate::config::{Config, Target};
+    use serde_json::json;
+
+    /// 计数口径同界面：DIRECT 记直连，REJECT 两边都不记，其余记代理
+    #[test]
+    fn connection_counts_match_ui_tally_without_serializing_table() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let cfg = std::sync::Arc::new(
+            Config::parse(br#"{"proxies":[{"name":"p","type":"socks5","server":"127.0.0.1","port":1080}],"rules":["MATCH,p"]}"#).unwrap(),
+        );
+        let (src, dst) = ("10.0.0.1:1000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+        let before = super::connection_counts();
+        let open = |target| super::Traffic::addresses(src, dst, &cfg, target, "Tun", "", "tcp");
+        let held = [open(Target::Direct), open(Target::Proxy(0)), open(Target::Proxy(0)), open(Target::Reject)];
+        let after = super::connection_counts();
+        let delta = |key: &str| after[key].as_u64().unwrap() - before[key].as_u64().unwrap();
+        assert_eq!((delta("total"), delta("proxied"), delta("direct")), (4, 2, 1));
+        // 与整表快照按界面口径数出来的一致
+        let snapshot = super::connections();
+        let firsts: Vec<&str> = snapshot["connections"].as_array().unwrap().iter().map(|c| c["chains"][0].as_str().unwrap_or("")).collect();
+        assert_eq!(after["total"], json!(firsts.len()));
+        assert_eq!(after["direct"], json!(firsts.iter().filter(|f| **f == "DIRECT").count()));
+        assert_eq!(after["proxied"], json!(firsts.iter().filter(|f| **f != "DIRECT" && !f.starts_with("REJECT")).count()));
+        drop(held);
     }
 }

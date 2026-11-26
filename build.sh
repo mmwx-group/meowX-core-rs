@@ -25,7 +25,7 @@ so="$stage/aar/jni/arm64-v8a/libmeow_rust_tunnel.so"
 cp "$CARGO_TARGET_DIR/aarch64-linux-android/release/libmeow_rust_tunnel.so" "$so"
 cp "${ndks[0]}/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" "$stage/aar/jni/arm64-v8a/"
 "${ndks[0]}/bin/llvm-nm" -D --defined-only "$so" | awk '{print $NF}' | sort >"$stage/exports"
-diff -u <(printf '%s\n' Java_com_meowx_rustcore_RustTunnel_rebind Java_com_meowx_rustcore_RustTunnel_reload Java_com_meowx_rustcore_RustTunnel_start Java_com_meowx_rustcore_RustTunnel_stop meow_action meow_free) "$stage/exports"
+diff -u <(printf '%s\n' Java_com_meowx_rustcore_RustTunnel_rebind Java_com_meowx_rustcore_RustTunnel_reload Java_com_meowx_rustcore_RustTunnel_start Java_com_meowx_rustcore_RustTunnel_stop meow_action meow_free meow_subscribe) "$stage/exports"
 "$JAVA_HOME/bin/javac" --release 8 -classpath "$ANDROID_HOME/platforms/android-35/android.jar" -d "$stage/classes" java/com/meowx/rustcore/*.java
 "$JAVA_HOME/bin/jar" cf "$stage/aar/classes.jar" -C "$stage/classes" .
 printf '%s\n' '<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="com.meowx.rustcore"><uses-sdk android:minSdkVersion="28"/></manifest>' >"$stage/aar/AndroidManifest.xml"
