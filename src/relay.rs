@@ -50,8 +50,70 @@ pub trait Network: Clone + Send + Sync + 'static {
 
 pub(crate) async fn dial_address(net:&impl Network,addr:std::net::SocketAddr)->io::Result<tokio::net::TcpStream>{
     let sock=if addr.is_ipv4(){TcpSocket::new_v4()?}else{TcpSocket::new_v6()?};
+    crate::socket::apply_keepalive(&sock);
     net.protect_to(crate::socket::handle(&sock),addr.ip())?;
     sock.connect(addr).await
+}
+/// 逐个尝试时，除最后一个外每个候选地址最多等这么久。以前没有单独的时限：第一个地址不通（黑洞）时
+/// 会把外层 10 秒的握手预算耗光，后面的地址没机会试。
+const ATTEMPT: Duration = Duration::from_secs(3);
+
+tokio::task_local! {
+    /// 直连目标的域名解析出的全部地址（Fake-IP 直连时设置）。tcp-concurrent 开启时直连拨号在它们之间竞速
+    static CANDIDATES: Vec<Ipv4Addr>;
+}
+
+/// 在一组候选地址里连上一个。`concurrent`（配置里的 tcp-concurrent）为真时同时连所有候选，先连上的那个
+/// 胜出、其余放弃（同 mihomo 的 parallelDialContext）；否则按顺序逐个试。
+pub(crate) async fn dial_any(
+    net: &impl Network,
+    addrs: &[std::net::SocketAddr],
+    concurrent: bool,
+) -> io::Result<tokio::net::TcpStream> {
+    first_connected(addrs, concurrent, |addr| dial_address(net, addr)).await
+}
+/// dial_any 的选路逻辑，连接动作由调用方给出
+pub(crate) async fn first_connected<T, F, Fut>(
+    addrs: &[std::net::SocketAddr],
+    concurrent: bool,
+    dial: F,
+) -> io::Result<T>
+where
+    F: Fn(std::net::SocketAddr) -> Fut,
+    Fut: std::future::Future<Output = io::Result<T>>,
+{
+    use futures_util::{stream::FuturesUnordered, StreamExt};
+    let mut last = invalid("no usable outbound endpoint");
+    match addrs {
+        [] => return Err(last),
+        [only] => return dial(*only).await,
+        _ => {}
+    }
+    if concurrent {
+        let mut pending: FuturesUnordered<_> = addrs.iter().map(|addr| dial(*addr)).collect();
+        while let Some(result) = pending.next().await {
+            match result {
+                Ok(stream) => return Ok(stream),
+                Err(e) => last = e,
+            }
+        }
+        return Err(last);
+    }
+    for (index, addr) in addrs.iter().enumerate() {
+        let attempt = dial(*addr);
+        let result = if index + 1 < addrs.len() {
+            timeout(ATTEMPT, attempt)
+                .await
+                .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "connect timed out")))
+        } else {
+            attempt.await
+        };
+        match result {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 pub(crate) async fn dial_host(
     cfg: &Config,
@@ -64,21 +126,21 @@ pub(crate) async fn dial_host(
         if ip.is_ipv6() && !cfg.ipv6{return Err(invalid("IPv6 disabled"))}
         return dial_address(net,(ip,port).into()).await;
     }
+    let endpoints=|ips:&mut dyn Iterator<Item=std::net::IpAddr>|ips.map(|ip|(ip,port).into()).collect::<Vec<std::net::SocketAddr>>();
     let override_ips=crate::panel::override_ips(host,port).map(|v|v.into_iter().map(std::net::IpAddr::V4).collect::<Vec<_>>());
     let specified=override_ips.as_deref().or_else(||cfg.hosts.get(host));
-    let mut last=invalid("no usable outbound endpoint");
     if let Some(ips)=specified{
-        for ip in ips.iter().copied().filter(|ip|ip.is_ipv4()||cfg.ipv6){
-            match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}
-        }
-        return Err(last);
+        return dial_any(net,&endpoints(&mut ips.iter().copied().filter(|ip|ip.is_ipv4()||cfg.ipv6)),cfg.tcp_concurrent).await;
     }
+    let mut last=invalid("no usable outbound endpoint");
     // 节点服务器的域名按 proxy-server-nameserver（→ direct → default → nameserver）解析，都没写才用系统解析（同 iOS）
     match crate::dns::resolve_proxy_server(cfg,host,net).await {
-        Ok(ips)=>for ip in ips {match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}},
+        Ok(ips)=>match dial_any(net,&endpoints(&mut ips.into_iter().map(std::net::IpAddr::V4)),cfg.tcp_concurrent).await{Ok(s)=>return Ok(s),Err(e)=>last=e},
         Err(e)=>last=e,
     }
-    if cfg.ipv6 {if let Ok(ips)=net.resolve6(cfg.hosts.alias(host).unwrap_or(host)).await{for ip in ips{match dial_address(net,(ip,port).into()).await{Ok(s)=>return Ok(s),Err(e)=>last=e}}}}
+    if cfg.ipv6 {if let Ok(ips)=net.resolve6(cfg.hosts.alias(host).unwrap_or(host)).await{
+        match dial_any(net,&endpoints(&mut ips.into_iter().map(std::net::IpAddr::V6)),cfg.tcp_concurrent).await{Ok(s)=>return Ok(s),Err(e)=>last=e}
+    }}
     Err(last)
 }
 
@@ -171,8 +233,9 @@ async fn relay_tun(
     let mapped = crate::fake_ip::resolve(*flow.dst.ip())?;
     if let Some((host, None)) = &mapped {
         let fake = *flow.dst.ip();
-        let target = fake_ip_target(&mut flow, fake, host, config, network).await?;
-        return relay_selected(
+        let mut candidates = Vec::new();
+        let target = fake_ip_target(&mut flow, fake, host, config, network, &mut candidates).await?;
+        return CANDIDATES.scope(candidates, relay_selected(
             client,
             flow,
             config,
@@ -182,7 +245,7 @@ async fn relay_tun(
             host,
             true,
             Vec::new(),
-        )
+        ))
         .await;
     }
     let host = mapped
@@ -233,6 +296,7 @@ pub(crate) async fn fake_ip_target(
     host: &str,
     config: &Config,
     network: &impl Network,
+    candidates: &mut Vec<Ipv4Addr>,
 ) -> io::Result<crate::config::Decision> {
     let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, flow.dst.port());
     let target = config.decide_http(flow.src, unresolved, false, host, None, false, false);
@@ -249,6 +313,7 @@ pub(crate) async fn fake_ip_target(
         Ok(Ok(ips)) if !ips.is_empty() => {
             crate::fake_ip::set_real(fake, ips[0]);
             flow.dst.set_ip(ips[0]);
+            candidates.clone_from(&ips);
             Ok(config
                 .decide_http(flow.src, flow.dst, false, host, None, false, true)
                 .unwrap_or_else(|| Target::Reject.into()))
@@ -748,9 +813,16 @@ async fn stream_relay(
             } else {
                 let tcp=match proxy {
                     None=>{let dst=config.local_dns(flow.dst).unwrap_or(flow.dst);
-                        let addr=hostname.and_then(|s|s.parse::<std::net::Ipv6Addr>().ok())
+                        let addr:std::net::SocketAddr=hostname.and_then(|s|s.parse::<std::net::Ipv6Addr>().ok())
                             .map_or_else(||dst.into(),|ip|(ip,dst.port()).into());
-                        dial_address(network,addr).await?
+                        // Fake-IP 直连：域名解析出多个地址且开了 tcp-concurrent 时在它们之间竞速
+                        let siblings=CANDIDATES.try_with(|ips|ips.clone()).unwrap_or_default();
+                        if config.tcp_concurrent && siblings.len()>1 && siblings.iter().any(|ip|addr.ip()==*ip) {
+                            let addrs:Vec<std::net::SocketAddr>=siblings.into_iter().map(|ip|(ip,addr.port()).into()).collect();
+                            dial_any(network,&addrs,true).await?
+                        } else {
+                            dial_address(network,addr).await?
+                        }
                     },
                     Some(p)=>dial_host(config,network,&p.server,p.dial_port()?).await?,
                 };

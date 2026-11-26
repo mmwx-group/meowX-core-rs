@@ -2038,7 +2038,7 @@ mod parity_tests {
             src: "10.0.0.2:40000".parse().unwrap(),
             dst: SocketAddrV4::new(fake, 443),
         };
-        let t = crate::relay::fake_ip_target(&mut flow, fake, "www.example.com", &cfg, &NoNet)
+        let t = crate::relay::fake_ip_target(&mut flow, fake, "www.example.com", &cfg, &NoNet, &mut Vec::new())
             .await
             .unwrap();
         assert!(matches!(t.target, Target::Proxy(_)));
@@ -2050,7 +2050,7 @@ mod parity_tests {
             src: "10.0.0.2:40001".parse().unwrap(),
             dst: SocketAddrV4::new(fake, 443),
         };
-        let t = crate::relay::fake_ip_target(&mut flow, fake, "www.cn.example", &cfg, &NoNet)
+        let t = crate::relay::fake_ip_target(&mut flow, fake, "www.cn.example", &cfg, &NoNet, &mut Vec::new())
             .await
             .unwrap();
         assert!(matches!(t.target, Target::Direct));
