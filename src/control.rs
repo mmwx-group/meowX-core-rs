@@ -63,6 +63,7 @@ pub fn stopped() {
     observe::ledger::flush();
     crate::fake_ip::flush();
     crate::xhttp::invalidate();
+    crate::carrier::invalidate_grpc();
     crate::panel::running(false);
     START.store(0, Ordering::Relaxed);
 }

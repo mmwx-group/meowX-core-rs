@@ -646,6 +646,22 @@ async fn stream_relay(
             };
         }
 
+        if let Some(p) = proxy {
+            if let Some(mut wire) = p.carrier.reuse().await {
+                if !chained {
+                    if let Some(s) = &session {
+                        s.ready();
+                    }
+                }
+                if let Some(shadow) = &p.shadow_tls {
+                    wire = shadow.connect(wire).await?;
+                }
+                if let Some(obfs) = &p.obfs {
+                    wire = obfs.open(wire);
+                }
+                return Ok(wire);
+            }
+        }
         let tls = proxy.and_then(|p| p.transport.as_ref());
         let ech = tls.and_then(|t| t.ech.as_ref());
         let mut mode = match ech {
@@ -721,7 +737,7 @@ async fn stream_relay(
             }
         };
         if let Some(p) = proxy {
-            wire = p.carrier.open(wire).await?;
+            wire = p.carrier.open_pooled(wire).await?;
             if let Some(shadow) = &p.shadow_tls {
                 wire = shadow.connect(wire).await?;
             }
@@ -943,9 +959,56 @@ async fn stream_relay(
             Some(_) => 40 * 1024,
             _ => 32 * 1024,
         };
-        let upload_capacity = if standard_trojan { 128 * 1024 } else { 32 * 1024 };
-        tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, upload_capacity, download_capacity).await?;
+        if proxy.is_some_and(|p| p.kind == Kind::Trojan) && udp.is_none() {
+            let upload_capacity = if standard_trojan { 128 * 1024 } else { 32 * 1024 };
+            tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, upload_capacity, download_capacity).await?;
+        } else {
+            growing_copy(client, remote).await?;
+        }
     }
+    Ok(())
+}
+
+/// 两个方向都从 8 KiB 缓冲起步，某个方向累计传够 64 KiB 再换成 32 KiB（思路同 meow-rs 的 4→32 KiB；
+/// 起步取 8 KiB 是为了不小于远端 BufReader 的默认容量，读时直接绕过它、不多拷一次）。
+/// 大多数连接很短，以前一上来每个方向就占 32 KiB。读不到新数据时先 flush，同 copy_bidirectional。
+async fn growing_copy(
+    mut client: crate::observe::Metered,
+    remote: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+) -> io::Result<()> {
+    async fn one_way(
+        mut from: impl tokio::io::AsyncRead + Unpin,
+        mut to: impl tokio::io::AsyncWrite + Unpin,
+    ) -> io::Result<()> {
+        use futures_util::FutureExt;
+        let mut buffer = vec![0; 8 * 1024];
+        let mut transferred = 0;
+        loop {
+            let read = from.read(&mut buffer);
+            tokio::pin!(read);
+            let n = match read.as_mut().now_or_never() {
+                Some(result) => result?,
+                None => {
+                    to.flush().await?;
+                    read.await?
+                }
+            };
+            if n == 0 {
+                break;
+            }
+            to.write_all(&buffer[..n]).await?;
+            if buffer.len() < 32 * 1024 {
+                transferred += n;
+                if transferred >= 64 * 1024 {
+                    buffer.resize(32 * 1024, 0);
+                }
+            }
+        }
+        to.shutdown().await
+    }
+    let (from_app, to_app) = client.split();
+    let (from_peer, to_peer) = tokio::io::split(remote);
+    tokio::try_join!(one_way(from_app, to_peer), one_way(from_peer, to_app))?;
     Ok(())
 }
 

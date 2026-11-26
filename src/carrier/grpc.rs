@@ -6,9 +6,15 @@ use prost::Message;
 use std::{
     io,
     pin::Pin,
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, Mutex, Weak,
+    },
     task::{ready, Context, Poll},
+    time::{Duration, Instant},
 };
 use tokio::io::{AsyncReadExt, AsyncWrite, SimplexStream, WriteHalf};
+use h2::client::SendRequest;
 use tokio::task::JoinHandle;
 use tokio_util::io::StreamReader;
 
@@ -59,10 +65,11 @@ struct Writer {
     socket: WriteHalf<SimplexStream>,
     worker: JoinHandle<io::Result<()>>,
     ended: bool,
+    _lease: Option<Lease>,
 }
 
 impl Writer {
-    fn new(mut tx: h2::SendStream<Bytes>) -> Self {
+    fn new(mut tx: h2::SendStream<Bytes>, lease: Option<Lease>) -> Self {
         // The pipe allocates as data arrives. Grow the message only on sustained
         // writes, so a new or interactive RPC starts with a small allocation.
         const MAX_HUNK: usize = 128 * 1024;
@@ -96,6 +103,7 @@ impl Writer {
             socket,
             worker,
             ended: false,
+            _lease: lease,
         }
     }
 }
@@ -127,11 +135,122 @@ impl AsyncWrite for Writer {
     }
 }
 pub(super) async fn connect(wire: BoxStream, uri: &Uri) -> io::Result<BoxStream> {
-    let mut client = h2_connect(wire)
-        .await?
-        .ready()
-        .await
-        .map_err(io::Error::other)?;
+    open(h2_connect(wire).await?, uri, None).await
+}
+
+/// 每条 h2 连接上同时承载的流数上限，超过就另开连接
+const MAX_STREAMS: usize = 32;
+/// 每个节点最多留几条连接
+const MAX_CONNECTIONS: usize = 8;
+/// 没有流的连接留多久
+const IDLE: Duration = Duration::from_secs(30);
+static GENERATION: AtomicUsize = AtomicUsize::new(0);
+/// 网络切换后旧连接走的是旧网络，作废它们（同 xhttp 连接池）
+pub(crate) fn invalidate() {
+    GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+/// 同一节点的 gRPC 流共用 h2 连接（同 mihomo 的 gun transport、meow-rs 的 connect_shared）。
+/// 以前每条代理连接都新建 TCP + TLS + h2 再开一条流。
+#[derive(Default)]
+pub struct Pool(Arc<Mutex<Vec<Arc<Shared>>>>);
+struct Shared {
+    client: SendRequest<Bytes>,
+    alive: Arc<AtomicBool>,
+    users: AtomicUsize,
+    idle_since: Mutex<Instant>,
+    generation: usize,
+}
+impl Shared {
+    fn usable(&self, generation: usize) -> bool {
+        self.alive.load(Ordering::Acquire)
+            && self.generation == generation
+            && (self.users.load(Ordering::Acquire) > 0
+                || self.idle_since.lock().unwrap().elapsed() < IDLE)
+    }
+}
+struct Lease {
+    shared: Arc<Shared>,
+    pool: Weak<Mutex<Vec<Arc<Shared>>>>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if self.shared.users.fetch_sub(1, Ordering::AcqRel) != 1 {
+            return;
+        }
+        *self.shared.idle_since.lock().unwrap() = Instant::now();
+        let pool = self.pool.clone();
+        // 空闲到期后从池里拿掉；最后一个 SendRequest 释放后 h2 连接自行关闭
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn(async move {
+                tokio::time::sleep(IDLE + Duration::from_secs(1)).await;
+                if let Some(pool) = pool.upgrade() {
+                    let generation = GENERATION.load(Ordering::Relaxed);
+                    pool.lock().unwrap().retain(|s| s.usable(generation));
+                }
+            });
+        }
+    }
+}
+impl Pool {
+    /// 有可用的连接就在上面开一条新流，不拨号、不握手；没有或开流失败返回 None，由调用方照常拨号
+    pub async fn reuse(&self, uri: &Uri) -> Option<BoxStream> {
+        let generation = GENERATION.load(Ordering::Relaxed);
+        let shared = {
+            let mut list = self.0.lock().unwrap();
+            list.retain(|s| s.usable(generation));
+            let shared = list
+                .iter()
+                .find(|s| s.users.load(Ordering::Acquire) < MAX_STREAMS)?
+                .clone();
+            shared.users.fetch_add(1, Ordering::AcqRel);
+            shared
+        };
+        let lease = Lease { shared: shared.clone(), pool: Arc::downgrade(&self.0) };
+        match open(shared.client.clone(), uri, Some(lease)).await {
+            Ok(stream) => Some(stream),
+            Err(_) => {
+                shared.alive.store(false, Ordering::Release);
+                None
+            }
+        }
+    }
+    /// 在新拨好的连接上握手 h2，放进池里再开流
+    pub async fn connect(&self, wire: BoxStream, uri: &Uri) -> io::Result<BoxStream> {
+        let (client, conn) = h2::client::Builder::new()
+            .initial_window_size(1 << 20)
+            .initial_connection_window_size(4 << 20)
+            .handshake(wire)
+            .await
+            .map_err(io::Error::other)?;
+        let alive = Arc::new(AtomicBool::new(true));
+        let flag = alive.clone();
+        tokio::spawn(async move {
+            let _ = conn.await;
+            flag.store(false, Ordering::Release);
+        });
+        let shared = Arc::new(Shared {
+            client: client.clone(),
+            alive,
+            users: AtomicUsize::new(1),
+            idle_since: Mutex::new(Instant::now()),
+            generation: GENERATION.load(Ordering::Relaxed),
+        });
+        {
+            let generation = GENERATION.load(Ordering::Relaxed);
+            let mut list = self.0.lock().unwrap();
+            list.retain(|s| s.usable(generation));
+            if list.len() < MAX_CONNECTIONS {
+                list.push(shared.clone());
+            }
+        }
+        let lease = Lease { shared, pool: Arc::downgrade(&self.0) };
+        open(client, uri, Some(lease)).await
+    }
+}
+
+async fn open(client: SendRequest<Bytes>, uri: &Uri, lease: Option<Lease>) -> io::Result<BoxStream> {
+    let mut client = client.ready().await.map_err(io::Error::other)?;
     let req = Request::post(uri)
         .version(Version::HTTP_2)
         .header("content-type", "application/grpc")
@@ -189,7 +308,7 @@ pub(super) async fn connect(wire: BoxStream, uri: &Uri) -> io::Result<BoxStream>
     .try_flatten();
     Ok(Box::new(tokio::io::join(
         StreamReader::new(Box::pin(stream)),
-        Writer::new(tx),
+        Writer::new(tx, lease),
     )))
 }
 
@@ -220,6 +339,39 @@ mod tests {
                 next_hunk(&mut BytesMut::new(), &mut Bytes::copy_from_slice(&invalid)).is_err()
             );
         }
+    }
+
+    /// 两条流共用一条 h2 连接；网络切换作废后不再复用
+    #[tokio::test]
+    async fn pool_reuses_one_h2_connection_until_invalidated() {
+        let (a, b) = tokio::io::duplex(65536);
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = accepted.clone();
+        let server = tokio::spawn(async move {
+            let mut conn = h2::server::Builder::new().handshake::<_, Bytes>(b).await.unwrap();
+            while let Some(Ok((_req, mut response))) = conn.accept().await {
+                count.fetch_add(1, Ordering::SeqCst);
+                let mut tx = response.send_response(http::Response::new(()), false).unwrap();
+                tx.send_data(Bytes::from_static(&[0, 0, 0, 0, 3, 10, 1, 42]), false).unwrap();
+                std::mem::forget(tx);
+            }
+        });
+        let uri: Uri = "http://local/service/Tun".parse().unwrap();
+        let pool = Pool::default();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            assert!(pool.reuse(&uri).await.is_none());
+            let mut first = pool.connect(Box::new(a), &uri).await.unwrap();
+            assert_eq!(first.read_u8().await.unwrap(), 42);
+            let mut second = pool.reuse(&uri).await.expect("second stream reuses the connection");
+            assert_eq!(second.read_u8().await.unwrap(), 42);
+            assert_eq!(accepted.load(Ordering::SeqCst), 2);
+            assert_eq!(pool.0.lock().unwrap().len(), 1);
+            invalidate();
+            assert!(pool.reuse(&uri).await.is_none());
+        })
+        .await
+        .unwrap();
+        server.abort();
     }
 
     #[tokio::test]

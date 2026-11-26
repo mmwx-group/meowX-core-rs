@@ -49,7 +49,7 @@ pub enum Carrier {
         request: Vec<u8>,
         fast_open: bool,
     },
-    Grpc(Uri),
+    Grpc(Uri, grpc::Pool),
     H2(Vec<Uri>),
     Http(crate::http_carrier::HttpHeader),
 }
@@ -81,7 +81,7 @@ impl Carrier {
                 } else {
                     service
                 };
-                Ok(Self::Grpc(uri(secure, host, &format!("/{service}/Tun"))?))
+                Ok(Self::Grpc(uri(secure, host, &format!("/{service}/Tun"))?, Default::default()))
             }
             "ws" | "httpupgrade" => {
                 let o = ws.unwrap_or_default();
@@ -159,9 +159,23 @@ impl Carrier {
     }
     pub fn alpn(&self, configured: &[String]) -> Vec<String> {
         match self {
-            Self::H2(_) | Self::Grpc(_) => vec!["h2".into()],
+            Self::H2(_) | Self::Grpc(..) => vec!["h2".into()],
             Self::Ws { .. } | Self::Upgrade { .. } => vec!["http/1.1".into()],
             Self::Tcp | Self::Http(_) => configured.to_vec(),
+        }
+    }
+    /// gRPC 节点已有可用的 h2 连接时直接开新流，调用方不必再拨号和握手 TLS
+    pub async fn reuse(&self) -> Option<BoxStream> {
+        match self {
+            Self::Grpc(uri, pool) => pool.reuse(uri).await,
+            _ => None,
+        }
+    }
+    /// 同 open，gRPC 新连接放进节点的连接池供后续复用
+    pub async fn open_pooled(&self, wire: BoxStream) -> io::Result<BoxStream> {
+        match self {
+            Self::Grpc(uri, pool) => pool.connect(wire, uri).await,
+            _ => self.open(wire).await,
         }
     }
     pub async fn open(&self, wire: BoxStream) -> io::Result<BoxStream> {
@@ -170,7 +184,7 @@ impl Carrier {
             Self::Http(header) => header.stream(wire),
             Self::Upgrade { request, fast_open } => http_upgrade(wire, request, *fast_open).await,
             Self::H2(uris) => crate::http_carrier::h2(wire, uris).await,
-            Self::Grpc(uri) => grpc::connect(wire, uri).await,
+            Self::Grpc(uri, _) => grpc::connect(wire, uri).await,
             Self::Ws {
                 uri,
                 headers,
@@ -188,7 +202,7 @@ impl Carrier {
                     let (ws, _) = tokio_tungstenite::client_async(request, wire)
                         .await
                         .map_err(io::Error::other)?;
-                    Ok(pipe(move |app| websocket(app, ws)))
+                    Ok(Box::new(WsStream::new(ws)))
                 } else {
                     Ok(pipe(move |mut app| async move {
                         use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -407,6 +421,71 @@ pub(crate) fn pipe<F: Future<Output = io::Result<()>> + Send + 'static>(
         ended: false,
     })
 }
+/// WebSocket 直接当字节流用：读时取出二进制帧，写时每次最多 32 KiB 打成一帧（与原先的帧大小一致）。
+/// 以前经一条 64 KiB 的 duplex 和一个转发任务中转，多一次拷贝、多一个任务。带 early data 的握手要先读到
+/// App 的首包，仍走 websocket() 中转。
+struct WsStream {
+    ws: tokio_tungstenite::WebSocketStream<BoxStream>,
+    pending: Bytes,
+    eof: bool,
+}
+impl WsStream {
+    fn new(ws: tokio_tungstenite::WebSocketStream<BoxStream>) -> Self {
+        Self { ws, pending: Bytes::new(), eof: false }
+    }
+}
+impl AsyncRead for WsStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        loop {
+            if !self.pending.is_empty() {
+                let n = self.pending.len().min(out.remaining());
+                out.put_slice(&self.pending.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if self.eof || out.remaining() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            // tungstenite 读的时候会顺带把待发的数据和 pong 冲出去
+            match std::task::ready!(futures_util::Stream::poll_next(Pin::new(&mut self.ws), cx)) {
+                Some(Ok(Message::Binary(bytes))) => self.pending = bytes,
+                Some(Ok(Message::Close(_))) | None => self.eof = true,
+                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+                Some(Ok(_)) => return Poll::Ready(Err(invalid("unexpected WebSocket message"))),
+                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+            }
+        }
+    }
+}
+impl AsyncWrite for WsStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        use futures_util::Sink;
+        let mut ws = Pin::new(&mut self.ws);
+        std::task::ready!(ws.as_mut().poll_ready(cx)).map_err(io::Error::other)?;
+        let n = buf.len().min(32768);
+        ws.as_mut()
+            .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
+            .map_err(io::Error::other)?;
+        // 原先的中转任务每帧都 flush。这里尽量当场发出去；发不完的留给下次写、flush 或读
+        if let Poll::Ready(Err(e)) = ws.poll_flush(cx) {
+            return Poll::Ready(Err(io::Error::other(e)));
+        }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::Sink::poll_flush(Pin::new(&mut self.ws), cx).map_err(io::Error::other)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::Sink::poll_close(Pin::new(&mut self.ws), cx).map_err(io::Error::other)
+    }
+}
 async fn websocket(
     app: DuplexStream,
     ws: tokio_tungstenite::WebSocketStream<BoxStream>,
@@ -454,6 +533,7 @@ pub async fn send_h2(s: &mut h2::SendStream<Bytes>, mut b: Bytes) -> io::Result<
     }
     Ok(())
 }
+pub(crate) use grpc::invalidate as invalidate_grpc;
 pub async fn h2_connect(wire: BoxStream) -> io::Result<h2::client::SendRequest<Bytes>> {
     let (client, conn) = h2::client::Builder::new()
         .initial_window_size(1 << 20)
@@ -467,6 +547,49 @@ pub async fn h2_connect(wire: BoxStream) -> io::Result<h2::client::SendRequest<B
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
+    #[tokio::test]
+    async fn websocket_stream_echoes_without_explicit_flush_and_ends_on_close() {
+        let (a, b) = tokio::io::duplex(1 << 20);
+        let server = tokio::spawn(async move {
+            let mut ws = tokio_tungstenite::accept_async(b).await.unwrap();
+            ws.send(Message::Ping(Bytes::from_static(b"hi"))).await.unwrap();
+            let mut total = 0;
+            while let Some(msg) = ws.next().await {
+                match msg.unwrap() {
+                    Message::Binary(b) => {
+                        assert!(b.len() <= 32768);
+                        total += b.len();
+                        ws.send(Message::Binary(b)).await.unwrap();
+                        if total == 100_000 {
+                            ws.close(None).await.unwrap();
+                        }
+                    }
+                    Message::Pong(p) => assert_eq!(&p[..], b"hi"),
+                    Message::Close(_) => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let carrier = Carrier::Ws {
+                uri: "ws://local/path".parse().unwrap(),
+                headers: Default::default(),
+                early: 0,
+                early_header: None,
+            };
+            let mut stream = carrier.open(Box::new(a)).await.unwrap();
+            let data: Vec<u8> = (0..100_000u32).map(|i| i as u8).collect();
+            stream.write_all(&data).await.unwrap();
+            let mut back = Vec::new();
+            stream.read_to_end(&mut back).await.unwrap();
+            assert_eq!(back, data);
+            // 转发时 copy_bidirectional 读到 EOF 后会关写端，回完关闭握手
+            stream.shutdown().await.unwrap();
+        })
+        .await
+        .unwrap();
+        server.await.unwrap();
+    }
     #[tokio::test]
     async fn raw_upgrade_validates_101_and_preserves_coalesced_bytes() {
         for fast in [false, true] {
