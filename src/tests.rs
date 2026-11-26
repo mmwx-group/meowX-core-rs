@@ -379,3 +379,18 @@ fn domain_rule_index_matches_linear_scan() {
         assert_eq!(got, linear(&normalized), "host {host:?}");
     }
 }
+
+/// IPv6 与 IPv4 的分流走同一个匹配入口：域名同样去掉末尾的点、转小写
+#[test]
+fn v6_decisions_normalize_host_like_v4() {
+    let cfg = Config::parse(b"rules: ['DOMAIN-SUFFIX,example.com,REJECT', 'MATCH,DIRECT']").unwrap();
+    let (s4, d4) = ("10.0.0.1:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+    let (s6, d6) = ("[fdfe:dcba:9876::1]:40000".parse().unwrap(), "[2001:db8::1]:443".parse().unwrap());
+    for host in ["www.example.com", "WWW.Example.COM.", "example.com."] {
+        let v4 = cfg.decide_http(s4, d4, false, host, None, true, true).unwrap().target;
+        assert!(matches!(v4, Target::Reject), "{host}");
+        assert!(matches!(cfg.decide_v6(s6, d6, false, host).target, Target::Reject), "{host}");
+        assert!(matches!(cfg.decide_named6(s6, d6, false, host, true).unwrap().target, Target::Reject), "{host}");
+    }
+    assert!(matches!(cfg.decide_v6(s6, d6, false, "other.org").target, Target::Direct));
+}

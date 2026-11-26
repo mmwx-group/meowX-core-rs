@@ -1160,16 +1160,7 @@ impl Config {
         if self.local_dns(dst).is_some() {
             return Some(Target::Direct.into());
         }
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-        let flow = Flow {
-            host: &normalized,
-            original_ip,
-            http,
-            src: crate::flow_context::source(src.into()),
-            dst: dst.into(),
-            udp,
-        };
-        self.match_rules(&self.rules, &flow, Some(ip_available), true)
+        self.matched(src.into(), dst.into(), udp, host, http, original_ip, Some(ip_available))
             .map(|matched| {
                 let target = matched.unwrap_or_else(|| Target::Direct.into());
                 if let Target::Proxy(index) = target.target {
@@ -1184,6 +1175,30 @@ impl Config {
                 }
                 target
             })
+    }
+    /// IPv4 与 IPv6 共用的规则匹配入口：域名统一去掉末尾的点并转小写（以前 IPv6 这边没做，
+    /// 嗅探到大写域名时 DOMAIN 类规则匹配不上）
+    #[allow(clippy::too_many_arguments)]
+    fn matched(
+        &self,
+        src: std::net::SocketAddr,
+        dst: std::net::SocketAddr,
+        udp: bool,
+        host: &str,
+        http: Option<(&str, &str)>,
+        original_ip: bool,
+        ip_available: Option<bool>,
+    ) -> Option<Option<Decision>> {
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let flow = Flow {
+            host: &normalized,
+            original_ip,
+            http,
+            src: crate::flow_context::source(src),
+            dst,
+            udp,
+        };
+        self.match_rules(&self.rules, &flow, ip_available, true)
     }
     pub fn select_v6(
         &self,
@@ -1211,19 +1226,11 @@ impl Config {
         host: &str,
         http: Option<(&str, &str)>,
     ) -> Decision {
-        let flow = Flow {
-            src: src.into(),
-            dst: dst.into(),
-            udp,
-            host,
-            http,
-            original_ip: true,
-        };
         let target = self
-            .match_rules(&self.rules, &flow, Some(true), true)
+            .matched(src.into(), dst.into(), udp, host, http, true, Some(true))
             .flatten()
             .unwrap_or_else(|| Target::Direct.into());
-        if matches!(target.target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local(flow.dst.ip())))
+        if matches!(target.target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local((*dst.ip()).into())))
         {
             Target::Direct.into()
         } else {
@@ -1238,15 +1245,7 @@ impl Config {
         host: &str,
         available: bool,
     ) -> Option<Decision> {
-        let flow = Flow {
-            src: src.into(),
-            dst: dst.into(),
-            udp,
-            host,
-            http: None,
-            original_ip: false,
-        };
-        self.match_rules(&self.rules, &flow, Some(available), true)
+        self.matched(src.into(), dst.into(), udp, host, None, false, Some(available))
             .flatten()
     }
     pub fn select_unresolved(
@@ -1266,16 +1265,7 @@ impl Config {
         host: &str,
         http: Option<(&str, &str)>,
     ) -> Option<Decision> {
-        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-        let flow = Flow {
-            host: &normalized,
-            original_ip: false,
-            http,
-            src: crate::flow_context::source(src.into()),
-            dst: dst.into(),
-            udp: false,
-        };
-        self.match_rules(&self.rules, &flow, None, true)
+        self.matched(src.into(), dst.into(), false, host, http, false, None)
             .map(|t| t.unwrap_or_else(|| Target::Direct.into()))
     }
     /// A DNS rule can select a TCP-only hop even for a UDP upstream: DNS can use

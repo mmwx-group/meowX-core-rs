@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
-    net::{Ipv4Addr, SocketAddrV4},
+    hash::Hash,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
     time::{Duration, Instant},
 };
 
@@ -9,31 +10,31 @@ pub struct Flow {
     pub src: SocketAddrV4,
     pub dst: SocketAddrV4,
 }
-struct Entry {
-    flow: Flow,
+#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq)]
+pub struct Flow6 {
+    pub src: SocketAddrV6,
+    pub dst: SocketAddrV6,
+}
+struct Entry<F> {
+    flow: F,
     active: bool,
     touched: Instant,
 }
-pub struct Nat {
-    local: Ipv4Addr,
-    peer: Ipv4Addr,
-    listener: u16,
-    forward: HashMap<Flow, u16>,
-    back: HashMap<u16, Entry>,
+/// 连接到本机端口的映射，IPv4 与 IPv6 共用：分配、接受、释放、过期清理、表满淘汰
+struct Table<F> {
+    forward: HashMap<F, u16>,
+    back: HashMap<u16, Entry<F>>,
     next: u16,
 }
-impl Nat {
-    pub fn new(local: Ipv4Addr, listener: u16) -> Self {
+impl<F: Copy + Hash + Eq> Table<F> {
+    fn new() -> Self {
         Self {
-            local,
-            peer: Ipv4Addr::from(u32::from(local) ^ 3),
-            listener,
             forward: HashMap::new(),
             back: HashMap::new(),
             next: 10000,
         }
     }
-    fn assign(&mut self, flow: Flow, syn: bool, now: Instant) -> Option<u16> {
+    fn assign(&mut self, flow: F, syn: bool, now: Instant) -> Option<u16> {
         if let Some(&port) = self.forward.get(&flow) {
             self.back.get_mut(&port)?.touched = now;
             return Some(port);
@@ -75,24 +76,27 @@ impl Nat {
         }
         true
     }
-    pub fn accept(&mut self, remote: SocketAddrV4) -> Option<Flow> {
-        if *remote.ip() != self.peer {
-            return None;
-        }
-        let entry = self.back.get_mut(&remote.port())?;
+    fn accept(&mut self, port: u16) -> Option<F> {
+        let entry = self.back.get_mut(&port)?;
         if entry.active {
             return None;
         }
         entry.active = true;
         Some(entry.flow)
     }
-    pub fn release(&mut self, port: u16) {
+    /// 回程包：查到原连接并记一次活动
+    fn returning(&mut self, port: u16, now: Instant) -> Option<F> {
+        let entry = self.back.get_mut(&port)?;
+        entry.touched = now;
+        Some(entry.flow)
+    }
+    fn release(&mut self, port: u16) {
         if let Some(e) = self.back.get_mut(&port) {
             e.active = false;
             e.touched = Instant::now();
         }
     }
-    pub fn sweep(&mut self, now: Instant) {
+    fn sweep(&mut self, now: Instant) {
         self.back.retain(|_, e| {
             let keep = e.active || now.duration_since(e.touched) < Duration::from_secs(60);
             if !keep {
@@ -100,6 +104,34 @@ impl Nat {
             }
             keep
         });
+    }
+}
+pub struct Nat {
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    listener: u16,
+    table: Table<Flow>,
+}
+impl Nat {
+    pub fn new(local: Ipv4Addr, listener: u16) -> Self {
+        Self {
+            local,
+            peer: Ipv4Addr::from(u32::from(local) ^ 3),
+            listener,
+            table: Table::new(),
+        }
+    }
+    pub fn accept(&mut self, remote: SocketAddrV4) -> Option<Flow> {
+        if *remote.ip() != self.peer {
+            return None;
+        }
+        self.table.accept(remote.port())
+    }
+    pub fn release(&mut self, port: u16) {
+        self.table.release(port)
+    }
+    pub fn sweep(&mut self, now: Instant) {
+        self.table.sweep(now)
     }
 
     /// Rewrite exactly one TUN IPv4 packet; leave payload and TCP options in place.
@@ -122,9 +154,8 @@ impl Nat {
             return None;
         }
         let (new_src, new_dst) = if src.port() == self.listener && *dst.ip() == self.peer {
-            let entry = self.back.get_mut(&dst.port())?;
-            entry.touched = now;
-            (entry.flow.dst, entry.flow.src)
+            let flow = self.table.returning(dst.port(), now)?;
+            (flow.dst, flow.src)
         } else {
             let ip = *dst.ip();
             if ip == self.peer
@@ -135,7 +166,7 @@ impl Nat {
             {
                 return None;
             }
-            let port = self.assign(Flow { src, dst }, p[tcp + 13] & 0x12 == 2, now)?;
+            let port = self.table.assign(Flow { src, dst }, p[tcp + 13] & 0x12 == 2, now)?;
             (
                 SocketAddrV4::new(self.peer, port),
                 SocketAddrV4::new(self.local, self.listener),
@@ -153,6 +184,85 @@ impl Nat {
         p[10..12].fill(0);
         let header_sum = (0..tcp).step_by(2).map(|i| u32::from(word(p, i))).sum();
         p[10..12].copy_from_slice(&checksum(header_sum).to_be_bytes());
+        Some(len)
+    }
+}
+
+/// IPv6 的 TCP 走同一个办法：把包改写成发给本机监听端口，由系统 TCP 栈收发（以前只有 IPv4 这样，
+/// IPv6 走用户态栈）。TUN 的 IPv6 地址是 /126，对端取同一网段里的另一个地址。
+pub struct Nat6 {
+    local: Ipv6Addr,
+    peer: Ipv6Addr,
+    listener: u16,
+    table: Table<Flow6>,
+}
+impl Nat6 {
+    pub fn new(local: Ipv6Addr, listener: u16) -> Self {
+        Self {
+            local,
+            peer: Ipv6Addr::from(u128::from(local) ^ 3),
+            listener,
+            table: Table::new(),
+        }
+    }
+    pub fn accept(&mut self, remote: SocketAddrV6) -> Option<Flow6> {
+        if *remote.ip() != self.peer {
+            return None;
+        }
+        self.table.accept(remote.port())
+    }
+    pub fn release(&mut self, port: u16) {
+        self.table.release(port)
+    }
+    pub fn sweep(&mut self, now: Instant) {
+        self.table.sweep(now)
+    }
+
+    /// 改写一个 TUN 里读到的 IPv6 TCP 包。只处理 TCP 紧跟在固定首部之后的包；带扩展首部、分片的
+    /// 返回 None，由调用方交给用户态栈。
+    pub fn rewrite(&mut self, p: &mut [u8], now: Instant) -> Option<usize> {
+        const TCP: usize = 40;
+        if p.len() < TCP + 20 || p[0] >> 4 != 6 || p[6] != 6 {
+            return None;
+        }
+        let len = TCP + word(p, 4) as usize;
+        if len > p.len() || len < TCP + 20 {
+            return None;
+        }
+        let th = (p[TCP + 12] >> 4) as usize * 4;
+        if th < 20 || TCP + th > len {
+            return None;
+        }
+        let address = |p: &[u8], off: usize| Ipv6Addr::from(<[u8; 16]>::try_from(&p[off..off + 16]).unwrap());
+        let src = SocketAddrV6::new(address(p, 8), word(p, TCP), 0, 0);
+        let dst = SocketAddrV6::new(address(p, 24), word(p, TCP + 2), 0, 0);
+        if *src.ip() != self.local {
+            return None;
+        }
+        let (new_src, new_dst) = if src.port() == self.listener && *dst.ip() == self.peer {
+            let flow = self.table.returning(dst.port(), now)?;
+            (flow.dst, flow.src)
+        } else {
+            let ip = *dst.ip();
+            if ip == self.peer || ip == self.local || ip.is_multicast() || ip.is_unspecified() {
+                return None;
+            }
+            let port = self.table.assign(Flow6 { src, dst }, p[TCP + 13] & 0x12 == 2, now)?;
+            (
+                SocketAddrV6::new(self.peer, port, 0, 0),
+                SocketAddrV6::new(self.local, self.listener, 0, 0),
+            )
+        };
+        // IPv6 首部没有校验和；TCP 校验和含伪首部里的两个地址，按改动的每个 16 位字增量更新
+        let mut sum = (!word(p, TCP + 16)) as u32;
+        for (offset, addr) in [(8, new_src), (24, new_dst)] {
+            for (i, segment) in addr.ip().segments().into_iter().enumerate() {
+                replace(p, offset + 2 * i, segment, &mut sum);
+            }
+        }
+        replace(p, TCP, new_src.port(), &mut sum);
+        replace(p, TCP + 2, new_dst.port(), &mut sum);
+        p[TCP + 16..TCP + 18].copy_from_slice(&checksum(sum).to_be_bytes());
         Some(len)
     }
 }
@@ -186,18 +296,113 @@ mod eviction_tests {
         let t0 = Instant::now();
         let mut ports = Vec::new();
         for i in 0..16384 {
-            ports.push(nat.assign(flow(i), true, t0 + Duration::from_millis(i.into())).unwrap());
+            ports.push(nat.table.assign(flow(i), true, t0 + Duration::from_millis(i.into())).unwrap());
         }
         // 0 和 1 不活跃（0 最旧），其余都在转发
         for port in &ports[2..] {
             assert!(nat.accept(SocketAddrV4::new(peer, *port)).is_some());
         }
-        assert!(nat.assign(flow(20000), true, t0 + Duration::from_secs(60)).is_some());
-        assert!(!nat.forward.contains_key(&flow(0)));
-        assert!(nat.forward.contains_key(&flow(1)));
+        assert!(nat.table.assign(flow(20000), true, t0 + Duration::from_secs(60)).is_some());
+        assert!(!nat.table.forward.contains_key(&flow(0)));
+        assert!(nat.table.forward.contains_key(&flow(1)));
         assert!(nat.accept(SocketAddrV4::new(peer, ports[1])).is_some());
-        let newest = nat.forward[&flow(20000)];
+        let newest = nat.table.forward[&flow(20000)];
         assert!(nat.accept(SocketAddrV4::new(peer, newest)).is_some());
-        assert!(nat.assign(flow(20001), true, t0 + Duration::from_secs(61)).is_none());
+        assert!(nat.table.assign(flow(20001), true, t0 + Duration::from_secs(61)).is_none());
+    }
+}
+
+#[cfg(test)]
+mod nat6_tests {
+    use super::*;
+
+    fn tcp6(src: SocketAddrV6, dst: SocketAddrV6, flags: u8, payload: &[u8]) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + 20];
+        p[0] = 0x60;
+        p[4..6].copy_from_slice(&((20 + payload.len()) as u16).to_be_bytes());
+        p[6] = 6;
+        p[7] = 64;
+        p[8..24].copy_from_slice(&src.ip().octets());
+        p[24..40].copy_from_slice(&dst.ip().octets());
+        p[40..42].copy_from_slice(&src.port().to_be_bytes());
+        p[42..44].copy_from_slice(&dst.port().to_be_bytes());
+        p[52] = 5 << 4;
+        p[53] = flags;
+        p.extend_from_slice(payload);
+        let sum = full_sum(&p);
+        p[56..58].copy_from_slice(&sum.to_be_bytes());
+        p
+    }
+    /// 从头算 TCP 校验和（校验和字段按 0 计）
+    fn full_sum(p: &[u8]) -> u16 {
+        let len = p.len() - 40;
+        let mut sum = len as u32 + 6;
+        let mut add = |bytes: &[u8]| {
+            for pair in bytes.chunks(2) {
+                sum += u32::from(u16::from_be_bytes([pair[0], *pair.get(1).unwrap_or(&0)]));
+            }
+        };
+        add(&p[8..40]);
+        add(&p[40..56]);
+        add(&p[58..]);
+        checksum(sum)
+    }
+    fn valid(p: &[u8]) -> bool {
+        word(p, 56) == full_sum(p)
+    }
+
+    #[test]
+    fn rewrites_both_directions_with_valid_checksums() {
+        let local: Ipv6Addr = "fdfe:dcba:9876::1".parse().unwrap();
+        let peer: Ipv6Addr = "fdfe:dcba:9876::2".parse().unwrap();
+        let src = SocketAddrV6::new(local, 50123, 0, 0);
+        let dst: SocketAddrV6 = "[2001:db8::17]:443".parse().unwrap();
+        let mut nat = Nat6::new(local, 40000);
+        let now = Instant::now();
+
+        // 没见过 SYN 的连接不建映射
+        let mut stray = tcp6(src, dst, 0x10, b"x");
+        assert!(nat.rewrite(&mut stray, now).is_none());
+
+        let mut syn = tcp6(src, dst, 0x02, b"");
+        assert!(valid(&syn));
+        assert_eq!(nat.rewrite(&mut syn, now), Some(60));
+        assert!(valid(&syn));
+        assert_eq!(syn[8..24], peer.octets());
+        assert_eq!(syn[24..40], local.octets());
+        assert_eq!(word(&syn, 42), 40000);
+        let port = word(&syn, 40);
+
+        let remote = SocketAddrV6::new(peer, port, 0, 0);
+        assert_eq!(nat.accept(remote), Some(Flow6 { src, dst }));
+        assert!(nat.accept(remote).is_none());
+
+        // 本机监听端口回给对端的包，改回「远端 → App」
+        let mut reply = tcp6(SocketAddrV6::new(local, 40000, 0, 0), remote, 0x12, b"odd");
+        assert_eq!(nat.rewrite(&mut reply, now), Some(63));
+        assert!(valid(&reply));
+        assert_eq!(reply[8..24], dst.ip().octets());
+        assert_eq!(reply[24..40], local.octets());
+        assert_eq!((word(&reply, 40), word(&reply, 42)), (443, 50123));
+
+        // 后续数据包沿用同一映射
+        let mut data = tcp6(src, dst, 0x18, b"hello");
+        assert_eq!(nat.rewrite(&mut data, now), Some(65));
+        assert!(valid(&data));
+        assert_eq!(word(&data, 40), port);
+
+        // 非 TCP、带扩展首部、发往本网段的包不处理
+        let mut udp = tcp6(src, dst, 0x02, b"");
+        udp[6] = 17;
+        assert!(nat.rewrite(&mut udp, now).is_none());
+        let mut extension = tcp6(src, dst, 0x02, b"");
+        extension[6] = 0;
+        assert!(nat.rewrite(&mut extension, now).is_none());
+        let mut to_peer = tcp6(src, SocketAddrV6::new(peer, 9, 0, 0), 0x02, b"");
+        assert!(nat.rewrite(&mut to_peer, now).is_none());
+
+        nat.release(port);
+        nat.sweep(now + Duration::from_secs(360));
+        assert!(nat.accept(remote).is_none());
     }
 }

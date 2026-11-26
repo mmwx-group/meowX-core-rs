@@ -2,7 +2,7 @@
 use crate::{
     config::Config,
     nat::Flow,
-    relay::{self, Command, Network},
+    relay::{self, Network},
 };
 use futures_util::{SinkExt, StreamExt};
 use std::{
@@ -122,39 +122,7 @@ pub async fn run<N: Network>(
                 workers.spawn(crate::flow_context::Facts::new(src,dst,false,"Tun").scope(async move {
                     let result = match (src,dst) {
                         (SocketAddr::V4(s),SocketAddr::V4(d)) => relay::relay(stream,Flow{src:s,dst:d},&cfg,&*net).await,
-                        (SocketAddr::V6(_),SocketAddr::V6(d)) if cfg.hijacks_dns(d.port()) => {
-                            // IPv6 的 TCP 53 也由内核 DNS 就地应答（DNS over TCP）
-                            let (meter,_stop) = crate::observe::Traffic::addresses(src,dst,&cfg,crate::config::Target::Direct,"Tun","","tcp");
-                            crate::dns::tcp(crate::observe::Metered::tracked(stream,meter),&cfg,&*net).await
-                        },
-                        (SocketAddr::V6(s),SocketAddr::V6(d)) => async {
-                            let fake=crate::fake_ip::resolve6(*d.ip())?;
-                            let host = fake.as_ref().map(|(name,_)|name.clone()).or_else(||crate::dns::remembered(dst.ip())).unwrap_or_default();
-                            let mut stream=stream;
-                            let preface=cfg.sniffer.inspect(&mut stream,src.ip(),dst,&host).await?;
-                            let host=if preface.host.is_empty(){host}else{preface.host};
-                            let http=preface.http.as_ref().map(|(a,b)|(a.as_str(),b.as_str()));
-                            let (decision,remote)=if let Some((original,real))=fake{
-                                let first=cfg.decide_named6(s,d,false,&original,false);
-                                if first.as_ref().is_some_and(|r|!matches!(r.target,crate::config::Target::Direct)){
-                                    (first.unwrap(),original)
-                                }else{
-                                    let real=match real{Some(v)=>v,None=>crate::dns::direct6(&cfg,&original,&*net).await?};
-                                    crate::fake_ip::remember6(*d.ip(),&original,real);
-                                    let endpoint=SocketAddrV6::new(real,d.port(),0,0);
-                                    (first.or_else(||cfg.decide_named6(s,endpoint,false,&original,true)).ok_or(crate::config::invalid("unresolved IPv6 route"))?,real.to_string())
-                                }
-                            }else{(cfg.decide_v6_http(s,d,false,&host,http),if preface.replace {host.clone()}else{d.ip().to_string()})};
-                            let target = decision.target;
-                            let (meter,stop) = crate::observe::Traffic::addresses(src,dst,&cfg,decision,"Tun",&host,"tcp");
-                            let app = crate::observe::Metered::tracked(stream,meter).prefixed(preface.bytes);
-                            let session=app.session();
-
-                            tokio::select! {
-                                result=relay::forward(app,ports(s,d),&cfg,&*net,target,Command::Tcp(Some(&remote)),vec![])=>{if let Some(s)=&session{s.finish(&result);} result},
-                                _=stop=>Ok(())
-                            }
-                        }.await,
+                        (SocketAddr::V6(s),SocketAddr::V6(d)) => relay::relay6(stream,s,d,&cfg,&*net).await,
                         _=>Ok(()),
                     };
                     if let Err(e)=result {crate::observe::log("warning",&format!("TCP {dst}: {e}"));}

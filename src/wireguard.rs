@@ -424,6 +424,8 @@ impl Hub {
             (SocketAddr::V6(src), SocketAddr::V6(dst))
                 if *src.ip() == LOCAL6
                     && *dst.ip() != LOCAL6
+                    // 系统协议栈回给 NAT6 对端的包（同上面 IPv4 排除 local ^ 3）
+                    && *dst.ip() != Ipv6Addr::from(u128::from(LOCAL6) ^ 3)
                     && !dst.ip().is_multicast()
                     && !dst.ip().is_unspecified() =>
             {
