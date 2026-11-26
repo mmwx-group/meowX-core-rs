@@ -581,6 +581,7 @@ impl Catalog {
         let mut disabled = std::collections::BTreeSet::new();
         let mut parsed = Vec::new();
         let mut usable = Vec::new();
+        let mut direct = Vec::new();
         let mut warnings = crate::profile_fields::inspect(raw);
         let mut first_error = None;
         let types_by_name: HashMap<_, _> = all
@@ -596,13 +597,14 @@ impl Catalog {
                 if let Some(profile)=doc["global-client-fingerprint"].as_str(){node["client-fingerprint"]=V::String(profile.into());}
             }
             Proxy::normalize(&mut node);
-            match Proxy::decode(&node, &roots) {
-                Ok(mut p) => {
-                    let ignored: Vec<_> = crate::config::IGNORED_NODE_KEYS
-                        .iter()
-                        .filter(|k| node.get(**k).is_some())
-                        .copied()
-                        .collect();
+            // mihomo 的 type: direct 节点：一个具名的直连出口，不走协议解析
+            if node["type"] == "direct" && !name.is_empty() {
+                direct.push(name.clone());
+                usable.push(json!({"name":name,"type":"direct"}));
+                continue;
+            }
+            match Proxy::decode_lenient(&node, &roots) {
+                Ok((mut p, ignored)) => {
                     if !ignored.is_empty() && warnings.len() < 128 {
                         warnings.push(json!({"code":"ignored-key","node":name,
                             "message":format!("当前内核未实现 {}，已忽略，不影响节点使用", ignored.join("、"))}));
@@ -713,6 +715,9 @@ impl Catalog {
             }
         }
         doc["disabled-nodes"] = json!(disabled);
+        if !direct.is_empty() {
+            doc["direct-nodes"] = json!(direct);
+        }
         for (index, line) in doc["rules"]
             .as_array()
             .into_iter()

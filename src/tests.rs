@@ -225,7 +225,9 @@ fn udp_handles_odd_payload_checksums_and_rejects_invalid_lengths() {
     let cfg = Config::parse(b"rules: ['NETWORK,UDP,REJECT','MATCH,DIRECT']").unwrap();
     assert!(matches!(cfg.select_udp(flow.src, flow.dst), Target::Reject));
     assert!(matches!(cfg.select(flow.src, flow.dst), Target::Direct));
-    assert!(Config::parse(b"proxies: [{type: http, name: x, server: localhost, port: 80, typo: true}]\nrules: ['MATCH,x']").is_err());
+    // 模型里没有的调优键只告警；涉及证书的键仍让节点不可用
+    assert!(Config::parse(b"proxies: [{type: http, name: x, server: localhost, port: 80, typo: true}]\nrules: ['MATCH,x']").is_ok());
+    assert!(Config::parse(b"proxies: [{type: http, name: x, server: localhost, port: 80, ca-str: pem}]\nrules: ['MATCH,x']").is_err());
 }
 #[test]
 fn groups_modes_and_local_dns_route_independently() {
