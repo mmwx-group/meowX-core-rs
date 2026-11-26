@@ -315,3 +315,67 @@ fn anytls_node_with_both_fingerprint_spellings_is_kept() {
     });
     assert!(crate::config::Proxy::decode(&node, &[]).is_ok());
 }
+
+/// 域名规则索引与逐条线性比较的结果必须一致（先命中先得、空域名、前导点等边界）
+#[test]
+fn domain_rule_index_matches_linear_scan() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let words = ["a", "b", "cn", "com", "x-y", "google"];
+    let mut name = |next: &mut dyn FnMut(usize) -> usize| {
+        let depth = 1 + next(4);
+        (0..depth).map(|_| words[next(words.len())]).collect::<Vec<_>>().join(".")
+    };
+    let mut rules = Vec::new();
+    let mut lines = Vec::new();
+    for _ in 0..600 {
+        let host = name(&mut next);
+        match next(20) {
+            0 => {
+                // 不会命中的非域名规则，把域名规则切成长短不一的段
+                lines.push("'DST-PORT,1,DIRECT'".to_owned());
+                rules.push(("DST-PORT".to_owned(), "1".to_owned()));
+            }
+            1..=8 => {
+                lines.push(format!("'DOMAIN,{host},DIRECT'"));
+                rules.push(("DOMAIN".to_owned(), host));
+            }
+            9 => {
+                lines.push(format!("'DOMAIN-SUFFIX,.{host},DIRECT'"));
+                rules.push(("DOMAIN-SUFFIX".to_owned(), format!(".{host}")));
+            }
+            _ => {
+                lines.push(format!("'DOMAIN-SUFFIX,{host},REJECT'"));
+                rules.push(("DOMAIN-SUFFIX".to_owned(), host));
+            }
+        }
+    }
+    let yaml = format!("rules: [{}, 'MATCH,DIRECT']", lines.join(", "));
+    let cfg = Config::parse(yaml.as_bytes()).unwrap();
+    let linear = |host: &str| {
+        rules
+            .iter()
+            .find(|(op, v)| match op.as_str() {
+                "DOMAIN" => !host.is_empty() && host == v,
+                "DOMAIN-SUFFIX" => !host.is_empty() && (host == v || host.ends_with(&format!(".{v}"))),
+                _ => false,
+            })
+            .cloned()
+            .unwrap_or(("MATCH".to_owned(), String::new()))
+    };
+    let src = "10.0.0.1:40000".parse().unwrap();
+    let dst = "198.51.100.1:443".parse().unwrap();
+    let mut queries: Vec<String> = (0..3000).map(|_| name(&mut next)).collect();
+    queries.extend(["".to_owned(), ".".to_owned(), "a..com".to_owned(), "Google.COM.".to_owned()]);
+    for host in queries {
+        let decision = cfg.decide_http(src, dst, false, &host, None, false, true).unwrap();
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let got = decision.rule.as_deref().cloned().unwrap();
+        assert_eq!(got, linear(&normalized), "host {host:?}");
+    }
+}
