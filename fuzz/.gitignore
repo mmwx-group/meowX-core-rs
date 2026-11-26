@@ -1,0 +1,9 @@
+target
+corpus/*/*
+!corpus/*/and_not
+!corpus/*/regex
+!corpus/*/cidr6
+!corpus/*/mixed
+!corpus/*/basic
+artifacts
+coverage

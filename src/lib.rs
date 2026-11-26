@@ -87,7 +87,27 @@ mod transport;
 mod interop;
 
 #[cfg(test)]
+mod benches;
+
+#[cfg(test)]
 mod provider_tests;
 
 #[cfg(test)]
 pub(crate) static CONNECTION_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 模糊测试入口（fuzz/ 下的目标调用），只在 cargo fuzz 传入 --cfg fuzzing 时编译。
+/// 覆盖来自订阅和用户输入、不可信的解析：规则行、分享链接、整份配置。
+#[cfg(fuzzing)]
+#[doc(hidden)]
+pub mod fuzzing {
+    pub fn rule_line(line: &str) {
+        let _ = crate::ruleset::fields(line);
+        let _ = crate::ruleset::Test::parse_with(line, &Default::default(), 0);
+    }
+    pub fn share_links(data: &[u8]) {
+        let _ = crate::provider_nodes::decode(&serde_json::Value::Null, Some(data));
+    }
+    pub fn config(data: &[u8]) {
+        let _ = crate::config::Config::parse(data);
+    }
+}

@@ -1,0 +1,61 @@
+# cargo deny check —— 依赖治理：许可证、来源、禁用的 crate、已知漏洞。
+# 内核以 GPL-3.0 发布，只接受与之兼容的宽松许可证。
+
+[graph]
+all-features = true
+
+[licenses]
+allow = [
+    "MIT",
+    "MIT-0",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unlicense",
+    "Zlib",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+[licenses.private]
+# meowx-core 与 tailscale-control 是本仓库自己的 crate，不发布
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+allow-wildcard-paths = true
+deny = [
+    # 加密库只留 ring（rustls / quinn / russh）和 boring（浏览器 TLS 指纹、AEAD）。
+    # aws-lc 是 BoringSSL 的同源分支，别再经某个 feature 链回来
+    { crate = "aws-lc-rs" },
+    { crate = "aws-lc-sys" },
+    { crate = "openssl-sys" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+# 带 REALITY ClientHello 钩子的 rustls，见 Cargo.toml 的 [patch.crates-io]
+allow-git = ["https://github.com/cfal/rustls"]
+
+[advisories]
+yanked = "warn"
+# 每条都写明为什么暂不处理；条件变了就删掉对应条目
+ignore = [
+    # maxminddb 的 Reader::open_mmap 不安全。内核只用 Reader<Vec<u8>>（整份读进内存），没开 mmap
+    { id = "RUSTSEC-2025-0132", reason = "只用 Reader<Vec<u8>>，不调用 open_mmap" },
+    # crypto-bigint 0.5 的常数时间问题。经 hpke → p256 → elliptic-curve 0.13 带入，只在 ECH 的 P-256 KEM 用到，
+    # 每条连接用临时密钥；elliptic-curve 0.13 钉死了 0.5，等 hpke 升到 0.14 系列再去掉
+    { id = "RUSTSEC-2026-0387", reason = "仅 ECH 的 P-256 临时密钥，上游 hpke 尚无可升级版本" },
+    # chrono 标记为无人维护。只用来取本地日期给流量历史分天（time crate 在多线程下取不到本地时区）
+    { id = "RUSTSEC-2026-0543", reason = "只用本地日期，无已知漏洞，暂无等价替代" },
+]

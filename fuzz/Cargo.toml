@@ -1,0 +1,44 @@
+[package]
+name = "meowx-core-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+meowx-core = { path = ".." }
+
+# 独立 workspace，不并入内核 crate
+[workspace]
+members = ["."]
+
+# 内核依赖打过补丁的 rustls（REALITY 钩子）；独立 workspace 不继承上层的 patch，这里照抄
+[patch.crates-io]
+rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "rule_line"
+path = "fuzz_targets/rule_line.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "share_links"
+path = "fuzz_targets/share_links.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+test = false
+doc = false
+bench = false
