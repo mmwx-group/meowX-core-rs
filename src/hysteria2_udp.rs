@@ -115,7 +115,9 @@ pub(crate) async fn relay(
         .map_err(|_| invalid("missing random bytes"))?;
     let mut seq = 0u16;
     let mut decoder = Decoder::default();
+    let mut idle = crate::udp::Idle::new();
     loop {
+        idle.touch();
         tokio::select! {
             packet = queue.recv() => {
                 let Some(packet) = packet else { break };
@@ -154,7 +156,7 @@ pub(crate) async fn relay(
                     assoc.deliver(source, &payload).await?;
                 }
             }
-            _ = tokio::time::sleep(Duration::from_secs(60)) => break,
+            _=idle.expired()=> break,
         }
     }
     Ok(())

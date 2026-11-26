@@ -170,7 +170,9 @@ impl Method {
         fill(&mut id)?;
         let mut sequence = 0u64;
         let mut buf = vec![0; 65535];
+        let mut idle = crate::udp::Idle::new();
         loop {
+            idle.touch();
             tokio::select! {
                 out=queue.recv()=>{let Some(packet)=out else{break};
                     let sealed=self.udp_seal(id,sequence,&packet,assoc.remote_name.as_deref())?;sequence=sequence.checked_add(1).ok_or(invalid("SS UDP sequence exhausted"))?;
@@ -179,7 +181,7 @@ impl Method {
                 n=socket.recv(&mut buf)=>{let n=n?;if let Some((source,body))=self.udp_open(id,&mut buf[..n],assoc){
                     assoc.deliver(source,&body).await?;
                 }},
-                _=tokio::time::sleep(Duration::from_secs(60))=>break,
+                _=idle.expired()=>break,
             }
         }
         Ok(())

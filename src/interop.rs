@@ -570,3 +570,28 @@ async fn half_closed_relay_ends_after_idle_window_but_not_while_data_flows() -> 
     assert_eq!(started.elapsed(), Duration::from_secs(300));
     Ok(())
 }
+
+/// UDP 空闲计时：没有收发时一个周期到期；有收发就顺延，停下后 1 到 2 个周期内到期
+#[tokio::test(start_paused = true)]
+async fn udp_idle_expires_only_after_a_quiet_period() {
+    let started = tokio::time::Instant::now();
+    let mut idle = crate::udp::Idle::new();
+    idle.expired().await;
+    assert_eq!(started.elapsed(), Duration::from_secs(60));
+
+    // 照转发循环的用法：每轮先 touch，再在 select! 里等包或等空闲
+    let started = tokio::time::Instant::now();
+    let mut idle = crate::udp::Idle::new();
+    let mut packets = 0;
+    loop {
+        idle.touch();
+        tokio::select! {
+            // 每 10 秒一个包，共 30 个（300 秒），之后不再有包
+            _ = tokio::time::sleep(Duration::from_secs(10)), if packets < 30 => packets += 1,
+            _ = idle.expired() => break,
+        }
+    }
+    let elapsed = started.elapsed();
+    assert_eq!(packets, 30);
+    assert!(elapsed >= Duration::from_secs(300 + 60) && elapsed <= Duration::from_secs(300 + 120), "{elapsed:?}");
+}
