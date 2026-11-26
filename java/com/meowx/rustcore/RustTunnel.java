@@ -142,6 +142,14 @@ public final class RustTunnel implements Closeable {
 
     private static native boolean rebind(long handle);
 
+    /** Swaps the configuration without rebuilding the tunnel. False means the caller must close and restart. */
+    public synchronized boolean reload(String yaml) throws IOException {
+        if (handle == 0) return false;
+        return reload(handle, yaml.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private static native boolean reload(long handle, byte[] yaml) throws IOException;
+
     @Override public synchronized void close() {
         if (handle != 0) {
             stop(handle);

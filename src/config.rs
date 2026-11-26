@@ -12,6 +12,9 @@ use std::{collections::HashMap, io, net::SocketAddrV4};
 /// 内核没实现它们，解析时去掉并告警，不因此禁用整个节点（同 concord）。
 pub const IGNORED_NODE_KEYS: &[&str] = &["tfo", "fast-open", "mptcp", "ip-version", "interface-name", "routing-mark"];
 
+/// 隧道当前使用的配置快照。换配置时整体替换，正在转发的连接继续用各自拿到的旧快照。
+pub type Live = tokio::sync::watch::Receiver<Arc<Config>>;
+
 #[derive(Debug)]
 pub struct Diagnostic(std::borrow::Cow<'static, str>);
 impl std::fmt::Display for Diagnostic {

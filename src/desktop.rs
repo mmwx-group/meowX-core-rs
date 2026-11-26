@@ -371,7 +371,7 @@ async fn run(
             let cfg = updates.borrow_and_update().clone();
             let net = Arc::new(SystemNet);
             let (queue, input) = mpsc::channel(128);
-            let stack = crate::ip_stack::run(input, tx.clone(), cfg.clone(), net.clone(), mtu,false);
+            let stack = crate::ip_stack::run(input, tx.clone(), tokio::sync::watch::channel(cfg.clone()).1, net.clone(), mtu,false);
             tokio::pin!(stack);
             let (mut wg, mut replies) = crate::wireguard::Hub::new();
             for (index, node) in cfg.proxies.iter().enumerate() {

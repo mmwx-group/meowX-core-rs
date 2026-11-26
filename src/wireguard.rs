@@ -371,6 +371,11 @@ impl Hub {
         }
         true
     }
+    /// 换配置后，worker 仍按旧序号指向旧配置里的节点。关掉它们的输入，worker 读到通道关闭就自行退出，
+    /// 下一个包按新配置重建。含 Tailscale 的配置不热替换，这里只会有普通 WireGuard 节点。
+    pub fn reset(&mut self) {
+        self.workers.clear();
+    }
     /// Return true when the selected WireGuard peer owns this packet, including rejected destinations.
     pub fn accept<N: Network + Send + Sync + 'static>(
         &mut self,
