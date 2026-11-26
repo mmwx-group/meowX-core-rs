@@ -519,3 +519,54 @@ async fn tcp_concurrent_races_candidates_and_serial_dial_bounds_each_attempt() -
     }
     Ok(())
 }
+
+/// 半关闭后的空闲窗口：另一方向没有数据在走就结束，有数据就续期；出错立即返回
+#[tokio::test(start_paused = true)]
+async fn half_closed_relay_ends_after_idle_window_but_not_while_data_flows() -> io::Result<()> {
+    use crate::relay::{join_half_closed, HALF_CLOSE_IDLE};
+    let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let cfg = std::sync::Arc::new(Config::parse(b"rules: ['MATCH,DIRECT']")?);
+    let session = || {
+        let (local, _peer) = tokio::io::duplex(64);
+        let (meter, _stop) = crate::observe::Traffic::addresses(
+            "10.0.0.1:1".parse().unwrap(), "198.51.100.1:443".parse().unwrap(), &cfg, crate::config::Target::Direct, "Tun", "", "tcp");
+        crate::observe::Metered::tracked(local, meter).session()
+    };
+    let done = || async { Ok::<(), io::Error>(()) };
+    let never = || std::future::pending::<io::Result<()>>();
+
+    // 上行结束、下行一直没数据：一个窗口后结束
+    let started = tokio::time::Instant::now();
+    join_half_closed(session(), done(), never()).await?;
+    assert_eq!(started.elapsed(), HALF_CLOSE_IDLE);
+
+    // 下行每 20 秒来一点数据，共 5 次，之后才安静：数据在走时不断，安静满一个窗口后结束
+    let live = session();
+    let counter = live.clone().unwrap();
+    let trickle = async move {
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_secs(20)).await;
+            counter.count(100, false);
+        }
+        never().await
+    };
+    let started = tokio::time::Instant::now();
+    join_half_closed(live, done(), trickle).await?;
+    let elapsed = started.elapsed();
+    assert!(elapsed >= Duration::from_secs(100 + 30) && elapsed <= Duration::from_secs(100 + 60), "{elapsed:?}");
+
+    // 另一方向自己正常结束：立刻返回，不等窗口
+    let started = tokio::time::Instant::now();
+    join_half_closed(session(), done(), async { tokio::time::sleep(Duration::from_secs(5)).await; Ok(()) }).await?;
+    assert_eq!(started.elapsed(), Duration::from_secs(5));
+
+    // 任一方向出错立即返回错误
+    let failed = join_half_closed(session(), never(), async { Err(io::Error::other("reset")) }).await;
+    assert_eq!(failed.unwrap_err().to_string(), "reset");
+
+    // 没有流量统计的内层连接不加窗口：等两个方向都结束
+    let started = tokio::time::Instant::now();
+    join_half_closed(None, done(), async { tokio::time::sleep(Duration::from_secs(300)).await; Ok(()) }).await?;
+    assert_eq!(started.elapsed(), Duration::from_secs(300));
+    Ok(())
+}

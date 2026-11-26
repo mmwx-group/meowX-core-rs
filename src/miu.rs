@@ -45,6 +45,7 @@ pub async fn relay(
     psk: &str,
     switch: &Switch,
 ) -> io::Result<()> {
+    let half_close = app.session();
     let mut header = Sha256::digest(psk.trim().as_bytes()).to_vec();
     header.extend_from_slice(&0u16.to_be_bytes());
     frame(&mut header, 1, b"v=2\nraw=1");
@@ -152,8 +153,7 @@ pub async fn relay(
             }
         }
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    crate::relay::join_half_closed(half_close, upload, download).await
 }
 
 #[cfg(test)]

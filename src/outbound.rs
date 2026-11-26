@@ -348,6 +348,7 @@ impl Outbound for Vless {
         })
         .await??;
         s.ready(&client);
+        let session = client.session();
         // The peer may wait for application data before sending its response header.
         let (mut from_app, mut to_app) = client.split();
         let (from_node, mut to_node) = tokio::io::split(remote);
@@ -375,7 +376,6 @@ impl Outbound for Vless {
             tokio::io::copy_buf(&mut from_node, &mut to_app).await?;
             to_app.shutdown().await
         };
-        tokio::try_join!(upload, download)?;
-        Ok(())
+        crate::relay::join_half_closed(session, upload, download).await
     }
 }
