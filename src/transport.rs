@@ -36,7 +36,7 @@ impl Tls {
     }
 
     fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
-        // rustls cannot infer the default once both record backends are compiled.
+        // 显式装上 ring：tokio-rustls 与 quinn 都用它，进程里只有这一套 rustls 后端
         static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
         PROVIDER.get_or_init(|| {
             if rustls::crypto::CryptoProvider::get_default().is_none() {
@@ -44,29 +44,6 @@ impl Tls {
             }
             rustls::crypto::CryptoProvider::get_default().unwrap().clone()
         }).clone()
-    }
-
-    pub(crate) fn for_tcp_trojan(
-        name: String,
-        extra_roots: &[String],
-        alpn: &[String],
-        pin: Option<[u8; 32]>,
-        insecure: bool,
-    ) -> io::Result<Self> {
-        // Preserve the offered suite IDs, preference order and key exchange groups.
-        static PROVIDER: std::sync::OnceLock<Arc<rustls::crypto::CryptoProvider>> = std::sync::OnceLock::new();
-        let provider = PROVIDER.get_or_init(|| {
-            let mut provider = (*Self::default_provider()).clone();
-            for suite in &mut provider.cipher_suites {
-                if let Some(candidate) = rustls::crypto::aws_lc_rs::ALL_CIPHER_SUITES
-                    .iter().find(|s| s.suite() == suite.suite())
-                {
-                    *suite = *candidate;
-                }
-            }
-            Arc::new(provider)
-        });
-        Self::with_provider(name, extra_roots, alpn, pin, insecure, provider.clone())
     }
 
     fn with_provider(

@@ -525,13 +525,7 @@ impl Proxy {
                 return Err(invalid("certificate pin on REALITY is unsupported"));
             }
             let alpn = p.carrier.alpn(&p.alpn);
-            let plain_trojan = p.kind == Kind::Trojan
-                && matches!(p.carrier, crate::carrier::Carrier::Tcp)
-                && p.xhttp.is_none() && p.reality.is_none() && p.ech_opts.is_none()
-                && p.client_fingerprint.as_deref().map(str::trim)
-                    .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("none"));
-            let build_tls = if plain_trojan { Tls::for_tcp_trojan } else { Tls::with_trust };
-            let mut transport = build_tls(name, roots, &alpn, pin, p.insecure)?;
+            let mut transport = Tls::with_trust(name, roots, &alpn, pin, p.insecure)?;
             if let Some(options) = &p.reality {
                 transport.reality = Some(options.parse()?);
             } else if let Some(opts) = p.ech_opts.take() {
