@@ -80,6 +80,22 @@ pub fn log(level: &str, message: &str) {
         )
     }
 }
+/// panic 钩子用：拿不到锁就放弃，不在钩子里等锁，也不因锁中毒再 panic
+pub(crate) fn try_log(level: &str, message: &str) {
+    if !LOG.load(Relaxed) {
+        return;
+    }
+    let mut q = match EVENTS.try_lock() {
+        Ok(q) => q,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
+    if q.len() == 512 {
+        q.pop_front();
+    }
+    let data = json!({"LogLevel":level,"Payload":message,"dateTime":now()});
+    q.push_back(json!({"id":"","method":"message","code":0,"data":{"type":"log","data":data}}));
+}
 pub(crate) fn push(kind: &str, data: Value) {
     let mut q = EVENTS.lock().unwrap();
     if q.len() == 512 {

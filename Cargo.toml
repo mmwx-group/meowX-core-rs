@@ -94,7 +94,8 @@ windows-sys = {version="0.61",features=["Win32_Networking_WinSock","Win32_Founda
 [profile.release]
 lto = "thin"
 codegen-units = 1
-panic = "abort"
+# 单条连接或单次控制命令 panic 只影响它自己（tokio 收住任务、FFI/JNI 入口 catch_unwind），不带崩整个 App
+panic = "unwind"
 strip = "symbols"
 
 
