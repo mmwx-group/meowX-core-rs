@@ -1,5 +1,5 @@
 use crate::{
-    config::{invalid, Config, Kind, Target},
+    config::{invalid, Config, Target},
     ingress::{self, SystemNet},
     nat::Flow,
     observe::Metered,
@@ -50,7 +50,7 @@ pub(crate) async fn socket_path(cfg:Arc<Config>,target:Target,url:&Url,probe:Opt
         Host::Ipv6(ip) if cfg.ipv6 => (None,Some(ip.to_string())),
         Host::Ipv6(_) =>return Err(invalid("IPv6 disabled")),
     };
-    let overlay = matches!(target, Target::Proxy(i) if matches!(cfg.proxies[i].kind, Kind::Wireguard | Kind::Tailscale));
+    let overlay = matches!(target, Target::Proxy(i) if cfg.proxies[i].kind.is_mesh());
     let dst = match (ip, &name) {
         (Some(ip), _) => SocketAddrV4::new(ip, port),
         (None, Some(host)) if overlay => {

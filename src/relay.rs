@@ -303,7 +303,7 @@ pub(crate) fn forward<'a, N: Network>(
             };
             return tokio::select! {v=work=>v,v=drives=>v};
         }
-        if proxy.is_some_and(|p| matches!(p.kind, Kind::Wireguard | Kind::Tailscale)) {
+        if proxy.is_some_and(|p| p.kind.is_mesh()) {
             let Target::Proxy(index)=target else {unreachable!()};
             let Command::Tcp(host)=command else{return Err(invalid("unsupported mesh carrier"));};
             let (mut stream, _registration) = connect_mesh(config, index, network, flow, host).await?;
@@ -346,7 +346,7 @@ pub(crate) fn forward<'a, N: Network>(
                 Target::Direct => {}
                 Target::Proxy(i) => {
                     let first = &config.proxies[i];
-                    let name_capable = matches!(first.kind, Kind::Http | Kind::Socks5 | Kind::Ssh);
+                    let name_capable = first.kind.resolves_names();
                     let port = p.dial_port()?;
                     let ips = crate::panel::override_ips(&p.server, port)
                         .or_else(|| config.hosts.ipv4(&p.server));
@@ -467,7 +467,7 @@ async fn xhttp_dial(
         };
         let dst = SocketAddrV4::new(*ips.first().ok_or(invalid("no XHTTP endpoint"))?, req.port);
         if let Target::Proxy(i) = parent {
-            if matches!(config.proxies[i].kind, Kind::Wireguard | Kind::Tailscale) {
+            if config.proxies[i].kind.is_mesh() {
                 let (wire, guard) = overlay(config,i,dst).await?;
                 let stream = crate::carrier::pipe(move |mut socket| async move {
                     let _guard = guard;
@@ -575,7 +575,7 @@ impl WireSource {
             return Ok(None);
         };
         let p = &config.proxies[*i];
-        if matches!(p.kind, Kind::Wireguard | Kind::Tailscale) {
+        if p.kind.is_mesh() {
             let (mut stream, owner) = overlay(config,*i, flow.dst).await?;
             return Ok(Some(crate::carrier::pipe(move |mut inner| async move {
                 let _keep = owner;
@@ -607,7 +607,7 @@ impl WireSource {
 }
 
 async fn stream_relay(
-    mut client: crate::observe::Metered,
+    client: crate::observe::Metered,
     flow: Flow,
     config: &std::sync::Arc<Config>,
     network: &impl Network,
@@ -747,232 +747,37 @@ async fn stream_relay(
         }
         Ok::<_, io::Error>(wire)
     };
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Miu) {
-        return crate::miu::relay(
-            client,
-            timeout(Duration::from_secs(10), connect).await??,
-            crate::datagram::stream_address(flow.dst, hostname, udp)?,
-            p.psk.as_deref().ok_or(invalid("missing Miu PSK"))?,
-            record_switch
-                .as_deref()
-                .ok_or(invalid("missing Miu record transport"))?,
-        )
-        .await;
-    }
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Mieru) {
-        return crate::mieru::relay(
-            client,
-            timeout(Duration::from_secs(10), connect).await??,
-            flow.dst,
-            udp.is_some(),
-            hostname,
-            p.username
-                .as_deref()
-                .ok_or(invalid("missing Mieru username"))?,
-            p.password
-                .as_deref()
-                .ok_or(invalid("missing Mieru password"))?,
-        )
-        .await;
-    }
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Snell) {
-        return crate::snell::relay(
-            client,
-            connect,
-            flow.dst,
-            hostname,
-            p,
-            udp.is_some(),
-            chained,
-        )
-        .await;
-    }
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Ssh) {
-        if udp.is_some() {
-            return Err(invalid("SSH does not carry UDP"));
-        }
-        return crate::ssh::relay(
-            client,
-            p.ssh.as_ref().ok_or(invalid("missing SSH plan"))?,
-            p.username.as_deref().ok_or(invalid("missing SSH username"))?,
-            p.password.as_deref(),
-            flow.dst,
-            hostname,
-            chained,
-            connect,
-        )
-        .await;
-    }
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Vmess) {
-        let wire = timeout(Duration::from_secs(10), connect).await??;
-        let chacha = matches!(
-            p.cipher.as_deref(),
-            Some("chacha20-poly1305" | "chacha20-ietf-poly1305")
-        );
-        return crate::vmess::relay(
-            client,
-            wire,
-            flow.dst,
-            hostname,
-            p.uuid.ok_or(invalid("missing VMess UUID"))?,
-            chacha,
-            udp,
-        )
-        .await;
-    }
-    if let Some(method) = proxy.and_then(|p| p.ss.as_ref()) {
-        let wire = timeout(Duration::from_secs(10), connect).await??;
-        return method.relay(client, wire, flow.dst, hostname).await;
-    }
-    if let Some(p) = proxy.filter(|p| p.kind == Kind::Anytls) {
-        // A session carried by this flow's front hop ends when that hop is dropped.
-        let isolated = crate::anytls::Pool::default();
-        let pool = if chained { &isolated } else { &p.sessions };
-        return pool
-            .relay(
-                client,
-                crate::datagram::stream_address(flow.dst, hostname, udp)?,
-                p.password.as_deref().ok_or(invalid("missing password"))?,
-                connect,
-            )
-            .await;
-    }
-    if proxy.is_none() && udp.is_none() {
+    let Some(node) = proxy else {
+        // 直连：没有协议握手
         let remote = timeout(Duration::from_secs(10), connect).await??;
         if chained {
             if let Some(s) = &session {
                 s.ready();
             }
         }
-        return direct_copy(client, remote).await;
-    }
-    let mut remote = timeout(Duration::from_secs(10), async {
-        let wire = connect.await?;
-        let wire = if let Some(enc) = proxy.and_then(|p| p.vless_encryption.as_ref()) {
-            enc.connect(wire, record_switch.clone()).await?
+        return if udp.is_none() {
+            direct_copy(client, remote).await
         } else {
-            wire
+            growing_copy(client, remote).await
         };
-        let mut s = BufReader::new(wire);
-        if let Some(p) = proxy {
-            match p.kind {
-                Kind::Wireguard
-                | Kind::Tailscale
-                | Kind::Miu
-                | Kind::Mieru
-                | Kind::Anytls
-                | Kind::Ss
-                | Kind::Vmess
-                | Kind::Snell
-                | Kind::Ssh
-                | Kind::Hysteria2 => return Err(invalid("unexpected stream relay path")),
-                Kind::Http => http(&mut s, p, flow.dst, hostname).await?,
-                Kind::Socks5 => {
-                    socks(&mut s, p, 1, flow.dst, hostname).await?;
-                }
-                Kind::Trojan => {
-                    use sha2::{Digest, Sha224};
-                    let digest = Sha224::digest(
-                        p.password
-                            .as_deref()
-                            .ok_or(invalid("missing password"))?
-                            .as_bytes(),
-                    );
-                    let mut header = format!("{digest:x}\r\n").into_bytes();
-                    header.push(if udp.is_some() { 3 } else { 1 });
-                    header.extend(crate::datagram::socks_address(flow.dst, hostname)?);
-                    header.extend_from_slice(b"\r\n");
-                    s.write_all(&header).await?;
-                }
-                Kind::Vless => {
-                    let mut header = vec![0];
-                    header.extend_from_slice(p.uuid.ok_or(invalid("missing UUID"))?.as_bytes());
-                    if let Some(flow) = p.flow.as_ref().filter(|_| udp.is_none()) {
-                        header.extend_from_slice(&[(flow.len() + 2) as u8, 10, flow.len() as u8]);
-                        header.extend_from_slice(flow.as_bytes());
-                    } else {
-                        header.push(0);
-                    }
-                    let command = udp.map_or(1, Codec::v_command);
-                    header.push(command);
-                    if command != 3 {
-                        header.extend(crate::datagram::vmess_address(flow.dst, hostname)?);
-                    }
-                    s.write_all(&header).await?;
-                }
-            }
-            s.flush().await?;
-        }
-        Ok::<_, io::Error>(s)
-    })
-    .await??;
-    if chained {
-        if let Some(s) = &session {
-            s.ready();
-        }
-    }
-    if proxy.is_some_and(|p| p.kind == Kind::Vless) {
-        // The peer may wait for application data before sending its response header.
-        let (mut from_app, mut to_app) = client.split();
-        let (from_node, mut to_node) = tokio::io::split(remote);
-        let upload = async {
-            if let Some(switch) = &record_switch {
-                return crate::vision::upload(
-                    from_app,
-                    to_node,
-                    proxy.unwrap().uuid.unwrap().as_bytes(),
-                    switch,
-                )
-                .await;
-            }
-            tokio::io::copy(&mut from_app, &mut to_node).await?;
-            to_node.shutdown().await
-        };
-        let download = async {
-            let mut from_node = BufReader::with_capacity(64 * 1024, from_node);
-            let mut header = [0; 2];
-            from_node.read_exact(&mut header).await?;
-            if header[0] != 0 {
-                return Err(invalid("invalid VLESS response version"));
-            }
-            let mut extra = [0; 255];
-            from_node
-                .read_exact(&mut extra[..header[1] as usize])
-                .await?;
-            if let Some(switch) = &record_switch {
-                return crate::vision::download(
-                    from_node,
-                    to_app,
-                    proxy.unwrap().uuid.unwrap().as_bytes(),
-                    switch,
-                )
-                .await;
-            }
-            tokio::io::copy_buf(&mut from_node, &mut to_app).await?;
-            to_app.shutdown().await
-        };
-        tokio::try_join!(upload, download)?;
-    } else {
-        let download_capacity = match proxy.filter(|p| p.kind == Kind::Trojan && udp.is_none()) {
-            Some(_) if standard_trojan => 112 * 1024,
-            Some(_) if plain_tcp_trojan => 128 * 1024,
-            Some(_) => 40 * 1024,
-            _ => 32 * 1024,
-        };
-        if proxy.is_some_and(|p| p.kind == Kind::Trojan) && udp.is_none() {
-            let upload_capacity = if standard_trojan { 128 * 1024 } else { 32 * 1024 };
-            tokio::io::copy_bidirectional_with_sizes(&mut client, &mut remote, upload_capacity, download_capacity).await?;
-        } else {
-            growing_copy(client, remote).await?;
-        }
-    }
-    Ok(())
+    };
+    let session = crate::outbound::Session {
+        node,
+        dst: flow.dst,
+        host: hostname,
+        udp,
+        chained,
+        switch: record_switch.as_ref(),
+        plain_tcp_trojan,
+        standard_trojan,
+    };
+    crate::outbound::relay(&session, client, connect).await
 }
 
 /// 两个方向都从 8 KiB 缓冲起步，某个方向累计传够 64 KiB 再换成 32 KiB（思路同 meow-rs 的 4→32 KiB；
 /// 起步取 8 KiB 是为了不小于远端 BufReader 的默认容量，读时直接绕过它、不多拷一次）。
 /// 大多数连接很短，以前一上来每个方向就占 32 KiB。读不到新数据时先 flush，同 copy_bidirectional。
-async fn growing_copy(
+pub(crate) async fn growing_copy(
     mut client: crate::observe::Metered,
     remote: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 ) -> io::Result<()> {
@@ -1110,7 +915,7 @@ mod direct_copy_tests {
     }
 }
 
-async fn http(
+pub(crate) async fn http(
     s: &mut BufReader<BoxStream>,
     p: &Proxy,
     dst: SocketAddrV4,

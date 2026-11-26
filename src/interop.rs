@@ -364,3 +364,69 @@ async fn direct_fake_ips_share_one_udp_port_and_restore_per_peer_source() -> io:
     }
     Ok(())
 }
+
+/// 经统一出站接口分派的握手：SOCKS5 与明文 VLESS 的请求字节不变，握手后数据照常转发
+#[tokio::test]
+async fn outbound_dispatch_keeps_socks5_and_vless_handshakes() -> io::Result<()> {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let uuid = "00112233-4455-6677-8899-aabbccddeeff";
+    for kind in ["socks5", "vless"] {
+        let proxy = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut node = serde_json::json!({"type":kind,"name":"front","server":"127.0.0.1","port":proxy.local_addr()?.port()});
+        if kind == "vless" {
+            node["uuid"] = uuid.into();
+        }
+        let config = serde_json::json!({"proxies":[node],"rules":["MATCH,front"]});
+        let cfg = std::sync::Arc::new(Config::parse(&serde_json::to_vec(&config)?)?);
+        let entry = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let mut app = TcpStream::connect(entry.local_addr()?).await?;
+        let (incoming, _) = entry.accept().await?;
+        let flow = Flow {
+            src: "198.51.100.1:52334".parse().unwrap(),
+            dst: "192.0.2.8:8443".parse().unwrap(),
+        };
+        let server = async {
+            let (mut socket, _) = proxy.accept().await?;
+            if kind == "socks5" {
+                let mut greeting = [0; 3];
+                socket.read_exact(&mut greeting).await?;
+                assert_eq!(greeting, [5, 1, 0]);
+                socket.write_all(&[5, 0]).await?;
+                let mut request = [0; 10];
+                socket.read_exact(&mut request).await?;
+                assert_eq!(request, [5, 1, 0, 1, 192, 0, 2, 8, 0x20, 0xfb]);
+                socket.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            } else {
+                // 版本 0、UUID、无附加项、命令 1（TCP）、端口、地址类型 1（IPv4）、地址
+                let mut request = [0; 1 + 16 + 1 + 1 + 2 + 1 + 4];
+                socket.read_exact(&mut request).await?;
+                assert_eq!(request[0], 0);
+                assert_eq!(request[1..17], *uuid::Uuid::parse_str(uuid).unwrap().as_bytes());
+                assert_eq!(request[17..], [0, 1, 0x20, 0xfb, 1, 192, 0, 2, 8]);
+                socket.write_all(&[0, 0]).await?;
+            }
+            let mut echoed = [0; 4];
+            socket.read_exact(&mut echoed).await?;
+            assert_eq!(&echoed, b"ping");
+            socket.write_all(b"pong").await?;
+            Ok::<_, io::Error>(())
+        };
+        let client = async {
+            app.write_all(b"ping").await?;
+            let mut reply = [0; 4];
+            app.read_exact(&mut reply).await?;
+            assert_eq!(&reply, b"pong");
+            drop(app);
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::try_join!(server, client, async {
+                // 两端都读写完后，转发以连接关闭结束，结果不作要求
+                let _ = relay(incoming, flow, &cfg, &Loopback).await;
+                Ok(())
+            })
+        })
+        .await??;
+    }
+    Ok(())
+}

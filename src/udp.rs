@@ -298,8 +298,7 @@ impl Relay {
 }
 /// Vision's UDP/443 refusal is a per-destination policy, not an unsupported transport.
 pub(crate) fn supported(cfg: &Config, node: &Proxy) -> bool {
-    matches!(node.kind, Kind::Wireguard | Kind::Tailscale)
-        || Relay::for_node(cfg, node, 0).is_some()
+    node.kind.is_mesh() || Relay::for_node(cfg, node, 0).is_some()
 }
 pub(crate) async fn node_address(
     cfg: &Config,

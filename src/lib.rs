@@ -49,6 +49,7 @@ mod nat;
 mod obfs;
 mod shadow_tls;
 mod observe;
+mod outbound;
 mod panel;
 mod panel_wire;
 mod provider_dns;

@@ -505,7 +505,7 @@ impl Proxy {
         }
         if let Some(opts) = p.smux_opts.take() {
             p.smux = opts
-                .build(p.flow.is_none() && !matches!(p.kind, Kind::Wireguard | Kind::Tailscale))?;
+                .build(p.flow.is_none() && !p.kind.is_mesh())?;
         }
         if let Some(flow) = &p.flow {
             if p.xhttp.is_some()
