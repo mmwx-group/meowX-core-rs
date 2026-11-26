@@ -674,9 +674,77 @@ impl From<Target> for Decision {
 }
 enum Route {
     Target(String, Arc<(String, String)>),
-    Sub(Arc<Vec<RouteRule>>),
+    Sub(Arc<RuleTable>),
 }
 type RouteRule = (Condition, Route);
+/// 连续 DOMAIN / DOMAIN-SUFFIX 规则少于这个数就逐条比，多了建哈希索引
+const DOMAIN_RUN_MIN: usize = 8;
+/// 一张按顺序匹配的规则表。连续成段的 DOMAIN / DOMAIN-SUFFIX 规则建成精确域名和后缀两张哈希表，
+/// 匹配时只查域名本身及各级父域名，命中的规则仍按原顺序逐条处理，先命中先得不变（同 concord 的 runs、
+/// meow-rs 的 DomainIndex）。以前每条连接都要把整张表逐条比一遍。
+struct RuleTable {
+    rules: Vec<RouteRule>,
+    plan: Vec<Step>,
+}
+enum Step {
+    One(usize),
+    Domains(DomainRun),
+}
+#[derive(Default)]
+struct DomainRun {
+    exact: HashMap<Box<str>, Vec<u32>>,
+    suffix: HashMap<Box<str>, Vec<u32>>,
+}
+impl DomainRun {
+    /// 与 Test::Exact / Test::Suffix 的判断等价：后缀 v 命中当且仅当 host == v，或 host 在某个 '.' 之后正好是 v
+    fn hits(&self, host: &str, out: &mut Vec<u32>) {
+        out.clear();
+        if host.is_empty() {
+            return;
+        }
+        out.extend(self.exact.get(host).into_iter().flatten());
+        out.extend(self.suffix.get(host).into_iter().flatten());
+        for (i, b) in host.bytes().enumerate() {
+            if b == b'.' {
+                out.extend(self.suffix.get(&host[i + 1..]).into_iter().flatten());
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+    }
+}
+impl RuleTable {
+    fn new(rules: Vec<RouteRule>) -> Self {
+        let domain = |r: &RouteRule| matches!(r.0, Condition::Test(Test::Exact(_) | Test::Suffix(_)));
+        let mut plan = Vec::new();
+        let mut i = 0;
+        while i < rules.len() {
+            let end = i + rules[i..].iter().take_while(|r| domain(r)).count();
+            if end - i < DOMAIN_RUN_MIN {
+                plan.push(Step::One(i));
+                i += 1;
+                continue;
+            }
+            let mut run = DomainRun::default();
+            for (k, rule) in rules.iter().enumerate().take(end).skip(i) {
+                let (map, key) = match &rule.0 {
+                    Condition::Test(Test::Exact(v)) => (&mut run.exact, v),
+                    Condition::Test(Test::Suffix(v)) => (&mut run.suffix, v),
+                    _ => unreachable!(),
+                };
+                map.entry(key.as_str().into()).or_default().push(k as u32);
+            }
+            plan.push(Step::Domains(run));
+            i = end;
+        }
+        Self { rules, plan }
+    }
+}
+/// 一条命中规则处理完后：继续往下匹配，还是带着结果返回
+enum Next {
+    Continue,
+    Return(Option<Option<Decision>>),
+}
 struct Compiler<'a> {
     tables: &'a HashMap<String, Vec<String>>,
     sets: &'a crate::providers::List,
@@ -684,7 +752,7 @@ struct Compiler<'a> {
     proxies: &'a [Proxy],
     android_dns: bool,
     zones: Vec<crate::mesh_dns::Zone>,
-    memo: HashMap<String, Arc<Vec<RouteRule>>>,
+    memo: HashMap<String, Arc<RuleTable>>,
     visiting: Vec<String>,
 }
 impl Compiler<'_> {
@@ -723,7 +791,7 @@ impl Compiler<'_> {
                     v.clone()
                 } else if let Some(lines) = self.tables.get(dest) {
                     self.visiting.push(dest.to_owned());
-                    let compiled = Arc::new(self.rules(lines)?);
+                    let compiled = Arc::new(RuleTable::new(self.rules(lines)?));
                     self.visiting.pop();
                     self.memo.insert(dest.to_owned(), compiled.clone());
                     compiled
@@ -779,7 +847,7 @@ pub struct Config {
     pub dns_policy: crate::dns::Policy,
     pub dns_servers: crate::provider_dns::DnsServers,
     pub proxies: Vec<Proxy>,
-    rules: Vec<RouteRule>,
+    rules: RuleTable,
     rule_mode: bool,
     targets: HashMap<String, Target>,
     pub mesh_zones: Vec<crate::mesh_dns::Zone>,
@@ -973,7 +1041,7 @@ impl Config {
             mesh_zones,
             dns_port: doc.dns_port,
             proxies,
-            rules,
+            rules: RuleTable::new(rules),
         })
     }
 
@@ -1250,57 +1318,81 @@ impl Config {
 
     fn match_rules(
         &self,
-        rules: &[RouteRule],
+        table: &RuleTable,
         flow: &Flow,
         ip_available: Option<bool>,
         require_udp_support: bool,
     ) -> Option<Option<Decision>> {
-        for (cond, action) in rules {
-            if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
-                if ip_available.is_none() {
-                    continue;
-                }
-                return None;
-            }
-            let matches = match cond {
-                Condition::Test(t) => t.matches(flow),
-                Condition::MeshZone(i) => {
-                    let zone = &self.mesh_zones[*i];
-                    self.proxies[zone.proxy]
-                        .tailscale
-                        .as_ref()
-                        .is_some_and(|n| n.directory.matches(&flow.dst.ip(), zone))
-                }
-            };
-            if matches {
-                match action {
-                    Route::Target(n, rule) => {
-                        let name = if n == "GLOBAL" { self.global_member.as_ref().unwrap_or(n) } else { n };
-                        let (target, groups) = self.groups.route(name.clone(), &self.targets, true, Some(flow))
-                            .unwrap_or((Target::Reject, Vec::new()));
-                        if self.rule_mode && flow.udp && require_udp_support {
-                            if let Target::Proxy(i) = target {
-                                if !crate::udp::supported(self, &self.proxies[i]) {
-                                    if self.proxies[i].dialer.is_some() {
-                                        return Some(Some(Decision { target: Target::Reject, groups, rule: Some(rule.clone()) }));
-                                    }
-                                    continue;
-                                }
-                            }
+        let mut hits = Vec::new();
+        for step in &table.plan {
+            match step {
+                Step::One(i) => {
+                    let (cond, action) = &table.rules[*i];
+                    if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
+                        if ip_available.is_none() {
+                            continue;
                         }
-                        return Some(Some(Decision { target, groups, rule: Some(rule.clone()) }));
+                        return None;
                     }
-                    Route::Sub(sub) => {
-                        if let Some(t) =
-                            self.match_rules(sub, flow, ip_available, require_udp_support)?
-                        {
-                            return Some(Some(t));
+                    let matches = match cond {
+                        Condition::Test(t) => t.matches(flow),
+                        Condition::MeshZone(i) => {
+                            let zone = &self.mesh_zones[*i];
+                            self.proxies[zone.proxy]
+                                .tailscale
+                                .as_ref()
+                                .is_some_and(|n| n.directory.matches(&flow.dst.ip(), zone))
+                        }
+                    };
+                    if matches {
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                            return r;
+                        }
+                    }
+                }
+                Step::Domains(run) => {
+                    run.hits(flow.host, &mut hits);
+                    for i in &hits {
+                        let action = &table.rules[*i as usize].1;
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                            return r;
                         }
                     }
                 }
             }
         }
         Some(None)
+    }
+    fn take(
+        &self,
+        action: &Route,
+        flow: &Flow,
+        ip_available: Option<bool>,
+        require_udp_support: bool,
+    ) -> Next {
+        match action {
+            Route::Target(n, rule) => {
+                let name = if n == "GLOBAL" { self.global_member.as_ref().unwrap_or(n) } else { n };
+                let (target, groups) = self.groups.route(name.clone(), &self.targets, true, Some(flow))
+                    .unwrap_or((Target::Reject, Vec::new()));
+                if self.rule_mode && flow.udp && require_udp_support {
+                    if let Target::Proxy(i) = target {
+                        if !crate::udp::supported(self, &self.proxies[i]) {
+                            if self.proxies[i].dialer.is_some() {
+                                return Next::Return(Some(Some(Decision { target: Target::Reject, groups, rule: Some(rule.clone()) })));
+                            }
+                            return Next::Continue;
+                        }
+                    }
+                }
+                Next::Return(Some(Some(Decision { target, groups, rule: Some(rule.clone()) })))
+            }
+            Route::Sub(sub) => match self.match_rules(sub, flow, ip_available, require_udp_support) {
+                None => Next::Return(None),
+                Some(Some(t)) => Next::Return(Some(Some(t))),
+                Some(None) => Next::Continue,
+            },
+        }
     }
 }
 
