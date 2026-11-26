@@ -363,11 +363,13 @@ async fn adapter_udp6(
     let s = tokio::net::UdpSocket::from_std(s)?;
     s.connect(dst).await?;
     let mut data = vec![0; 65535];
+    let mut idle = crate::udp::Idle::new();
     loop {
+        idle.touch();
         tokio::select! {
             msg=rx.recv()=>{let Some(msg)=msg else{return Ok(())};s.send(&msg.payload).await?;assoc.meter.count(msg.payload.len(),true);},
             n=s.recv(&mut data)=>assoc.deliver(assoc.endpoint,&data[..n?]).await?,
-            _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),
+            _=idle.expired()=>return Ok(()),
         }
     }
 }
@@ -389,7 +391,9 @@ pub async fn udp(
         .wg
         .as_ref()
         .map_or(1280, |wg| usize::from(wg.mtu));
+    let mut idle = crate::udp::Idle::new();
     loop {
+        idle.touch();
         tokio::select! {
             msg=from_app.recv()=>{let Some(msg)=msg else{return Ok(())};
                 if let Some(dst)=dst6 {
@@ -406,7 +410,7 @@ pub async fn udp(
                     if let std::net::SocketAddr::V4(src)=flow.src {if dst6.is_none() {if let Some((_,data))=crate::udp::parse(&p,*src.ip()){assoc.deliver(src,data).await?;}}}
                 }
             },
-            _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),
+            _=idle.expired()=>return Ok(()),
         }
     }
 }

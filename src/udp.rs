@@ -300,6 +300,35 @@ impl Relay {
 pub(crate) fn supported(cfg: &Config, node: &Proxy) -> bool {
     node.kind.is_mesh() || Relay::for_node(cfg, node, 0).is_some()
 }
+/// UDP 会话多久没有收发就结束
+const IDLE: Duration = Duration::from_secs(60);
+/// UDP 会话的空闲计时。以前每处转发循环在 select! 里写 `sleep(60s)`，每收发一个包就新建、注册、再注销一个定时器；
+/// QUIC 视频、游戏、通话时每秒上千个包，是一笔持续的开销。现在每个会话只有一个定时器：每个包只置一个标记，
+/// 定时器到期时看标记——期间有过收发就清掉标记再等一轮，没有才算空闲。因此实际的空闲时限在 1 到 2 个周期之间。
+pub(crate) struct Idle {
+    timer: std::pin::Pin<Box<tokio::time::Sleep>>,
+    touched: bool,
+}
+impl Idle {
+    pub(crate) fn new() -> Self {
+        Self { timer: Box::pin(tokio::time::sleep(IDLE)), touched: false }
+    }
+    /// 会话有过收发
+    pub(crate) fn touch(&mut self) {
+        self.touched = true;
+    }
+    /// 连续一个周期以上没有 touch 时返回。可以放在 select! 里反复等，被取消不丢状态
+    pub(crate) async fn expired(&mut self) {
+        loop {
+            self.timer.as_mut().await;
+            if !self.touched {
+                return;
+            }
+            self.touched = false;
+            self.timer.as_mut().reset(tokio::time::Instant::now() + IDLE);
+        }
+    }
+}
 pub(crate) async fn node_address(
     cfg: &Config,
     node: &Proxy,
@@ -874,21 +903,25 @@ async fn direct<N: Network>(
         let socket = UdpSocket::from_std(raw)?;
         socket.connect(dst).await?;
         let mut buf = vec![0;65535];
+        let mut idle = crate::udp::Idle::new();
         loop {
+            idle.touch();
             tokio::select! {
                 item=outbound.recv()=> match item {
                     Some(packet)=>{socket.send(&packet.payload).await?;assoc.meter.count(packet.payload.len(),true);}
                     None=>return Ok(())
                 },
                 size=socket.recv(&mut buf)=>assoc.deliver(assoc.endpoint,&buf[..size?]).await?,
-                _=tokio::time::sleep(Duration::from_secs(60))=>return Ok(()),
+                _=idle.expired()=>return Ok(()),
             }
         }
     }
     let socket = protected_socket(net.as_ref())?;
     let mut aliases = HashMap::<SocketAddrV4, (SocketAddrV4, std::time::Instant)>::new();
     let mut buf = vec![0; 65535];
+    let mut idle = crate::udp::Idle::new();
     loop {
+        idle.touch();
         tokio::select! {
             data=outbound.recv()=>match data{
                 Some(packet)=>{
@@ -909,7 +942,7 @@ async fn direct<N: Network>(
                     assoc.deliver_as(source,&buf[..n],alias).await?;
                 }
             }
-            _=tokio::time::sleep(Duration::from_secs(60))=>break,
+            _=idle.expired()=>break,
         }
     }
     Ok(())
@@ -976,7 +1009,9 @@ async fn socks5(
     .await??;
     let mut buffer = vec![0; 65535];
     let mut byte = [0; 1];
+    let mut idle = crate::udp::Idle::new();
     loop {
+        idle.touch();
         tokio::select! {
             out=outbound.recv()=>{let Some(packet)=out else{break};
                 let addr=crate::datagram::socks_address(packet.dst,assoc.remote_name.as_deref())?;
@@ -992,7 +1027,7 @@ async fn socks5(
                 }
             },
             closed=control.read(&mut byte)=>{closed?;break;},
-            _=tokio::time::sleep(Duration::from_secs(60))=>break,
+            _=idle.expired()=>break,
         }
     }
     Ok(())
