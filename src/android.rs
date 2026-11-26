@@ -1,5 +1,5 @@
 use crate::{
-    config::{invalid, Config},
+    config::{invalid, Config, Live},
     nat::Nat,
     relay::{relay, Network},
 };
@@ -248,6 +248,7 @@ impl Network for Platform {
     }
 }
 struct Session {
+    config: tokio::sync::watch::Sender<Arc<Config>>,
     live_handover: Option<tokio::sync::watch::Sender<u64>>,
     stop: oneshot::Sender<()>,
     worker: thread::JoinHandle<()>,
@@ -287,15 +288,18 @@ async fn run(
     nat: Nat,
     local: Ipv4Addr,
     mtu: usize,
-    config: Arc<Config>,
+    mut config: Live,
     platform: Arc<Platform>,
 ) -> io::Result<()> {
     let (mut wg, mut wg_replies) = crate::wireguard::Hub::new();
-    for (index, node) in config.proxies.iter().enumerate() {
+    // 含 Tailscale 的配置不走热替换（见 reload），这里按启动时的配置起组网即可
+    let initial = config.borrow().clone();
+    for (index, node) in initial.proxies.iter().enumerate() {
         if node.tailscale.is_some() {
-            wg.start(index, local, &config, &platform);
+            wg.start(index, local, &initial, &platform);
         }
     }
+    drop(initial);
     let mut changes = platform.generation.subscribe();
     let mut bindings = (listener, nat);
     loop {
@@ -303,11 +307,11 @@ async fn run(
         tokio::select! {
             biased;
             _ = changes.changed() => {}
-            result = run_network(&tun, listener, nat, local, mtu, &config, &platform, &mut wg, &mut wg_replies) => return result,
+            result = run_network(&tun, listener, nat, local, mtu, &mut config, &platform, &mut wg, &mut wg_replies) => return result,
         }
         // TCP proxies, DNS requests and ordinary UDP sockets bound to the old
         // transport have their original reset semantics. Mesh peers outlive them.
-        crate::dns::network_changed(&config);
+        crate::dns::network_changed(&config.borrow().clone());
         crate::xhttp::invalidate();
         let listener = TcpListener::bind((local, 0)).await?;
         let nat = Nat::new(local, listener.local_addr()?.port());
@@ -334,11 +338,15 @@ async fn run_network(
     mut nat: Nat,
     local: Ipv4Addr,
     mtu: usize,
-    config: &Arc<Config>,
+    live: &mut Live,
     platform: &Arc<Platform>,
     wg: &mut crate::wireguard::Hub,
     wg_replies: &mut tokio::sync::mpsc::Receiver<Vec<u8>>,
 ) -> io::Result<()> {
+    // 每条新连接、每个包按当前快照处理；已建立的连接各自持有接收时的快照，换配置不打断它们
+    let mut config = live.borrow_and_update().clone();
+    let config_rx = live.clone();
+    let config = &mut config;
     let (mut udp, mut replies) = crate::udp::Hub::new(mtu);
     let mut fragments6 = crate::ipv6_packets::Decoder::default();
     let mut fragments = crate::ipv4_fragments::Reassembly::default();
@@ -351,7 +359,7 @@ async fn run_network(
     let mut spare = Vec::<Vec<u8>>::new();
     let (v6_tx,v6_input) = tokio::sync::mpsc::channel(128);
     let (v6_reply,mut v6_output) = tokio::sync::mpsc::channel(128);
-    let v6 = crate::ip_stack::run(v6_input,v6_reply,config.clone(),platform.clone(),mtu,true);
+    let v6 = crate::ip_stack::run(v6_input,v6_reply,config_rx,platform.clone(),mtu,true);
     tokio::pin!(v6);
     let mut sweep = Instant::now();
     loop {
@@ -432,6 +440,11 @@ async fn run_network(
                 }
             },
             Some(done)=tasks.join_next(), if !tasks.is_empty()=>{if let Ok(port)=done{nat.release(port);}}
+            changed=live.changed()=>match changed {
+                Ok(())=>{*config=live.borrow_and_update().clone();wg.reset();},
+                // Session 持有发送端，发送端没了说明正在停止
+                Err(_)=>return Ok(()),
+            },
         }
     }
 }
@@ -491,7 +504,7 @@ fn start(
         }
     }
     let has_mesh = cfg.proxies.iter().any(|proxy| proxy.tailscale.is_some());
-    let cfg = Arc::new(cfg);
+    let (config, live) = tokio::sync::watch::channel(Arc::new(cfg));
     let (generation, _) = tokio::sync::watch::channel(0);
     let live_handover = has_mesh.then(|| generation.clone());
     let p = Arc::new(Platform {
@@ -529,7 +542,7 @@ fn start(
             tokio::select! {
                 biased;
                 _ = rx => None,
-                result = run(tun, listener, nat, ip, mtu as usize, cfg, p.clone()) => Some(result),
+                result = run(tun, listener, nat, ip, mtu as usize, live, p.clone()) => Some(result),
             }
         });
         if let Some(result) = result {
@@ -549,7 +562,7 @@ fn start(
     *CURRENT.lock().unwrap() = Some(current_platform);
     update_network_label();
     crate::control::started();
-    Ok(Session { stop, worker, live_handover })
+    Ok(Session { config, stop, worker, live_handover })
 }
 #[no_mangle]
 pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_start(
@@ -582,6 +595,37 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_rebind(
         return 1;
     }
     0
+}
+/// 换配置而不重建隧道：已有连接不断，新连接按新配置分流。
+/// 新旧配置有一方含 Tailscale 时返回 false，由调用方关掉重建（组网身份要经 JNI 读取，WireGuard 状态在启动时建立）。
+fn reload(env: &mut JNIEnv, s: &Session, yaml: JByteArray) -> io::Result<bool> {
+    let mesh = |c: &Config| c.proxies.iter().any(|p| p.tailscale.is_some());
+    if s.worker.is_finished() || mesh(&s.config.borrow()) {
+        return Ok(false);
+    }
+    let cfg = Config::parse(&env.convert_byte_array(yaml).map_err(io::Error::other)?)?;
+    if mesh(&cfg) {
+        return Ok(false);
+    }
+    s.config.send_replace(Arc::new(cfg));
+    Ok(true)
+}
+#[no_mangle]
+pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_reload(
+    mut env: JNIEnv,
+    _: JClass,
+    handle: jlong,
+    yaml: JByteArray,
+) -> jboolean {
+    // RustTunnel serializes reload and close on the Java handle.
+    let Some(s) = (unsafe { (handle as *const Session).as_ref() }) else { return 0; };
+    match reload(&mut env, s, yaml) {
+        Ok(applied) => applied.into(),
+        Err(e) => {
+            let _ = env.throw_new("java/io/IOException", e.to_string());
+            0
+        }
+    }
 }
 #[no_mangle]
 pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_stop(

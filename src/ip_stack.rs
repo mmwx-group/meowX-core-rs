@@ -80,11 +80,13 @@ pub fn udp6_reply(src: SocketAddrV6, dst: SocketAddrV6, data: &[u8], mtu: usize)
 pub async fn run<N: Network>(
     mut input: mpsc::Receiver<Vec<u8>>,
     output: mpsc::Sender<Vec<u8>>,
-    cfg: Arc<Config>,
+    mut live: crate::config::Live,
     net: Arc<N>,
     mtu: usize,
     normalized: bool,
 ) -> io::Result<()> {
+    let mut cfg: Arc<Config> = live.borrow_and_update().clone();
+    let mut watching = true;
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .enable_tcp(true)
         .enable_udp(true)
@@ -187,6 +189,10 @@ pub async fn run<N: Network>(
                 },_=>{},
             },
             _=workers.join_next(),if !workers.is_empty()=>{},
+            changed=live.changed(),if watching=>match changed {
+                Ok(())=>cfg=live.borrow_and_update().clone(),
+                Err(_)=>watching=false,
+            },
         }
     }
 }
