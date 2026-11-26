@@ -318,6 +318,7 @@ async fn run(
         // transport have their original reset semantics. Mesh peers outlive them.
         crate::dns::network_changed(&config.borrow().clone());
         crate::xhttp::invalidate();
+        crate::carrier::invalidate_grpc();
         let listener = TcpListener::bind((local, 0)).await?;
         let nat = Nat::new(local, listener.local_addr()?.port());
         bindings = (listener, nat);
