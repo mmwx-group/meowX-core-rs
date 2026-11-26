@@ -363,6 +363,8 @@ impl Traffic {
     }
     pub fn outcome(&self,result:&io::Result<()>)->Option<bool>{
         if self.entry.counts.down.load(Relaxed)>0{return Some(true);}
+        // 本机 fd / 缓冲区 / 内存耗尽不是节点的问题，不算它失败
+        if result.as_ref().is_err_and(crate::socket::local_exhaustion){return None;}
         (result.is_err() || self.entry.counts.up.load(Relaxed)>0).then_some(false)
     }
     pub fn finish(&self, result: &io::Result<()>) {

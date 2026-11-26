@@ -73,6 +73,7 @@ pub(crate) fn install_panic_log() {
 }
 static START: AtomicU64 = AtomicU64::new(0);
 pub fn started() {
+    crate::event_log::running(true);
     crate::panel::running(true);
     let _ = START.compare_exchange(
         0,
@@ -90,6 +91,7 @@ pub fn stopped() {
     crate::xhttp::invalidate();
     crate::carrier::invalidate_grpc();
     crate::panel::running(false);
+    crate::event_log::running(false);
     START.store(0, Ordering::Relaxed);
 }
 pub fn config() -> Option<Arc<Config>> {

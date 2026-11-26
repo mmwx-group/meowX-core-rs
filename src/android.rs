@@ -382,8 +382,15 @@ async fn run_network(
     let v6 = crate::ip_stack::run(v6_input,v6_reply,config_rx,platform.clone(),mtu,true);
     tokio::pin!(v6);
     let mut sweep = Instant::now();
+    // accept 出错（多半是 fd 用尽）后歇一会儿再接：以前 IPv4 这边任何 accept 错误都让整个主循环退出、隧道重启，
+    // IPv6 这边不歇，持续出错时会空转。连续错到 ACCEPT_GIVE_UP 次才当监听坏了，交给 Java 重建
+    const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
+    const ACCEPT_GIVE_UP: u32 = 50;
+    let mut accept_pause: Option<tokio::time::Instant> = None;
+    let mut accept_errors = 0u32;
     loop {
         tokio::select! {
+            _=async{match accept_pause{Some(until)=>tokio::time::sleep_until(until).await,None=>std::future::pending().await}}=>{accept_pause=None;},
             ready=tun.readable()=>{
                 let mut guard=ready?;
                 let now=Instant::now();
@@ -454,8 +461,16 @@ async fn run_network(
             _=dns_tasks.join_next(),if !dns_tasks.is_empty()=>{},
             Some(packet)=wg_replies.recv()=>{write_packet(tun,&packet).await?;},
             Some(packet)=replies.recv()=>{write_packet(tun,&packet).await?;},
-            accepted=listener.accept()=>{
-                let (client,addr)=accepted?;
+            accepted=listener.accept(), if accept_pause.is_none()=>{
+                let (client,addr)=match accepted {
+                    Ok(pair)=>{accept_errors=0;pair},
+                    Err(err)=>{
+                        accept_errors+=1;
+                        if accept_errors>=ACCEPT_GIVE_UP {return Err(err)}
+                        accept_pause=Some(tokio::time::Instant::now()+ACCEPT_PAUSE);
+                        continue;
+                    }
+                };
                 if let SocketAddr::V4(remote)=addr{
                     if tasks.len()<crate::socket::flow_limit(){
                         if let Some(flow)=nat.accept(remote){
@@ -471,9 +486,9 @@ async fn run_network(
                     }
                 }
             },
-            accepted=async{match &listener6{Some(l)=>l.accept().await,None=>std::future::pending().await}}=>{
-                // IPv6 监听出错不拖垮整条隧道
-                let Ok((client,addr))=accepted else {continue};
+            accepted=async{match &listener6{Some(l)=>l.accept().await,None=>std::future::pending().await}}, if accept_pause.is_none()=>{
+                // IPv6 监听出错不拖垮整条隧道，歇一会儿再接
+                let Ok((client,addr))=accepted else {accept_pause=Some(tokio::time::Instant::now()+ACCEPT_PAUSE);continue};
                 if let (SocketAddr::V6(remote),Some(nat6))=(addr,nat6.as_mut()){
                     if tasks.len()<crate::socket::flow_limit(){
                         if let Some(flow)=nat6.accept(remote){
