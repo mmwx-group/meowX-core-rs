@@ -411,6 +411,12 @@ impl Groups {
         }
         for (name, url, status, ms) in results {
             self.record_delay(&name, &url, &status, ms);
+            // 把内核自己的健康检查结果也发给界面（同 mihomo）。以前只有节点集的健康检查会发，
+            // url-test / fallback 组测出来的延迟界面上看不到，没有节点集的订阅连上后节点页一片空白
+            crate::observe::push(
+                "delay",
+                serde_json::json!({"name":name,"url":url,"value":ms.map_or(-1, |v| v as i64)}),
+            );
         }
     }
     /// 把一次测速结果写给所有含这个节点、测试地址和期望状态码都相同的自动组：同一节点不必每个组各测一遍，
@@ -857,6 +863,9 @@ mod balance_tests {
     /// 全员都被判不可用时仍放行一个；一轮测速全失败视为本机断网，整轮作废
     #[test]
     fn dead_groups_still_pass_and_an_all_failed_round_is_discarded() {
+        // 下面要读内核事件队列，和别的读它的测试串行
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        crate::observe::events();
         let groups = Groups::new(&serde_json::json!({"proxy-groups":[
             {"name":"SMART","type":"smart","proxies":["A","B"]},
             {"name":"RR","type":"load-balance","strategy":"round-robin","proxies":["A","B"]},
@@ -877,6 +886,12 @@ mod balance_tests {
         // 全失败：保留上一轮的结果
         groups.record_round(probed(None, None));
         assert_eq!(ms("SMART")["A"], Some(40));
+        // 写入的那一轮也推给了界面（作废的那一轮不推）
+        let delays: Vec<_> = crate::observe::events().as_array().unwrap().iter()
+            .filter(|e| e["data"]["type"] == "delay" && e["data"]["data"]["url"] == url.as_str())
+            .map(|e| (e["data"]["data"]["name"].as_str().unwrap().to_owned(), e["data"]["data"]["value"].as_i64().unwrap()))
+            .collect();
+        assert_eq!(delays, vec![("A".to_owned(), 40), ("B".to_owned(), -1)]);
         // 只测了一个且失败：照常写入（不是「全网不通」的证据不足，但单个结果就是它自己的）
         groups.record_round(vec![("A".to_owned(), url.clone(), vec![], None)]);
         assert_eq!(ms("RR")["A"], None);
