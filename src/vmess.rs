@@ -132,6 +132,7 @@ pub async fn relay(
     chacha: bool,
     udp: Option<crate::datagram::Codec>,
 ) -> io::Result<()> {
+    let half_close = client.session();
     let mut random = [0; 45];
     SystemRandom::new()
         .fill(&mut random)
@@ -281,8 +282,7 @@ pub async fn relay(
         }
         crate::record_reader::download(rr, wa, dec, command == 2).await
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    crate::relay::join_half_closed(half_close, upload, download).await
 }
 
 impl crate::record_reader::Decode for Body {

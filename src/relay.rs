@@ -5,6 +5,46 @@ use crate::{
     transport::BoxStream,
 };
 
+/// 一个方向结束后，另一个方向连续这么久没有数据就结束整条连接（同 AnyTLS 那边和 Swift 内核的半关闭宽限）
+pub(crate) const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
+
+/// 两个方向各自转发到结束，任一方向出错立即返回。一个方向正常结束（半关闭）后，另一个方向只要连续
+/// HALF_CLOSE_IDLE 没有数据在走就结束；以前会无限期等下去——对端悄悄消失、Android 上又不开 keepalive 时，
+/// 连接和它占的 fd 永远收不回。有数据就续期，所以「发完请求就关写端」的长下载不受影响。
+/// 没有流量统计的内层连接（链式代理的前一跳）不加这个窗口，外层结束时它跟着结束。
+pub(crate) async fn join_half_closed(
+    session: Option<std::sync::Arc<crate::observe::Traffic>>,
+    up: impl std::future::Future<Output = io::Result<()>>,
+    down: impl std::future::Future<Output = io::Result<()>>,
+) -> io::Result<()> {
+    let Some(session) = session else {
+        tokio::try_join!(up, down)?;
+        return Ok(());
+    };
+    tokio::pin!(up, down);
+    let up_finished = tokio::select! {
+        result = &mut up => { result?; true }
+        result = &mut down => { result?; false }
+    };
+    let rest = async {
+        if up_finished { down.await } else { up.await }
+    };
+    tokio::pin!(rest);
+    let mut seen = session.transferred();
+    loop {
+        tokio::select! {
+            result = &mut rest => return result,
+            _ = tokio::time::sleep(HALF_CLOSE_IDLE) => {
+                let now = session.transferred();
+                if now == seen {
+                    return Ok(());
+                }
+                seen = now;
+            }
+        }
+    }
+}
+
 /// REJECT-DROP 把 TCP 连接挂多久再断。mihomo 是 12 × 默认 TCP 超时（5 秒）
 const DROP_HOLD: Duration = Duration::from_secs(60);
 
@@ -957,15 +997,16 @@ pub(crate) async fn growing_copy(
         }
         to.shutdown().await
     }
+    let session = client.session();
     let (from_app, to_app) = client.split();
     let (from_peer, to_peer) = tokio::io::split(remote);
-    tokio::try_join!(one_way(from_app, to_peer), one_way(from_peer, to_app))?;
-    Ok(())
+    join_half_closed(session, one_way(from_app, to_peer), one_way(from_peer, to_app)).await
 }
 
 // Most direct connections are short. Reserve a larger downstream buffer only
 // after enough data has passed to amortize it across a sustained transfer.
 async fn direct_copy(mut client: crate::observe::Metered, remote: BoxStream) -> io::Result<()> {
+    let session = client.session();
     use futures_util::FutureExt;
     let (from_app, mut to_app) = client.split();
     let (mut from_peer, mut to_peer) = tokio::io::split(remote);
@@ -1021,8 +1062,7 @@ async fn direct_copy(mut client: crate::observe::Metered, remote: BoxStream) -> 
         }
         to_app.shutdown().await
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    join_half_closed(session, upload, download).await
 }
 
 #[cfg(test)]

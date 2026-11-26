@@ -205,6 +205,7 @@ pub async fn relay(
     user: &str,
     password: &str,
 ) -> io::Result<()> {
+    let half_close = client.session();
     let key = session_key(user, password)?;
     let mut nonce = [0; 24];
     random(&mut nonce)?;
@@ -276,8 +277,7 @@ pub async fn relay(
             to_app.write_all(&payload).await?;
         }
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    crate::relay::join_half_closed(half_close, upload, download).await
 }
 
 #[cfg(test)]

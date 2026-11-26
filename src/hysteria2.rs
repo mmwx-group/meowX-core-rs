@@ -205,6 +205,7 @@ async fn relay_stream(
     mut wr: quinn::SendStream,
     mut rr: quinn::RecvStream,
 ) -> io::Result<()> {
+    let half_close = app.session();
     let (mut ra, mut wa) = app.split();
     let upload = async {
         // Transfer ownership to Quinn; the stream send window bounds queued bytes.
@@ -259,8 +260,7 @@ async fn relay_stream(
         }
         wa.shutdown().await
     };
-    tokio::try_join!(upload, download)?;
-    Ok(())
+    crate::relay::join_half_closed(half_close, upload, download).await
 }
 
 async fn discard_field(r: &mut quinn::RecvStream) -> io::Result<()> {

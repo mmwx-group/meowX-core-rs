@@ -107,4 +107,6 @@ strip = "symbols"
 rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
 
 [dev-dependencies]
+# 测试里用虚拟时钟（start_paused），不必真等超时
+tokio = { version = "1", features = ["test-util"] }
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "ring", "pem"] }

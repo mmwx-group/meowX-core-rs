@@ -361,6 +361,10 @@ impl Traffic {
     pub fn ready(&self) {
         self.stamp(&self.entry.transport_ms);
     }
+    /// 这条连接两个方向已经转发的字节数之和，用来判断「这段时间有没有数据在走」
+    pub fn transferred(&self) -> u64 {
+        self.entry.counts.up.load(Relaxed) + self.entry.counts.down.load(Relaxed)
+    }
     pub fn outcome(&self,result:&io::Result<()>)->Option<bool>{
         if self.entry.counts.down.load(Relaxed)>0{return Some(true);}
         // 本机 fd / 缓冲区 / 内存耗尽不是节点的问题，不算它失败

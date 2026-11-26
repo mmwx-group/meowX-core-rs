@@ -112,6 +112,7 @@ impl Method {
         dst: SocketAddrV4,
         hostname: Option<&str>,
     ) -> io::Result<()> {
+        let half_close = app.session();
         let mut salt = vec![0; self.alg.key_len()];
         let rng = SystemRandom::new();
         rng.fill(&mut salt)
@@ -185,8 +186,7 @@ impl Method {
             }
             read::download(rr, wa, dec, limit, classic_aes128).await
         };
-        tokio::try_join!(upload, download)?;
-        Ok(())
+        crate::relay::join_half_closed(half_close, upload, download).await
     }
 }
 fn epoch() -> io::Result<u64> {
