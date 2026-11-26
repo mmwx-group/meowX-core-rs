@@ -62,7 +62,7 @@ async fn empty_primary_wildcard_specificity_and_non_address_fallback() {
         ("one.qa.test", 1, backup),
         ("only-backup.test", 16, primary),
     ] {
-        let reply = lookup_answer(&cfg, &query(host, kind), &NoNet)
+        let reply = lookup_answer(&cfg, None, &query(host, kind), &NoNet)
             .await
             .unwrap();
         assert_eq!(reply.wire[7], 1);
@@ -108,7 +108,7 @@ async fn eager_fallback_starts_early_but_a_healthy_primary_wins() {
         let cfg = config(
             serde_json::json!({"nameserver":[addr],"fallback":[backup],"fallback-lazy-query":lazy,"fallback-filter":{"geoip":false}}),
         );
-        let a = lookup_answer(&cfg, &query("good.test", 1), &NoNet)
+        let a = lookup_answer(&cfg, None, &query("good.test", 1), &NoNet)
             .await
             .unwrap();
         assert_eq!(a.wire.last(), Some(&1));
@@ -137,7 +137,7 @@ async fn ipv6_only_upstream_name_is_resolved_over_configured_bootstrap() {
     let cfg = config(
         serde_json::json!({"default-nameserver":[bootstrap],"nameserver":[format!("udp://v6-resolver.test:{port}")]}),
     );
-    let a = lookup_answer(&cfg, &query("v6-query.test", 1), &NoNet)
+    let a = lookup_answer(&cfg, None, &query("v6-query.test", 1), &NoNet)
         .await
         .unwrap();
     assert_eq!(a.wire[3] & 15, 0);
@@ -178,7 +178,7 @@ async fn framed_pool_reuses_reconnects_and_clears_on_network_change() {
         if i == 3 {
             network_changed(&cfg);
         }
-        let a = lookup_answer(&cfg, &query(&format!("q{i}.pool.test"), 1), &NoNet)
+        let a = lookup_answer(&cfg, None, &query(&format!("q{i}.pool.test"), 1), &NoNet)
             .await
             .unwrap();
         assert_eq!(a.wire[3] & 15, 0);
@@ -212,7 +212,7 @@ async fn slow_live_stream_can_still_answer_after_a_failed_fresh_dial() {
     });
     let cfg = config(serde_json::json!({"nameserver":[format!("tcp://{addr}")]}));
     for name in ["first.test", "slow.test"] {
-        let a = lookup_answer(&cfg, &query(name, 1), &NoNet).await.unwrap();
+        let a = lookup_answer(&cfg, None, &query(name, 1), &NoNet).await.unwrap();
         assert_eq!(a.wire[3] & 15, 0);
     }
     peer.await.unwrap();

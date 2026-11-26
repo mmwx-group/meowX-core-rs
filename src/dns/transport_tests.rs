@@ -173,7 +173,7 @@ fn negative_cache_uses_soa_minimum_and_excludes_errors_and_referrals() {
             cache.put(&[], &q, &wire, q.len(), "qa");
             let result = cache.get(&[], &q);
             assert_eq!(result.is_some(), minimum != 0 && rcode != 2);
-            if let Some((b, _)) = result {
+            if let Some(Hit::Fresh(b, _)) = result {
                 assert_eq!(b[q.len() + 6..q.len() + 10], minimum.to_be_bytes())
             }
             let cache = Cache::default();
@@ -183,4 +183,36 @@ fn negative_cache_uses_soa_minimum_and_excludes_errors_and_referrals() {
             assert!(cache.get(&[], &q).is_none());
         }
     }
+}
+
+/// 过期的应答在一小时内仍可当旧值用（TTL 写成 1）并提示刷新；同一条 10 秒内只提示一次；超过一小时才丢
+#[test]
+fn expired_answers_are_served_stale_with_ttl_one_until_the_limit() {
+    let q = build_query("stale.example", 1).unwrap();
+    // 一条 A 记录，TTL 30
+    let mut wire = header_reply(&q, q.len(), 0);
+    wire[7] = 1;
+    wire.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 7]);
+    let cache = Cache::default();
+    cache.put(&[], &q, &wire, q.len(), "qa");
+    let ttl = |b: &[u8]| u32::from_be_bytes(b[q.len() + 6..q.len() + 10].try_into().unwrap());
+    let age = |by: Duration| {
+        let mut entries = cache.entries.lock().unwrap();
+        let entry = entries.values_mut().next().unwrap();
+        entry.stored = Instant::now() - by;
+        entry.refreshing = None;
+    };
+    assert!(matches!(cache.get(&[], &q), Some(Hit::Fresh(b, _)) if ttl(&b) == 30));
+    // 过期 10 秒：旧值，TTL 1，地址不变，第一次要求刷新、紧接着的查询不重复要求
+    age(Duration::from_secs(40));
+    let Some(Hit::Stale(b, source, due)) = cache.get(&[], &q) else { panic!("expected a stale answer") };
+    assert!(due && source == "qa" && ttl(&b) == 1);
+    assert_eq!(b[b.len() - 4..], [192, 0, 2, 7]);
+    assert!(matches!(cache.get(&[], &q), Some(Hit::Stale(_, _, false))));
+    // 新的应答写回后恢复正常
+    cache.put(&[], &q, &wire, q.len(), "qa");
+    assert!(matches!(cache.get(&[], &q), Some(Hit::Fresh(..))));
+    // 超过旧值期限：当作没有
+    age(Duration::from_secs(30) + STALE_MAX);
+    assert!(cache.get(&[], &q).is_none());
 }
