@@ -39,7 +39,9 @@ pub struct Provider {
     pub name: String,
     pub kind: Kind,
     default_ua: String,
-    cfg: V,
+    pub(crate) cfg: V,
+    pub(crate) activity: Arc<crate::providers_health::Activity>,
+    pub(crate) health: RwLock<BTreeMap<String,Option<u64>>>,
     path: Option<PathBuf>,
     root: PathBuf,
     loaded: RwLock<Option<Loaded>>,
@@ -111,6 +113,8 @@ pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
             kind,
             default_ua: default_ua.clone(),
             cfg: cfg.clone(),
+            activity: Default::default(),
+            health: Default::default(),
             root: home.to_owned(),
             path,
             loaded: Default::default(),
@@ -292,9 +296,10 @@ impl Provider {
         *last = Some(SystemTime::now());
         let result = self.download(route);
         if result.is_ok() {
-            self.failures.store(0, std::sync::atomic::Ordering::Relaxed);
+            if self.failures.swap(0, std::sync::atomic::Ordering::Relaxed)>0 {crate::event_log::record("提供器更新已恢复", &self.name);}
         } else {
-            self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            crate::failure_log::note(match self.kind {Kind::Proxy=>"节点提供器更新失败",Kind::Rule=>"规则提供器更新失败"});
+            if self.failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed)==0 {crate::event_log::record("提供器更新失败", &self.name);}
         }
         result
     }
@@ -430,11 +435,12 @@ impl Provider {
         String::from_utf8(ruleset::bounded(fs::File::open(p)?)?)
             .map_err(|_| invalid("binary provider content"))
     }
+    pub(crate) fn revision(&self)->String {self.loaded.read().unwrap().as_ref().map(|v|format!("{:?}-{:?}",v.digest,v.updated)).unwrap_or_default()}
     pub fn status(&self) -> V {
         let lock = self.loaded.read().unwrap();
         let v = lock.as_ref();
         let updated = time::OffsetDateTime::from(v.map_or(SystemTime::UNIX_EPOCH, |v| v.updated));
-        json!({"name":self.name,"type":if self.kind==Kind::Rule{"Rule"}else{"Proxy"},"count":v.map_or(0,|v|v.count),"vehicle-type":self.cfg["type"].as_str().unwrap_or("").to_uppercase(),"update-at":updated.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),"path":self.path,"proxies":v.and_then(|v|if let Contents::Proxy(n)=&v.data{Some(&n.usable)}else{None})})
+        json!({"name":self.name,"type":if self.kind==Kind::Rule{"Rule"}else{"Proxy"},"count":v.map_or(0,|v|v.count),"health":*self.health.read().unwrap(),"vehicle-type":self.cfg["type"].as_str().unwrap_or("").to_uppercase(),"update-at":updated.format(&time::format_description::well_known::Rfc3339).unwrap_or_default(),"path":self.path,"proxies":v.and_then(|v|if let Contents::Proxy(n)=&v.data{Some(&n.usable)}else{None})})
     }
 }
 
@@ -503,6 +509,9 @@ impl Catalog {
         changed.into_inner()
     }
     pub fn expand(&self, raw: &V) -> io::Result<(V, Vec<Proxy>)> {
+        self.expand_selected(raw, &raw["selected-map"])
+    }
+    pub fn expand_selected(&self, raw: &V, selected: &V) -> io::Result<(V, Vec<Proxy>)> {
         if !raw.is_object() {
             return Err(invalid("expected profile mapping"));
         }
@@ -530,6 +539,7 @@ impl Catalog {
         used.extend(names(&groups));
         let mut all = top;
         let mut by_provider = BTreeMap::new();
+        let mut activity = HashMap::new();
         for (pname, p) in &self.proxies {
             let mut members = vec![];
             let mut seen = HashSet::new();
@@ -555,6 +565,9 @@ impl Catalog {
                     seq += 1
                 }
                 node["name"] = json!(unique);
+                if p.cfg["health-check"]["enable"] == true && p.cfg["health-check"]["lazy"] != false {
+                    activity.insert(unique.clone(), p.activity.clone());
+                }
                 members.push(unique);
                 all.push(node)
             }
@@ -568,6 +581,7 @@ impl Catalog {
         let mut disabled = std::collections::BTreeSet::new();
         let mut parsed = Vec::new();
         let mut usable = Vec::new();
+        let mut warnings = crate::profile_fields::inspect(raw);
         let mut first_error = None;
         let types_by_name: HashMap<_, _> = all
             .iter()
@@ -578,15 +592,25 @@ impl Catalog {
             if !name.is_empty() && !registered.insert(name.clone()) {
                 return Err(invalid("reserved or duplicate proxy name"));
             }
+            if node.get("client-fingerprint").is_none() {
+                if let Some(profile)=doc["global-client-fingerprint"].as_str(){node["client-fingerprint"]=V::String(profile.into());}
+            }
             Proxy::normalize(&mut node);
             match Proxy::decode(&node, &roots) {
-                Ok(p) => {
+                Ok(mut p) => {
+                    p.provider_activity = activity.remove(&name);
                     parsed.push(p);
                     usable.push(node);
                 }
                 Err(err) => {
                     if !name.is_empty() {
                         disabled.insert(name.clone());
+                    }
+                    if warnings.len() < 128 {
+                        // Decoder failures can include user-supplied data. Only expose static reasons.
+                        let message = err.get_ref().and_then(|e|e.downcast_ref::<crate::config::Diagnostic>())
+                            .map(ToString::to_string).unwrap_or_else(||"节点字段、类型或参数不受支持".to_owned());
+                        warnings.push(json!({"code":"node-disabled","node":name,"message":message}));
                     }
                     first_error.get_or_insert_with(|| {
                         io::Error::new(
@@ -600,11 +624,9 @@ impl Catalog {
                 }
             }
         }
-        if parsed.is_empty() {
-            if let Some(error) = first_error {
-                return Err(error);
-            }
-        }
+        let mut keeps_disabled_pick = selected["GLOBAL"]
+            .as_str()
+            .is_some_and(|name| disabled.contains(name));
         let mut expanded = Vec::new();
         for mut group in groups {
             let g = group
@@ -649,9 +671,23 @@ impl Catalog {
                 }
             }
             let relay = g.get("type").and_then(V::as_str) == Some("relay");
+            // Only an explicitly pinned selector keeps a quarantined member. It
+            // already maps to REJECT and can recover when its provider refreshes.
+            let pinned = if g.get("type").and_then(V::as_str).unwrap_or("select") == "select" {
+                g.get("name")
+                    .and_then(V::as_str)
+                    .and_then(|name| selected[name].as_str())
+            } else {
+                None
+            };
             if let Some(members) = g.get_mut("proxies").and_then(V::as_array_mut) {
+                keeps_disabled_pick |=
+                    pinned.is_some_and(|n| disabled.contains(n) && members.iter().any(|m| m == n));
                 let before = members.len();
-                members.retain(|m| !m.as_str().is_some_and(|n| disabled.contains(n)));
+                members.retain(|m| {
+                    !m.as_str()
+                        .is_some_and(|n| disabled.contains(n) && Some(n) != pinned)
+                });
                 if before != members.len() && (relay || members.is_empty()) {
                     members.clear();
                     members.push(json!("REJECT"));
@@ -662,7 +698,65 @@ impl Catalog {
             }
             expanded.push(group)
         }
+        if parsed.is_empty() && !keeps_disabled_pick {
+            if let Some(error) = first_error {
+                return Err(error);
+            }
+        }
         doc["disabled-nodes"] = json!(disabled);
+        for (index, line) in doc["rules"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(V::as_str)
+            .enumerate()
+        {
+            if warnings.len() >= 128 {
+                break;
+            }
+            let Ok(fields) = crate::ruleset::fields(line) else {
+                continue;
+            };
+            if fields
+                .first()
+                .is_some_and(|s| s.eq_ignore_ascii_case("RULE-SET"))
+                && fields.get(1).is_some_and(|n| !self.rules.contains_key(*n))
+            {
+                warnings.push(json!({"code":"missing-rule-provider","node":format!("规则 {}",index+1),"message":"引用的 rule-provider 未定义，本条不会命中"}));
+            }
+        }
+        let dns = &doc["dns"];
+        let mut check_dns = |label: String, value: &V| {
+            let entries = value
+                .as_str()
+                .into_iter()
+                .chain(value.as_array().into_iter().flatten().filter_map(V::as_str));
+            if warnings.len() < 128 && entries.into_iter().any(|s| !crate::dns::supported(s)) {
+                warnings.push(json!({"code":"dns-transport","node":label,"message":"含不支持的 DNS 传输，请检查可用上游"}));
+            }
+        };
+        for key in [
+            "nameserver",
+            "fallback",
+            "proxy-server-nameserver",
+            "direct-nameserver",
+            "default-nameserver",
+        ] {
+            check_dns(format!("dns.{key}"), &dns[key]);
+        }
+        for (pattern, entries) in dns["nameserver-policy"].as_object().into_iter().flatten() {
+            check_dns(format!("dns.nameserver-policy · {pattern}"), entries);
+        }
+        for g in &expanded {
+            if g["type"] == "smart"
+                && (g["uselightgbm"] == true || g["collectdata"] == true)
+                && warnings.len() < 128
+            {
+                warnings.push(json!({"code":"smart-model","node":g["name"],"message":"当前使用探测延迟与实际连接反馈评分，模型推理与采集未启用"}));
+            }
+        }
+        doc["provider-members"] = json!(by_provider);
+        doc["profile-warnings"] = json!(warnings);
         doc["proxies"] = V::Array(usable);
         doc["proxy-groups"] = json!(expanded);
         Ok((doc, parsed))

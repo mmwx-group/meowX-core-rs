@@ -1,17 +1,28 @@
+mod akile;
 #[cfg(target_os = "android")]
 mod android;
-mod akile;
 mod anytls;
+mod bounded_map;
 mod carrier;
 mod cert;
 mod config;
 mod control;
 mod datagram;
+#[cfg(any(target_os = "linux", windows))]
+mod desktop;
+#[cfg(any(target_os = "linux", windows))]
+mod desktop_plan;
 mod direct_fetch;
-#[cfg(any(target_os="linux", windows))] mod desktop;
-#[cfg(any(target_os="linux", windows))] mod desktop_plan;
 mod dns;
+mod browser_tls;
+mod dns_trace;
+mod failure_log;
+mod event_log;
+mod profile_fields;
+mod quic_path;
+mod flow_context;
 mod heap;
+mod sniff;
 #[global_allocator]
 static ALLOCATOR: heap::Counting = heap::Counting;
 mod ech;
@@ -19,9 +30,12 @@ mod fake_ip;
 mod firewall;
 mod geodata;
 mod group_health;
+mod chain_health;
+mod smart_sites;
 mod http_carrier;
 mod hysteria2;
 mod ingress;
+mod icmp;
 mod ip_stack;
 mod inner_tls;
 mod ipv4_fragments;
@@ -41,9 +55,12 @@ mod provider_dns;
 mod provider_http;
 mod provider_nodes;
 mod providers;
+mod providers_health;
 mod reality;
 mod record;
+mod record_reader;
 mod record_tls;
+mod cooperative_read;
 mod relay;
 mod ruleset;
 mod shadowsocks;

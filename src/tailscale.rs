@@ -75,7 +75,17 @@ fn summarize(peer: &Value) -> Value {
     serde_json::json!({"id":peer["ID"],"name":name,"dnsName":dns,"addresses":ips,"online":peer["Online"],"lastSeen":peer["LastSeen"]})
 }
 
+#[derive(Clone)]
+pub(crate) struct Underlay(std::sync::Weak<Config>, usize);
+impl Underlay {
+    pub fn selected(&self) -> io::Result<(Arc<Config>,crate::config::Target)> {
+        let cfg = self.0.upgrade().ok_or(invalid("mesh configuration expired"))?;
+        let target = cfg.packet_parent(&cfg.proxies[self.1])?;
+        Ok((cfg,target))
+    }
+}
 pub struct Node {
+    underlay: std::sync::OnceLock<Underlay>,
     pub(crate) network_handover: bool,
     pub directory: crate::mesh_dns::Directory,
     authority: Authority,
@@ -147,6 +157,7 @@ impl Node {
         }
         let storage_id = format!("{}://{}\n{}", uri.scheme_str().unwrap(), authority, storage);
         Ok(Self {
+            underlay: Default::default(),
             network_handover: false,
             directory: Default::default(),
             storage_id,
@@ -251,6 +262,7 @@ impl Node {
     }
     async fn connect(
         roots: &[String],
+        underlay: Option<&Underlay>,
         net: &impl Network,
         auth: &Authority,
         ip: Option<IpAddr>,
@@ -258,6 +270,19 @@ impl Node {
     ) -> io::Result<BoxStream> {
         let port = auth.port_u16().unwrap_or(if secure { 443 } else { 80 });
         let host = auth.host().trim_start_matches('[').trim_end_matches(']');
+        if let Some(via) = underlay {
+            let (cfg,target) = via.selected()?;
+            if !matches!(target,crate::config::Target::Direct) {
+                let mut endpoint = url::Url::parse("http://localhost/").map_err(io::Error::other)?;
+                match ip {
+                    Some(addr) => endpoint.set_ip_host(addr).map_err(|_|invalid("invalid mesh address"))?,
+                    None => endpoint.set_host(Some(auth.host())).map_err(io::Error::other)?,
+                }
+                endpoint.set_port(Some(port)).map_err(|_|invalid("invalid mesh port"))?;
+                let raw = crate::provider_http::socket(cfg,target,&endpoint).await?;
+                return if secure { Tls::new(host.into(),roots,&["http/1.1".into()])?.connect(raw).await } else { Ok(raw) };
+            }
+        }
         let ips = match ip.or_else(|| host.parse().ok()) {
             Some(v) => vec![v],
             None => {
@@ -314,7 +339,7 @@ impl Node {
     }
     async fn open(&self, net: &impl Network) -> io::Result<Session> {
         let mut stream =
-            Self::connect(&self.roots, net, &self.authority, None, self.secure).await?;
+            Self::connect(&self.roots, self.underlay.get(),net, &self.authority, None, self.secure).await?;
         stream
             .write_all(
                 format!(
@@ -339,7 +364,7 @@ impl Node {
         let json: Value = serde_json::from_slice(&reply[off + 4..])
             .map_err(|_| invalid("invalid control key document"))?;
         let key = key(&json["publicKey"], "mkey:")?;
-        let raw = Self::connect(&self.roots, net, &self.authority, None, self.secure).await?;
+        let raw = Self::connect(&self.roots, self.underlay.get(),net, &self.authority, None, self.secure).await?;
         Session::connect(raw, self.authority.clone(), &self.identity.machine, key).await
     }
 }
@@ -466,7 +491,15 @@ fn routes(node: &Node, map: &Value) -> Vec<Route> {
                             .parse::<Ipv4Addr>()
                             .is_ok_and(|v| v.is_loopback()))
             })
-            .min_by_key(|a| (private_lan(a.ip()) || a.ip().is_loopback(), a.is_ipv6()));
+            .min_by_key(|a| {
+                // An OS tunnel can advertise a documentation prefix alongside real
+                // LAN candidates. Keep it available for labs, but try routable addresses first.
+                let documentation = match a.ip() {
+                    IpAddr::V4(v) => v.is_documentation(),
+                    IpAddr::V6(v) => v.segments()[..2] == [0x2001, 0xdb8],
+                };
+                (documentation, private_lan(a.ip()) || a.ip().is_loopback(), a.is_ipv6())
+            });
         let disco = key(&p["DiscoKey"], "discokey:").ok();
         let allowed = if p["AllowedIPs"].is_null() {
             &p["Addresses"]
@@ -787,6 +820,7 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         let incoming = self.incoming.clone();
         let network = self.network.clone();
         let roots = self.node.roots.clone();
+        let underlay = self.node.underlay.get().cloned();
         let key = self.node.identity.node.clone();
         let prepared = if self
             .warm
@@ -821,7 +855,7 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
                 for (authority, ip) in &endpoints {
                     let open = async {
                         let socket =
-                            Node::connect(&roots, network.as_ref(), authority, *ip, true).await?;
+                            Node::connect(&roots,underlay.as_ref(), network.as_ref(), authority, *ip, true).await?;
                         Relay::connect(socket, authority, &key).await
                     };
                     let result = tokio::select! {
@@ -897,7 +931,7 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
                 Some(path)
             }
             _ => match endpoint {
-                Some(addr) => wireguard::DirectPath::new(self.network.as_ref(), addr, disco)
+                Some(addr) => wireguard::DirectPath::new(self.network.as_ref(),self.node.underlay.get(), addr, disco)
                     .await
                     .ok(),
                 None => None,
@@ -1289,7 +1323,7 @@ async fn prepare_handover<N: Network>(
                 let Ok(disco) = meow_ts_control::disco::Disco::new(&node.identity, hint.key) else {
                     continue;
                 };
-                if let Ok(mut path) = wireguard::DirectPath::new(net, hint.endpoint, Some(disco)).await {
+                if let Ok(mut path) = wireguard::DirectPath::new(net,node.underlay.get(), hint.endpoint, Some(disco)).await {
                     if path.probe().await.is_ok() {
                         let mut needs_discovery = true;
                         if let Some(worker) = hint.worker.upgrade() {
@@ -1309,6 +1343,7 @@ async fn prepare_handover<N: Network>(
                 let address = endpoint.clone();
                 let network = net.clone();
                 let roots = node.roots.clone();
+                let underlay = node.underlay.get().cloned();
                 let key = node.identity.node.clone();
                 let live = plan.live;
                 let peers: Vec<_> = direct.iter().filter(|(hint, _, _)| {
@@ -1319,7 +1354,7 @@ async fn prepare_handover<N: Network>(
                 }).collect();
                 let mut task = JoinSet::new();
                 task.spawn(async move {
-                    let raw = Node::connect(&roots, &network, &address.0, address.1, true).await?;
+                    let raw = Node::connect(&roots,underlay.as_ref(), &network, &address.0, address.1, true).await?;
                     let greeting = Greeting::read(raw, &address.0).await?;
                     let permitted = || live.as_ref().is_some_and(|lease| lease.has_changed().is_ok());
                     if permitted() && peers.iter().any(|(h, _, _)| h.until > now()) {
@@ -1404,6 +1439,9 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
     let Some(node) = cfg.proxies[index].tailscale.as_ref() else {
         return;
     };
+    if cfg.proxies[index].dialer.is_some() {
+        node.underlay.get_or_init(|| Underlay(Arc::downgrade(&cfg),index));
+    }
     let mut delay = 1;
     let mut resume = node.network_handover && region_hint(node) != 0;
     let mut changes = net.network_changes();

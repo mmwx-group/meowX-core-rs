@@ -23,6 +23,7 @@ struct Interfaces {
     v6: u32,
     tun: u32,
     generation: u64,
+    #[cfg(windows)] strict_dns:bool,
 }
 static ACTIVE: Mutex<Option<Interfaces>> = Mutex::new(None);
 #[cfg(target_os = "linux")]
@@ -72,8 +73,11 @@ fn indexes() -> io::Result<Interfaces> {
         v6: values.get(1).copied().unwrap_or(0),
         tun: 0,
         generation: 0,
+        strict_dns:false,
     })
 }
+#[cfg(windows)]
+pub fn strict_dns()->bool {ACTIVE.lock().unwrap().is_some_and(|i|i.strict_dns)}
 #[cfg(target_os = "linux")]
 fn bind_interface(fd: Handle, if4: u32, if6: u32) -> io::Result<()> {
     let mut family = 0i32;
@@ -159,6 +163,16 @@ type BrokerExit = std::sync::mpsc::Receiver<()>;
 fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExit)> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut idx = indexes()?;
+    #[cfg(windows)]
+    if plan.strict_route{
+        let script=format!("$ErrorActionPreference='Stop'; Get-DnsClientServerAddress | Where-Object {{ $_.InterfaceIndex -in @({},{}) }} | ForEach-Object {{ $_.ServerAddresses }}",idx.v4,idx.v6);
+        let r=hidden(&mut Command::new("powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",&script]).output()?;
+        if !r.status.success(){return Err(invalid("无法读取物理网卡 DNS"));}
+        let servers=String::from_utf8_lossy(&r.stdout).split_whitespace().filter_map(|s|s.parse::<std::net::IpAddr>().ok())
+            .filter(|ip|!ip.is_unspecified() && *ip!=std::net::IpAddr::V4(*crate::config::Config::DNS_ADDRESS.ip())).map(|ip|ip.to_string()).collect::<Vec<_>>().join(",");
+        crate::dns::set_servers(&servers);
+        idx.strict_dns=true;
+    }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port().to_string();
@@ -270,7 +284,9 @@ pub struct Session {
 }
 impl Drop for Session {
     fn drop(&mut self) {
+        #[cfg(windows)] if self.plan.strict_route{crate::dns::set_servers("");}
         *ACTIVE.lock().unwrap() = None;
+        crate::observe::ledger::network(String::new());
         let _ = self.close.shutdown(std::net::Shutdown::Both);
         self.task.abort();
         let _ = self.exited.recv_timeout(Duration::from_secs(6));
@@ -305,6 +321,7 @@ pub fn configure(
     let (tx, rx) = watch::channel(cfg.clone());
     let mtu = usize::from(plan.mtu);
     *ACTIVE.lock().unwrap() = Some(index);
+    crate::observe::ledger::network(format!("网卡 {}",index.v4));
     let task = rt.spawn(async move {
         if let Err(e) = run(conn, rx, mtu).await {
             crate::observe::log("error", &format!("虚拟网卡已停止：{e}"));
@@ -354,7 +371,7 @@ async fn run(
             let cfg = updates.borrow_and_update().clone();
             let net = Arc::new(SystemNet);
             let (queue, input) = mpsc::channel(128);
-            let stack = crate::ip_stack::run(input, tx.clone(), cfg.clone(), net.clone(), mtu);
+            let stack = crate::ip_stack::run(input, tx.clone(), cfg.clone(), net.clone(), mtu,false);
             tokio::pin!(stack);
             let (mut wg, mut replies) = crate::wireguard::Hub::new();
             for (index, node) in cfg.proxies.iter().enumerate() {

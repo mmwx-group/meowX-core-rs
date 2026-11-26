@@ -33,23 +33,31 @@ impl Network for SystemNet {
         #[cfg(not(any(target_os="linux",windows)))] {let _=fd; Ok(())}
     }
     async fn resolve6(&self,host:&str)->io::Result<Vec<std::net::Ipv6Addr>>{
+        let config=crate::control::config();
+        if let Some(ips)=config.as_ref().and_then(|cfg|cfg.hosts.get(host)) {return Ok(ips.iter().filter_map(|ip|if let std::net::IpAddr::V6(v)=ip {Some(*v)}else{None}).collect());}
+        let host=config.as_ref().and_then(|cfg|cfg.hosts.alias(host)).unwrap_or(host);
         #[cfg(target_os="android")]
         if let Some(p)=crate::android::underlying(){return p.resolve6(host).await;}
-        Ok(tokio::net::lookup_host((host,0)).await?.filter_map(|s|match s.ip(){std::net::IpAddr::V6(v)=>Some(v),_=>None}).collect())
+        #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,true,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V6(v)=ip{Some(v)}else{None}).collect());}
+        let addresses=tokio::net::lookup_host((host,0)).await?;
+        Ok(addresses.filter_map(|s|match s.ip(){std::net::IpAddr::V6(v)=>Some(v),_=>None}).collect())
     }
     async fn resolve(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
         if let Ok(ip) = host.parse() {
             return Ok(vec![ip]);
         }
-        if let Some(ips) = crate::control::config().and_then(|cfg| cfg.hosts.ipv4(host)) {
+        let config=crate::control::config();
+        let host=config.as_ref().and_then(|cfg|cfg.hosts.alias(host)).unwrap_or(host);
+        if let Some(ips) = config.as_ref().and_then(|cfg| cfg.hosts.ipv4(host)) {
             return Ok(ips);
         }
         #[cfg(target_os = "android")]
         if let Some(p) = crate::android::underlying() {
             return p.resolve(host).await;
         }
-        Ok(tokio::net::lookup_host((host, 0))
-            .await?
+        #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,false,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V4(v)=ip{Some(v)}else{None}).collect());}
+        let addresses = tokio::net::lookup_host((host, 0)).await?;
+        Ok(addresses
             .filter_map(|s| match s {
                 SocketAddr::V4(s) => Some(*s.ip()),
                 _ => None,
@@ -69,11 +77,44 @@ pub async fn dial(addr: SocketAddrV4) -> io::Result<TcpStream> {
     SystemNet.protect(crate::socket::handle(&s))?;
     s.connect(addr.into()).await
 }
+#[derive(Debug,PartialEq,Eq)]
 pub struct Policy {
-    pub auth: Vec<String>,
-    pub allow_local: bool,
+    auth: Vec<String>,
+    allowed: Option<Vec<ipnet::IpNet>>,
+    denied: Vec<ipnet::IpNet>,
+    skip_auth: Vec<ipnet::IpNet>,
+}
+impl Policy {
+    pub fn parse(raw:&serde_json::Value)->io::Result<Self>{
+        let strings=|key:&str|->io::Result<Option<Vec<&str>>>{
+            let Some(val)=raw.get(key).filter(|v|!v.is_null()) else{return Ok(None);};
+            let list=val.as_array().ok_or_else(||io::Error::other(format!("{key} 应为列表")))?;
+            Ok(Some(list.iter().map(|v|v.as_str().ok_or_else(||io::Error::other(format!("{key} 含无效条目")))).collect::<io::Result<_>>()?))
+        };
+        let nets=|key:&str|->io::Result<Option<Vec<ipnet::IpNet>>>{
+            strings(key)?.map(|items|items.into_iter().map(|s|s.parse().or_else(|_|s.parse::<std::net::IpAddr>().map(Into::into)).map_err(|_|io::Error::other(format!("{key} 含无效网段")))).collect()).transpose()
+        };
+        let auth = strings("authentication")?.unwrap_or_default().into_iter().map(|v|{
+            if v.contains(':') {Ok(v.to_owned())} else {Err(invalid("invalid proxy authentication"))}
+        }).collect::<io::Result<_>>()?;
+        Ok(Self {auth,allowed:nets("lan-allowed-ips")?,denied:nets("lan-disallowed-ips")?.unwrap_or_default(),skip_auth:nets("skip-auth-prefixes")?.unwrap_or_default()})
+    }
+    fn admitted(&self,ip:std::net::IpAddr)->bool {
+        self.allowed.as_ref().is_none_or(|nets|nets.iter().any(|n|n.contains(&ip))) && !self.denied.iter().any(|n|n.contains(&ip))
+    }
+}
+fn canonical(src:SocketAddr)->SocketAddr {
+    if let SocketAddr::V6(v)=src {if let Some(ip)=v.ip().to_ipv4_mapped(){return SocketAddrV4::new(ip,v.port()).into();}}
+    src
+}
+fn transport_v4(src:SocketAddr)->SocketAddrV4 {
+    match src {SocketAddr::V4(v)=>v, SocketAddr::V6(v)=>SocketAddrV4::new(Ipv4Addr::UNSPECIFIED,v.port())}
+}
+fn transport_v6(src:SocketAddr)->std::net::SocketAddrV6 {
+    match src {SocketAddr::V4(v)=>std::net::SocketAddrV6::new(v.ip().to_ipv6_mapped(),v.port(),0,0),SocketAddr::V6(v)=>v}
 }
 struct Request {
+    user: String,
     host: String,
     port: u16,
     early: Vec<u8>,
@@ -91,6 +132,7 @@ async fn socks(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
         return Err(invalid("SOCKS authentication required"));
     }
     s.write_all(&[5, method]).await?;
+    let mut user = String::new();
     if method == 2 {
         if s.read_u8().await? != 1 {
             return Err(invalid("bad SOCKS authentication"));
@@ -101,6 +143,7 @@ async fn socks(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
         let n = s.read_u8().await?;
         let mut p = vec![0; n as usize];
         s.read_exact(&mut p).await?;
+        user = String::from_utf8_lossy(&u).into_owned();
         let mut credential = u;
         credential.push(b':');
         credential.extend(p);
@@ -132,6 +175,7 @@ async fn socks(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
         port: s.read_u16().await?,
         early: vec![],
         socks: true,
+        user,
         http: None,
         connect: h[1] == 1,
     })
@@ -166,24 +210,24 @@ async fn request(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
     if !matches!(version, "HTTP/1.0" | "HTTP/1.1") {
         return Err(invalid("invalid HTTP version"));
     }
-    let mut creds = false;
+    let mut user = None;
     let mut forwarded = String::new();
     for h in lines {
         let (k, v) = h.split_once(':').ok_or(invalid("invalid HTTP header"))?;
         if k.eq_ignore_ascii_case("Proxy-Authorization") {
             if let Some((scheme, token)) = v.trim().split_once(' ') {
-                creds = scheme.eq_ignore_ascii_case("basic")
-                    && STANDARD
-                        .decode(token)
-                        .ok()
-                        .is_some_and(|b| auth.iter().any(|a| a.as_bytes() == b));
+                if scheme.eq_ignore_ascii_case("basic") {
+                    user = STANDARD.decode(token).ok()
+                        .and_then(|bytes| auth.iter().find(|entry| entry.as_bytes() == bytes))
+                        .and_then(|entry| entry.split_once(':')).map(|(name,_)| name.to_owned());
+                }
             }
         } else if !k.eq_ignore_ascii_case("Proxy-Connection") {
             forwarded.push_str(h);
             forwarded.push_str("\r\n");
         }
     }
-    if !auth.is_empty() && !creds {
+    if !auth.is_empty() && user.is_none() {
         s.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"MeowX\"\r\nConnection: close\r\n\r\n").await?;
         return Err(invalid("HTTP proxy authentication required"));
     }
@@ -214,6 +258,7 @@ async fn request(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
         port,
         early,
         socks: false,
+        user: user.unwrap_or_default(),
         http: (!connect).then(|| {
             (
                 forwarded
@@ -230,34 +275,35 @@ async fn request(s: &mut TcpStream, auth: &[String]) -> io::Result<Request> {
 }
 async fn udp_associate(
     mut control: TcpStream,
-    client: SocketAddrV4,
+    client: SocketAddr,
     req: &Request,
 ) -> io::Result<()> {
     use tokio::net::UdpSocket;
-    let requested = req.host.parse::<Ipv4Addr>().ok();
-    if requested.is_some_and(|ip| !ip.is_unspecified() && ip != *client.ip()) || requested.is_none()
+    let requested = req.host.parse::<std::net::IpAddr>().ok().map(|ip|ip.to_canonical());
+    if requested.is_some_and(|ip| !ip.is_unspecified() && ip != client.ip()) || requested.is_none()
     {
         control.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
         return Err(invalid("SOCKS UDP client address mismatch"));
     }
-    let std::net::SocketAddr::V4(local) = control.local_addr()? else {
-        return Err(invalid("expected IPv4 mixed listener"));
-    };
-    let socket = UdpSocket::bind(SocketAddrV4::new(*local.ip(), 0)).await?;
-    let mut ready = vec![5, 0, 0, 1];
-    ready.extend(local.ip().octets());
+    let local=canonical(control.local_addr()?);
+    let socket=UdpSocket::bind(SocketAddr::new(local.ip(),0)).await?;
+    let mut ready=vec![5,0,0];
+    match local.ip() {
+        std::net::IpAddr::V4(ip)=>{ready.push(1);ready.extend(ip.octets());}
+        std::net::IpAddr::V6(ip)=>{ready.push(4);ready.extend(ip.octets());}
+    }
     ready.extend(socket.local_addr()?.port().to_be_bytes());
     control.write_all(&ready).await?;
     let (mut hub, mut returned) = crate::udp::Hub::socks();
     let mut buffer = vec![0; 65535];
     let mut byte = [0; 1];
-    let mut peer = (req.port != 0).then_some(SocketAddrV4::new(*client.ip(), req.port));
+    let mut peer = (req.port != 0).then_some(SocketAddr::new(client.ip(), req.port));
     let net = Arc::new(SystemNet);
     loop {
         tokio::select! {
             closed=control.read(&mut byte)=>{closed?;return Ok(())},
             packet=socket.recv_from(&mut buffer)=>{
-                let(n,std::net::SocketAddr::V4(addr))=packet? else{continue};
+                let(n,addr)=packet?;let addr=canonical(addr);
                 if addr.ip()!=client.ip() || peer.is_some_and(|p|p!=addr){continue}
                 if n<7 || buffer[..3]!=[0,0,0]{continue}
                 let Some(cfg)=crate::control::config() else{continue};
@@ -266,7 +312,7 @@ async fn udp_associate(
                     let port=u16::from_be_bytes([buffer[20],buffer[21]]);
                     if port==0 || ip.is_unspecified() || ip.is_multicast() || !cfg.ipv6{continue}
                     peer=Some(addr);
-                    let src=std::net::SocketAddrV6::new(addr.ip().to_ipv6_mapped(),addr.port(),0,0);
+                    let src=transport_v6(addr);
                     hub.send_v6(src,std::net::SocketAddrV6::new(ip,port,0,0),&buffer[22..n],&cfg,net.clone(),65535);
                     continue;
                 }
@@ -285,23 +331,36 @@ async fn udp_associate(
                 let port=u16::from_be_bytes([buffer[offset],buffer[offset+1]]);
                 if port==0 || ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast(){continue}
                 peer=Some(addr);
-                hub.send_named(Flow{src:addr,dst:SocketAddrV4::new(ip,port)},&buffer[offset+2..n],&cfg,net.clone(),host);
+                hub.send_named(Flow{src:transport_v4(addr),dst:SocketAddrV4::new(ip,port)},&buffer[offset+2..n],&cfg,net.clone(),host);
             },
             Some(frame)=returned.recv()=>{if let Some(addr)=peer{socket.send_to(&frame,addr).await?;}},
         }
     }
 }
-async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) -> io::Result<()> {
-    let auth = if src.ip().is_loopback() && policy.allow_local {
+async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> io::Result<()> {
+    let auth = if policy.skip_auth.iter().any(|n|n.contains(&src.ip())) {
         &[][..]
     } else {
         &policy.auth
     };
     let req = timeout(Duration::from_secs(10), request(&mut client, auth)).await??;
+    let local = client.local_addr()?;
+    let mut facts = crate::flow_context::Facts::new(
+        src.into(),
+        local,
+        false,
+        if req.socks { "Socks5" } else { "HTTP" },
+    );
+    facts.port = local.port();
+    facts.user.clone_from(&req.user);
+    facts.scope(serve_request(client, src, req)).await
+}
+async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) -> io::Result<()> {
     let cfg = crate::control::config().ok_or(invalid("no active profile"))?;
     if req.socks && !req.connect {
-        return udp_associate(client, src, &req).await;
+        return udp_associate(client, peer, &req).await;
     }
+    let src=transport_v4(peer);
     let v6=req.host.parse::<std::net::Ipv6Addr>().ok();
     let literal = req.host.parse::<Ipv4Addr>().ok();
     if literal.is_none() && !crate::config::valid_server(&req.host) {
@@ -313,7 +372,7 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
         .as_ref()
         .map(|(ua, url)| (ua.as_str(), url.as_str()));
     let select = |dst, available| {
-        cfg.select_http(
+        cfg.decide_http(
             src,
             dst,
             false,
@@ -323,22 +382,25 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
             available,
         )
     };
-    let mut target = select(dst, literal.is_some());
-    let remote_name = |t| matches!(t, Some(Target::Proxy(i)) if matches!(cfg.proxies[i].kind, crate::config::Kind::Http | crate::config::Kind::Socks5 | crate::config::Kind::Ssh));
+    let mut target = v6
+        .is_none()
+        .then(|| select(dst, literal.is_some()))
+        .flatten();
+    let remote_name = |t: &Option<crate::config::Decision>| matches!(t.as_ref().map(|r|r.target), Some(Target::Proxy(i)) if matches!(cfg.proxies[i].kind, crate::config::Kind::Http | crate::config::Kind::Socks5 | crate::config::Kind::Ssh));
     if literal.is_none() && v6.is_none()
-        && !matches!(target, Some(Target::Reject))
-        && (!remote_name(target) || cfg.hosts.get(&req.host).is_some())
+        && !matches!(target.as_ref().map(|r|r.target), Some(Target::Reject))
+        && (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
     {
         match timeout(Duration::from_secs(8), endpoint(&req.host, req.port)).await {
             Ok(Ok(real)) => {
                 dst = real;
-                target = select(dst, true);
+                if target.is_none() { target = select(dst, true); }
             }
             _ => {
                 // Failed DNS is not an address. Skip individual IP rules, preserving domain rules.
-                target = cfg.select_unresolved(src, dst, &req.host, http);
-                if (!remote_name(target) || cfg.hosts.get(&req.host).is_some())
-                    && !matches!(target, Some(Target::Reject))
+                if target.is_none() { target = cfg.decide_unresolved(src, dst, &req.host, http); }
+                if (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
+                    && !matches!(target.as_ref().map(|r|r.target), Some(Target::Reject))
                 {
                     if req.socks {
                         client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -352,11 +414,12 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
             }
         }
     }
-    let target = if let Some(ip)=v6 {
-        let local=std::net::SocketAddrV6::new(src.ip().to_ipv6_mapped(),src.port(),0,0);
+    let decision = if let Some(ip)=v6 {
+        let local=transport_v6(peer);
         let remote=std::net::SocketAddrV6::new(ip,req.port,0,0);
-        if cfg.ipv6 {cfg.select_v6(local,remote,false,&req.host)}else{Target::Reject}
+        if cfg.ipv6 {cfg.decide_v6(local,remote,false,&req.host)}else{Target::Reject.into()}
     } else {target.ok_or(invalid("unresolved route target"))?};
+    let target = decision.target;
     if matches!(target, Target::Reject) {
         if req.socks {
             client.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
@@ -373,7 +436,7 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
             let flow = Flow { src, dst };
             let inbound = if req.socks { "Socks5" } else { "HTTP" };
             let (mut client, mut stop) = crate::observe::Metered::new(
-                client, flow, &cfg, target, inbound, &req.host, req.early,
+                client, flow, &cfg, decision, inbound, &req.host, req.early,
             );
             let connect = crate::relay::connect_mesh(&cfg, index, &SystemNet, flow, Some(&req.host));
             let accepted = async {
@@ -407,7 +470,7 @@ async fn serve(mut client: TcpStream, src: SocketAddrV4, policy: Arc<Policy>) ->
         Flow { src, dst },
         &cfg,
         &SystemNet,
-        target,
+        decision,
         if req.socks { "Socks5" } else { "HTTP" },
         &req.host,
         true,
@@ -421,9 +484,11 @@ pub async fn listen(listener: TcpListener, policy: tokio::sync::watch::Receiver<
     loop {
         tokio::select! {
             result=listener.accept()=>{
-                let Ok((client,SocketAddr::V4(src)))=result else {break};
+                let Ok((client,src))=result else {break};
+                let src=canonical(src);
                 if jobs.len()>=192 {continue;}
                 let policy=policy.borrow().clone();
+                if !policy.admitted(src.ip()) {continue;}
                 jobs.spawn(serve(client,src,policy));
             }
             _=jobs.join_next(),if !jobs.is_empty()=>{}
@@ -450,6 +515,9 @@ impl DelayMode {
 
 pub async fn measure(cfg: Arc<Config>, target: Target, address: &str, mode: DelayMode,
                      expected: Option<&[(u16, u16)]>, budget: Duration) -> io::Result<u64> {
+    measure_path(cfg,target,address,mode,expected,budget,None).await
+}
+pub(crate) async fn measure_path(cfg:Arc<Config>,target:Target,address:&str,mode:DelayMode,expected:Option<&[(u16,u16)]>,budget:Duration,probe:Option<crate::chain_health::Probe>)->io::Result<u64>{
     use crate::speed_http::{Client, Payload, Route};
     use tokio::time::{Instant, timeout_at};
     let url = url::Url::parse(address).map_err(|_| invalid("invalid test URL"))?;
@@ -466,7 +534,7 @@ pub async fn measure(cfg: Arc<Config>, target: Target, address: &str, mode: Dela
         timeout_at(deadline,crate::relay::dial_host(&cfg,&SystemNet,host,port)).await??;
         return Ok(elapsed(start));
     }
-    let mut client = timeout_at(deadline, Client::open(&Route { cfg, target }, &url)).await??;
+    let mut client = timeout_at(deadline, Client::open_path(&Route { cfg, target }, &url,probe)).await??;
     let headers = http::HeaderMap::new();
     let first = timeout_at(deadline, client.send(&url, http::Method::HEAD, &headers, Payload::Data(bytes::Bytes::new()))).await??;
     let mut code = first.status().as_u16();

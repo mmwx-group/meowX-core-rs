@@ -11,6 +11,8 @@ pub const LOCAL6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Plan {
+    #[serde(default)]
+    pub strict_route: bool,
     pub mtu: u16,
     pub ipv6: bool,
     pub routes: Vec<IpNet>,
@@ -60,7 +62,14 @@ impl Plan {
             }
             routes = IpNet::aggregate(&routes);
         }
+        let strict_route = tun["strict-route"] == true && tun["auto-route"] != false;
+        #[cfg(windows)]
+        if strict_route {
+            let dns = IpAddr::V4(Ipv4Addr::new(192,0,0,53));
+            if !routes.iter().any(|n|n.contains(&dns)) {routes.push(IpNet::from(dns));}
+        }
         Ok(Self {
+            strict_route,
             mtu: tun["mtu"].as_u64().unwrap_or(1500).clamp(1280, 65535) as u16,
             ipv6,
             routes,

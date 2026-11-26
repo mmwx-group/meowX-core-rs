@@ -25,6 +25,13 @@ pub enum Test {
     NoResolve(Box<Test>),
     Always,
     Never,
+    Owner(Regex, bool),
+    Uid(Vec<(u32, u32)>),
+    Dscp(u8),
+    Inbound(String, String),
+    InPort(u16),
+    SrcAsn(u32),
+    SrcGeo(String, Arc<maxminddb::Reader<Vec<u8>>>),
     Exact(String),
     Suffix(String),
     Contains(String),
@@ -178,7 +185,19 @@ impl Test {
             ),
             "USER-AGENT" => Self::UserAgent(expression(&glob(val))?),
             "URL-REGEX" => Self::Url(expression(val)?),
-            "PROCESS-NAME" | "PROCESS-PATH" | "DSCP" => Self::Never,
+            "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" =>
+                Self::Owner(if op.ends_with("REGEX") {expression(val)?} else {expression(&glob(val))?},op.starts_with("PROCESS-PATH")),
+            "UID" => Self::Uid(val.split('/').map(|item| {
+                let (lo,hi)=item.split_once('-').unwrap_or((item,item));
+                let lo=lo.parse().map_err(|_|invalid("invalid UID"))?;
+                let hi=hi.parse().map_err(|_|invalid("invalid UID"))?;
+                if lo>hi{return Err(invalid("invalid UID range"));} Ok((lo,hi))
+            }).collect::<io::Result<_>>()?),
+            "DSCP" => Self::Dscp(val.parse().ok().filter(|n|*n<64).ok_or(invalid("invalid DSCP"))?),
+            "IN-TYPE" | "IN-NAME" | "IN-USER" => Self::Inbound(op, val.to_owned()),
+            "IN-PORT"=>Self::InPort(val.parse().map_err(|_|invalid("invalid inbound port"))?),
+            "SRC-IP-ASN"=>Self::SrcAsn(val.trim_start_matches("AS").parse().map_err(|_|invalid("invalid source ASN"))?),
+            "SRC-GEOIP"=>Self::SrcGeo(val.to_owned(),crate::geodata::ip_db()?),
             _ => return Err(invalid("unsupported routing rule")),
         })
     }
@@ -204,6 +223,20 @@ impl Test {
                 .is_some_and(|(_, url)| !url.is_empty() && r.is_match(url)),
             Self::Always => true,
             Self::Never => false,
+            Self::Owner(pattern,path)=>crate::flow_context::INBOUND.try_with(|ctx| {
+                let owner=ctx.owner(); let value=if *path {&owner.path} else {&owner.name};
+                !value.is_empty() && pattern.is_match(value)
+            }).unwrap_or(false),
+            Self::Uid(ranges)=>crate::flow_context::INBOUND.try_with(|ctx|ctx.owner().uid.is_some_and(|id|ranges.iter().any(|(lo,hi)|*lo<=id&&id<=*hi))).unwrap_or(false),
+            Self::Dscp(value)=>crate::flow_context::INBOUND.try_with(|ctx|crate::flow_context::dscp(ctx.key)==Some(*value)).unwrap_or(false),
+            Self::InPort(port)=>crate::flow_context::INBOUND.try_with(|ctx|ctx.port==*port && *port!=0).unwrap_or(false),
+            Self::Inbound(field,value)=>crate::flow_context::INBOUND.try_with(|ctx|match field.as_str() {
+                "IN-TYPE"=>ctx.inbound.eq_ignore_ascii_case(value),
+                "IN-NAME"=>ctx.name().eq_ignore_ascii_case(value),
+                _=>!ctx.user.is_empty() && ctx.user==*value,
+            }).unwrap_or(false),
+            Self::SrcAsn(n)=>crate::geodata::asn(f.src.ip())==Some(*n),
+            Self::SrcGeo(code,db)=>crate::geodata::country(db,f.src.ip(),Some(code)).eq_ignore_ascii_case(code),
             Self::Exact(v) => !f.host.is_empty() && f.host == v,
             Self::Suffix(v) => {
                 !f.host.is_empty()

@@ -1,5 +1,10 @@
 #[path = "hysteria2_udp.rs"]
 mod udp;
+#[path = "hysteria2_io.rs"]
+mod io_worker;
+#[cfg(target_os="macos")]
+#[path="hysteria2_macos.rs"]
+mod macos;
 use crate::{
     config::{invalid, Proxy},
     relay::Network,
@@ -25,7 +30,9 @@ mod path;
 pub(crate) use path::bandwidth;
 pub(crate) use path::Options;
 struct Session {
+    io: Arc<io_worker::IoWorker>,
     hop: Option<tokio::task::JoinHandle<()>>,
+    parent: Option<usize>,
     udp: bool,
     _endpoint: Endpoint,
     _http3: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
@@ -41,10 +48,14 @@ impl Drop for Session {
 }
 #[derive(Default)]
 pub struct Pool {
-    session: Mutex<Option<Session>>,
+    session: Mutex<Option<CachedSession>>,
+}
+enum CachedSession {
+    Direct(Arc<Session>),
+    Routed(std::sync::Weak<Session>),
 }
 impl Pool {
-    async fn dial(node: &Proxy, net: &impl Network, datagrams: bool) -> io::Result<Session> {
+    async fn dial(cfg: &Arc<crate::config::Config>, parent: crate::config::Target, node: &Proxy, net: &impl Network, datagrams: bool) -> io::Result<Session> {
         let tls = node
             .transport
             .as_ref()
@@ -61,11 +72,12 @@ impl Pool {
         let rate = Arc::<brutal::Rate>::default();
         let first = node.hy_options.choose(node.port)?;
         let logical = SocketAddrV4::new(ip, first);
+        let io = io_worker::IoWorker::acquire()?;
         let mut ep = Endpoint::new_with_abstract_socket(
             Default::default(),
             None,
-            node.hy_options.socket(net, logical, first, rate.clone())?,
-            Arc::new(quinn::TokioRuntime),
+            node.hy_options.socket(net,cfg,parent,logical,first,rate.clone(),&*io).await?,
+            io.clone(),
         )?;
         let mut config = tls.config().clone();
         config.alpn_protocols = vec![b"h3".to_vec()];
@@ -73,6 +85,10 @@ impl Pool {
             QuicClientConfig::try_from(config).map_err(io::Error::other)?,
         ));
         let mut transport = quinn::TransportConfig::default();
+        // Allow the sender to keep a high-bandwidth, high-RTT stream in flight.
+        // Credits are ceilings; Quinn allocates only for bytes actually received.
+        transport.stream_receive_window((8u32 << 20).into());
+        transport.receive_window((20u32 << 20).into());
         if datagrams && cfg!(target_os = "android") {
             // Keep independent QUIC packets as separate UDP writes on Android. Some
             // virtual network paths accept UDP_SEGMENT but drop the batched payload.
@@ -126,36 +142,43 @@ impl Pool {
                 .and_then(|v| v.to_str().ok())
                 .or(Some("0")),
         );
-        let hop = node.hy_options.hop(net.clone(), ep.clone(), logical, rate);
+        let hop = node.hy_options.hop(net.clone(), Arc::downgrade(cfg),parent,ep.clone(), logical, rate, io.clone());
         Ok(Session {
+            io,
             hop,
+            parent: if let crate::config::Target::Proxy(i) = parent { Some(i) } else { None },
             udp,
             _endpoint: ep,
             _http3: sender,
             quic,
         })
     }
-    async fn connection(&self, node: &Proxy, net: &impl Network) -> io::Result<Connection> {
-        let mut session = self.session.lock().await;
-        if let Some(s) = session.as_ref().filter(|s| s.quic.close_reason().is_none()) {
-            return Ok(s.quic.clone());
-        }
-        let new = Self::dial(node, net, false).await?;
-        let conn = new.quic.clone();
-        *session = Some(new);
-        Ok(conn)
+    async fn connection(&self, cfg: &Arc<crate::config::Config>, node: &Proxy, net: &impl Network) -> io::Result<Arc<Session>> {
+        let mut stored = self.session.lock().await;
+        let target = cfg.packet_parent(node)?;
+        let parent = if let crate::config::Target::Proxy(i)=target {Some(i)} else {None};
+        let live = match stored.as_ref() {
+            Some(CachedSession::Direct(s))=>Some(s.clone()),
+            Some(CachedSession::Routed(s))=>s.upgrade(),
+            None=>None,
+        };
+        if let Some(s)=live.filter(|s| s.parent==parent && s.quic.close_reason().is_none()) {return Ok(s)}
+        let session=Arc::new(Self::dial(cfg,target,node,net,false).await?);
+        *stored=Some(if parent.is_some(){CachedSession::Routed(Arc::downgrade(&session))}else{CachedSession::Direct(session.clone())});
+        Ok(session)
     }
     pub async fn relay(
         &self,
-        mut app: crate::observe::Metered,
+        app: crate::observe::Metered,
+        cfg: &Arc<crate::config::Config>,
         node: &Proxy,
         dst: SocketAddrV4,
         hostname: Option<&str>,
         net: &impl Network,
     ) -> io::Result<()> {
-        let (mut wr, mut rr) = timeout(Duration::from_secs(10), async {
-            let conn = self.connection(node, net).await?;
-            let (mut wr, rr) = conn.open_bi().await.map_err(io::Error::other)?;
+        let (session,wr, rr) = timeout(Duration::from_secs(10), async {
+            let conn = self.connection(cfg,node, net).await?;
+            let (mut wr, rr) = conn.quic.open_bi().await.map_err(io::Error::other)?;
             let addr =
                 crate::datagram::authority(dst, hostname);
             let mut request = vec![0x44, 0x01];
@@ -167,34 +190,62 @@ impl Pool {
             request.extend_from_slice(addr.as_bytes());
             request.push(0);
             wr.write_all(&request).await.map_err(io::Error::other)?;
-            Ok::<_, io::Error>((wr, rr))
+            Ok::<_, io::Error>((conn,wr, rr))
         })
         .await??;
-        let (mut ra, mut wa) = app.split();
-        let upload = async {
-            tokio::io::copy(&mut ra, &mut wr).await?;
-            wr.finish().map_err(io::Error::other)
-        };
-        let download = async {
-            timeout(Duration::from_secs(10), async {
-                let status = rr.read_u8().await?;
-                discard_field(&mut rr).await?;
-                discard_field(&mut rr).await?;
-                if status != 0 {
-                    return Err(invalid("Hysteria2 CONNECT rejected"));
-                }
-                Ok(())
-            })
-            .await??;
-            // Quinn hands out already decrypted, ordered chunks. Only batch data already available.
-            let mut chunks: [bytes::Bytes; 32] = Default::default();
-            while let Some(n) = rr
-                .read_chunks(&mut chunks)
+        // Dropping the caller must cancel the relay on its I/O worker as well.
+        let mut jobs = tokio::task::JoinSet::new();
+        jobs.spawn_on(relay_stream(app, wr, rr), &session.io.handle);
+        jobs.join_next().await.expect("one relay task").map_err(io::Error::other)?
+    }
+}
+
+async fn relay_stream(
+    mut app: crate::observe::Metered,
+    mut wr: quinn::SendStream,
+    mut rr: quinn::RecvStream,
+) -> io::Result<()> {
+    let (mut ra, mut wa) = app.split();
+    let upload = async {
+        // Transfer ownership to Quinn; the stream send window bounds queued bytes.
+        let mut buffer = bytes::BytesMut::new();
+        loop {
+            if buffer.capacity() < 4096 {
+                buffer.reserve(32 * 1024);
+            }
+            if ra.read_buf(&mut buffer).await? == 0 {
+                break;
+            }
+            wr.write_chunk(buffer.split().freeze())
                 .await
-                .map_err(io::Error::other)?
-            {
-                let mut slices: [io::IoSlice<'_>; 32] =
-                    std::array::from_fn(|i| io::IoSlice::new(&chunks[i]));
+                .map_err(io::Error::other)?;
+        }
+        wr.finish().map_err(io::Error::other)
+    };
+    let download = async {
+        timeout(Duration::from_secs(10), async {
+            let status = rr.read_u8().await?;
+            discard_field(&mut rr).await?;
+            discard_field(&mut rr).await?;
+            if status != 0 {
+                return Err(invalid("Hysteria2 CONNECT rejected"));
+            }
+            Ok(())
+        })
+        .await??;
+        let mut chunks: [bytes::Bytes; 32] = Default::default();
+        while let Some(n) = rr
+            .read_chunks(&mut chunks)
+            .await
+            .map_err(io::Error::other)?
+        {
+            if n == 1 {
+                wa.write_all(&chunks[0]).await?;
+            } else {
+                let mut slices = [io::IoSlice::new(&[]); 32];
+                for (slice, chunk) in slices.iter_mut().zip(&chunks[..n]) {
+                    *slice = io::IoSlice::new(chunk);
+                }
                 let mut remaining = &mut slices[..n];
                 while !remaining.is_empty() {
                     let written = wa.write_vectored(remaining).await?;
@@ -203,14 +254,15 @@ impl Pool {
                     }
                     io::IoSlice::advance_slices(&mut remaining, written);
                 }
-                chunks[..n].fill(bytes::Bytes::new());
             }
-            wa.shutdown().await
-        };
-        tokio::try_join!(upload, download)?;
-        Ok(())
-    }
+            chunks[..n].fill(bytes::Bytes::new());
+        }
+        wa.shutdown().await
+    };
+    tokio::try_join!(upload, download)?;
+    Ok(())
 }
+
 async fn discard_field(r: &mut quinn::RecvStream) -> io::Result<()> {
     let first = r.read_u8().await?;
     let width = 1u32 << (first >> 6);

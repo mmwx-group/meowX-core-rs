@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value as V};
 use std::{
     ffi::{c_char, CStr, CString},
     fs, io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -25,7 +25,7 @@ pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
         .expect("Rust control runtime")
 });
 struct Listener {
-    address: SocketAddrV4,
+    address: SocketAddr,
     policy: tokio::sync::watch::Sender<Arc<ingress::Policy>>,
     task: JoinHandle<()>,
 }
@@ -39,6 +39,7 @@ struct State {
     catalog: Catalog,
     generation: u64,
     refresh: Option<JoinHandle<()>>,
+    checks: crate::providers_health::Checks,
     config: Option<Arc<Config>>,
     #[cfg(any(target_os="linux", windows))] desktop: Option<crate::desktop::Session>,
     listening: bool,
@@ -59,6 +60,8 @@ pub fn started() {
     );
 }
 pub fn stopped() {
+    observe::ledger::flush();
+    crate::fake_ip::flush();
     crate::xhttp::invalidate();
     crate::panel::running(false);
     START.store(0, Ordering::Relaxed);
@@ -134,9 +137,10 @@ pub fn compile(raw: &V, selections: &V) -> io::Result<Config> {
     compiled(raw, selections, &catalog).map(|(cfg, _)| cfg)
 }
 fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V)> {
-    let (view, proxies) = catalog.expand(raw)?;
+    ingress::Policy::parse(raw)?;
+    let (view, proxies) = catalog.expand_selected(raw, selections)?;
     let raw = &view;
-    crate::fake_ip::validate(&raw["dns"])?;
+    crate::fake_ip::rule_filter(&raw["dns"], &catalog.rules)?;
     let mut doc = json!({});
     for k in [
         "mode",
@@ -144,6 +148,8 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         "proxy-groups",
         "rules",
         "disabled-nodes",
+        "sniffer",
+        "tun",
         "hosts",
         "dns",
         "ipv6",
@@ -193,6 +199,12 @@ fn proxies(raw: &V, sel: &V) -> V {
         };
         map.insert(n.into(), json!({"name":n,"type":t}));
     }
+    for name in rows(raw, "disabled-nodes").iter().filter_map(V::as_str) {
+        map.insert(name.to_owned(), json!({"name":name,"type":"Unavailable"}));
+        if sel["GLOBAL"] == name {
+            names.push(name.to_owned());
+        }
+    }
     for g in rows(raw, "proxy-groups") {
         let n = string(g, "name");
         if n != "GLOBAL" {
@@ -209,6 +221,8 @@ fn proxies(raw: &V, sel: &V) -> V {
             "url-test" => "URLTest",
             "fallback" => "Fallback",
             "load-balance" => "LoadBalance",
+            "relay" => "Relay",
+            "smart" => "Smart",
             _ => "Selector",
         };
         map.insert(n.into(),json!({"name":n,"type":t,"now":selected,"all":members,"hidden":g["hidden"],"icon":g["icon"],"testUrl":g["url"]}));
@@ -236,34 +250,18 @@ fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
     }
     let ip = if raw["allow-lan"] == true {
         match raw["bind-address"].as_str().unwrap_or("*") {
-            "*" | "" => Ipv4Addr::UNSPECIFIED,
-            v => v.parse().map_err(|_| invalid("unsupported bind-address"))?,
+            "*" | "" if raw["ipv6"] != false => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+            "*" | "" => Ipv4Addr::UNSPECIFIED.into(),
+            v => v.trim_matches(['[',']']).parse().map_err(|_| invalid("unsupported bind-address"))?,
         }
     } else {
-        Ipv4Addr::LOCALHOST
+        Ipv4Addr::LOCALHOST.into()
     };
-    let address = SocketAddrV4::new(ip, port);
-    let auth: Vec<String> = rows(raw, "authentication")
-        .iter()
-        .map(|v| {
-            v.as_str()
-                .filter(|a| a.contains(':'))
-                .map(str::to_owned)
-                .ok_or(invalid("invalid proxy authentication"))
-        })
-        .collect::<Result<_, _>>()?;
-    let local = rows(raw, "skip-auth-prefixes").iter().any(|v| {
-        v.as_str()
-            .and_then(|s| s.parse::<ipnet::Ipv4Net>().ok())
-            .is_some_and(|n| n.contains(&Ipv4Addr::LOCALHOST))
-    });
-    let policy = Arc::new(ingress::Policy {
-        auth,
-        allow_local: local,
-    });
+    let address = SocketAddr::new(ip, port);
+    let policy=Arc::new(ingress::Policy::parse(raw)?);
     if let Some(active) = s.listener.as_ref().filter(|l| l.address == address) {
         active.policy.send_if_modified(|current| {
-            if current.auth == policy.auth && current.allow_local == policy.allow_local {
+            if *current == policy {
                 return false;
             }
             *current = policy.clone();
@@ -271,30 +269,59 @@ fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
         });
         return Ok(());
     }
-    if let Some(l) = s.listener.take() {
-        l.task.abort();
-        RT.block_on(async {
-            let _ = l.task.await;
-        });
+    match open_listener(address, policy.clone()) {
+        Ok(new) => {
+            if let Some(old) = s.listener.replace(new) { old.task.abort(); }
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::AddrInUse &&
+            s.listener.as_ref().is_some_and(|old| old.address.port() == port) => {
+            // Changing from loopback to a wildcard (or back) needs the old binding released first.
+            let old = s.listener.take().unwrap();
+            let previous = old.policy.borrow().clone();
+            old.task.abort();
+            let _ = RT.block_on(old.task);
+            match open_listener(address, policy) {
+                Ok(new) => { s.listener = Some(new); Ok(()) }
+                Err(e) => {
+                    s.listener = Some(open_listener(old.address, previous).map_err(|restore|
+                        io::Error::other(format!("更新监听失败（{e}），还原原监听失败（{restore}）")))?);
+                    Err(e)
+                }
+            }
+        }
+        Err(e) => Err(e),
     }
-    let tcp = std::net::TcpListener::bind(address)?;
+}
+fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Result<Listener> {
+    let sock=socket2::Socket::new(socket2::Domain::for_address(address),socket2::Type::STREAM,Some(socket2::Protocol::TCP))?;
+    if address.is_ipv6() {sock.set_only_v6(!address.ip().is_unspecified())?;}
+    sock.bind(&address.into())?;
+    sock.listen(128)?;
+    let tcp=std::net::TcpListener::from(sock);
     tcp.set_nonblocking(true)?;
     let _enter = RT.enter();
     let socket = tokio::net::TcpListener::from_std(tcp)?;
     let (policy, updates) = tokio::sync::watch::channel(policy);
-    s.listener = Some(Listener {
+    Ok(Listener {
         address,
         policy,
         task: RT.spawn(ingress::listen(socket, updates)),
-    });
-    Ok(())
+    })
 }
 fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
     let catalog = Catalog::new(&raw, s.home.as_deref().unwrap_or(Path::new("")))?;
     catalog.load(Load::Cached);
     let (cfg, view) = compiled(&raw, &selected, &catalog)?;
     configure_listener(s, &raw)?;
-    crate::fake_ip::configure_sets(&raw["dns"], &catalog.rules)?;
+    crate::fake_ip::configure_sets(
+        &raw["dns"],
+        &catalog.rules,
+        s.home.as_deref(),
+        raw["profile"]["store-fake-ip"].as_bool(),
+    )?;
+    // 换配置后 default-nameserver 可能变了，上游域名的引导解析结果作废
+    crate::dns::clear_bootstrap();
     #[cfg(any(target_os="linux",windows))]
     let cfg = {let mut cfg=cfg;
         if let Some(home)=&s.home {for p in &mut cfg.proxies {if let Some(mesh)=p.tailscale.as_mut(){mesh.load_identity(home)?;}}}
@@ -302,7 +329,10 @@ fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
     };
     let cfg = Arc::new(cfg);
     #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
-    s.config = Some(cfg);
+    observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
+    s.checks.update(&cfg,&catalog,&view);
+    if let Some(old)=s.config.replace(cfg) {old.dns_cache.clear();}
+    crate::dns_trace::clear();
     s.catalog = catalog;
     if view["disabled-nodes"] != s.view["disabled-nodes"] {
         for name in rows(&view, "disabled-nodes")
@@ -493,6 +523,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 }
             }))
         }
+        crate::event_log::record("订阅配置已加载", "");
         observe::log("info", "Rust 已加载配置");
         return Ok(json!(""));
     }
@@ -548,6 +579,9 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             }
             crate::geodata::set_home(&dir);
             crate::panel::home(&dir)?;
+            crate::failure_log::load(&dir);
+            crate::event_log::home(&dir);
+            observe::ledger::home(&dir);
             s.home = Some(dir);
             json!(true)
         }
@@ -567,6 +601,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             }
             *s = State::default();
             observe::close(None);
+            observe::clear_history();
             stopped();
             json!(true)
         }
@@ -587,15 +622,22 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 string(&arg, "data").as_bytes(),
                 string(&arg, "age-secret-key"),
             )?;
-            compile(&raw, &V::Null)?;
-            json!("")
+            if arg["with-warnings"] == true {
+                let catalog=Catalog::new(&raw,&crate::geodata::home())?;
+                catalog.load(Load::Cached);
+                let (_,view)=compiled(&raw,&V::Null,&catalog)?;
+                text(view["profile-warnings"].clone())
+            } else {
+                compile(&raw, &V::Null)?;
+                json!("")
+            }
         }
         "changeProxy" => {
             let g = string(&arg, "group-name");
             let n = string(&arg, "proxy-name");
             let nodes = proxies(&s.view, &s.selected);
-            let unfix =
-                n.is_empty() && matches!(nodes[g]["type"].as_str(), Some("URLTest" | "Fallback"));
+            if nodes[g]["type"]=="Relay" {return Err(invalid("relay hops are fixed by the profile"));}
+            let unfix = n.is_empty() && matches!(nodes[g]["type"].as_str(),Some("URLTest"|"Fallback"|"LoadBalance"|"Smart"));
             if !unfix && !rows(&nodes[g], "all").iter().any(|v| v == n) {
                 return Err(invalid("unknown proxy group member"));
             }
@@ -606,6 +648,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             selected[g] = json!(n);
             let raw = s.raw.clone();
             apply(&mut s, raw, selected)?;
+            crate::event_log::record(if unfix {"代理组恢复自动选择"}else{"已手动选择代理组成员"},g);
             json!("")
         }
         "updateConfig" => {
@@ -615,6 +658,12 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                     "mode",
                     "mixed-port",
                     "allow-lan",
+                    "bind-address",
+                    "authentication",
+                    "lan-allowed-ips",
+                    "lan-disallowed-ips",
+                    "skip-auth-prefixes",
+                    "traffic-ledger",
                     "unified-delay",
                     "ipv6",
                     "tun",
@@ -673,6 +722,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 l.task.abort();
             }
             observe::close(None);
+            observe::clear_history();
             #[cfg(not(target_os = "android"))]
             stopped();
             json!(true)
@@ -688,8 +738,12 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 json!({"enable":v["enable"].as_bool().unwrap_or(true),"accessControl":v.get("accessControl").cloned().unwrap_or(json!({"enable":false,"mode":"rejectSelected","acceptList":[],"rejectList":[]})),"allowBypass":v["allowBypass"].as_bool().unwrap_or(false),"systemProxy":v["systemProxy"].as_bool().unwrap_or(false),"ipv4Address":"198.51.100.1/30","ipv6Address":if s.raw["ipv6"].as_bool().unwrap_or(true){crate::ip_stack::ADDRESS6}else{""},"routeMode":if v["bypassPrivateRoute"]==true{"bypassPrivate"}else{"config"},"routeAddress":rows(&s.raw["tun"],"route-address"),"routeExcludeAddress":rows(&s.raw["tun"],"route-exclude-address"),"mtu":s.raw["tun"]["mtu"].as_u64().unwrap_or(4064).clamp(1280,65535),"dnsServerAddress":"192.0.0.53","bypassDomain":rows(&s.state,"bypass-domain"),"port":s.raw["mixed-port"].as_u64().unwrap_or(0),"dozeSuspend":v["dozeSuspend"].as_bool().unwrap_or(false)}),
             )
         }
+        "getConnections" if arg["closed"] == true => text(observe::closed_connections()),
         "getConnections" => text(observe::connections()),
-        "closeConnections" if arg["networkChange"] == true => json!(observe::close_for_handover()),
+        "closeConnections" if arg["networkChange"] == true => {
+            if let Some(cfg)=&s.config {crate::dns::network_changed(cfg);}
+            json!(observe::close_for_handover())
+        },
         "closeConnections" | "resetConnections" => json!(observe::close(None)),
         "closeConnection" => json!(data
             .as_str()
@@ -708,8 +762,11 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             json!(true)
         }
         "getMemory" => json!(memory().to_string()),
+        "subscriptionRefreshFailed" => {crate::event_log::record("订阅刷新失败", "");crate::failure_log::note("订阅刷新失败");json!(true)}
+        "getCoreStatus" if arg["traffic-history"]==true => text(json!({"traffic":observe::ledger::history()?})),
+        "getCoreStatus" if arg["events"]==true => text(json!({"events":crate::event_log::entries()?})),
         "getCoreStatus" => text(
-            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len(),"app-rss":process_rss()}),
+            json!({"kernel":kernel_version(),"physical":memory(),"rules":rows(&s.raw,"rules").len(),"proxies":rows(&s.raw,"proxies").len(),"proxy-groups":rows(&s.raw,"proxy-groups").len(),"rule-providers":s.catalog.rules.len(),"proxy-providers":s.catalog.proxies.len(),"app-rss":process_rss(),"udpQueueDrops":crate::udp::queue_drops(),"failureJournal":crate::failure_log::entries(),"profile-warnings":s.view["profile-warnings"]}),
         ),
         "getExternalProviders" => text(json!(s
             .catalog
@@ -742,12 +799,14 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             json!(String::from_utf8(decrypted).map_err(|_| invalid("age 订阅编码无效"))?)
         }
         "flushDnsCache" | "flushFakeIP" => {
-            crate::dns::clear();
-            crate::fake_ip::clear();
+            if let Some(cfg) = &s.config { crate::dns::network_changed(cfg); }
+            if m == "flushFakeIP" { crate::fake_ip::clear(); }
             json!(true)
         }
         "updateDns" => {
-            crate::dns::set_servers(data.as_str().unwrap_or(""));
+            if crate::dns::set_servers(data.as_str().unwrap_or("")) {
+                if let Some(cfg) = &s.config { crate::dns::network_changed(cfg); }
+            }
             json!(true)
         }
         "forceGc" => json!(false),
@@ -829,6 +888,10 @@ pub unsafe extern "C" fn meow_free(p: *mut c_char) {
 }
 
 #[cfg(test)]
+#[path = "dns/proxy_tests.rs"]
+mod dns_proxy_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::{
@@ -899,7 +962,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             crate::fake_ip::resolve(ip).unwrap().unwrap(),
-            ("a.example.test".to_owned(), real)
+            ("a.example.test".to_owned(), Some(real))
         );
 
         dispatch("setupConfig", &json!({})).unwrap();

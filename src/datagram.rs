@@ -178,18 +178,18 @@ impl Codec {
                     (Self::Uot, 0) | (Self::Trojan | Self::Singmux, 1) => {
                         let mut addr = [0; 6];
                         input.read_exact(&mut addr).await?;
-                        Some(ipv4(&addr))
+                        assoc.v4_reply(ipv4(&addr))
                     }
                     (Self::Uot, 1) | (Self::Trojan | Self::Singmux, 4) => {
                         let mut v6 = [0; 18];
                         input.read_exact(&mut v6).await?;
-                        assoc.named_reply(u16::from_be_bytes([v6[16], v6[17]]))
+                        assoc.v6_reply(&v6[..16], u16::from_be_bytes([v6[16], v6[17]]))
                     }
                     (Self::Uot, 2) | (Self::Trojan | Self::Singmux, 3) => {
                         let n = input.read_u8().await? as usize;
                         let mut name = [0; 257];
                         input.read_exact(&mut name[..n + 2]).await?;
-                        assoc.named_reply(u16::from_be_bytes([name[n], name[n + 1]]))
+                        assoc.domain_reply(&name[..n],u16::from_be_bytes([name[n], name[n + 1]]))
                     }
                     _ => return Err(invalid("unknown UDP source address family")),
                 };
@@ -212,12 +212,14 @@ impl Codec {
                     source = None
                 } else if n > 4 {
                     source = if n >= 12 && meta[4] == 2 && meta[7] == 1 {
-                        Some(SocketAddrV4::new(
+                        assoc.v4_reply(SocketAddrV4::new(
                             Ipv4Addr::new(meta[8], meta[9], meta[10], meta[11]),
                             u16::from_be_bytes([meta[5], meta[6]]),
                         ))
-                    } else if n >= 8 && meta[4] == 2 && matches!(meta[7], 2 | 3) {
-                        assoc.named_reply(u16::from_be_bytes([meta[5], meta[6]]))
+                    } else if n >= 24 && meta[4] == 2 && meta[7] == 3 {
+                        assoc.v6_reply(&meta[8..24], u16::from_be_bytes([meta[5], meta[6]]))
+                    } else if n >= 9 && meta[4] == 2 && meta[7] == 2 && n >= 9 + meta[8] as usize {
+                        assoc.domain_reply(&meta[9..9+meta[8] as usize],u16::from_be_bytes([meta[5], meta[6]]))
                     } else {
                         None
                     };
@@ -240,8 +242,10 @@ impl Codec {
                         .map(|(addr, n)| (addr, n + 3)));
                 }
                 return Ok(match buf.first() {
-                    Some(4) if n>=7 => Some((ipv4(&buf[1..]),7)),
-                    Some(6) if n>=19 => assoc.named_reply(u16::from_be_bytes([buf[17],buf[18]])).map(|a|(a,19)),
+                    Some(4) if n >= 7 => assoc.v4_reply(ipv4(&buf[1..])).map(|ip| (ip, 7)),
+                    Some(6) if n >= 19 => assoc
+                        .v6_reply(&buf[1..17], u16::from_be_bytes([buf[17], buf[18]]))
+                        .map(|a| (a, 19)),
                     _ => None,
                 });
             }

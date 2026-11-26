@@ -8,8 +8,16 @@ use serde_json::Value;
 use std::sync::Arc;
 use std::{collections::HashMap, io, net::SocketAddrV4};
 
+#[derive(Debug)]
+pub struct Diagnostic(std::borrow::Cow<'static, str>);
+impl std::fmt::Display for Diagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for Diagnostic {}
 pub fn invalid(msg: &'static str) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, msg)
+    io::Error::new(io::ErrorKind::InvalidData, Diagnostic(msg.into()))
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -36,15 +44,16 @@ pub enum Kind {
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
     pub name: String,
+    #[serde(skip)]
+    pub provider_activity: Option<Arc<crate::providers_health::Activity>>,
     #[serde(rename = "type")]
     pub kind: Kind,
     #[serde(default)]
     pub server: String,
     #[serde(default)]
     pub port: u16,
-    // Accepted as subscription metadata. TLS transports choose their own ClientHello.
     #[serde(rename = "client-fingerprint")]
-    _client_fingerprint: Option<String>,
+    client_fingerprint: Option<String>,
     #[serde(rename = "dialer-proxy")]
     pub dialer: Option<String>,
     pub username: Option<String>,
@@ -243,30 +252,44 @@ impl Proxy {
         let hy_options = crate::hysteria2::Options::take(&mut fields)?;
         let shadow_tls = crate::shadow_tls::Plan::take(&mut fields)?;
         let obfs = crate::obfs::Plan::take(&mut fields)?;
-        let ssh = crate::ssh::Options::take(&mut fields)?;
+        // WireGuard and SSH both define private-key with different wire formats.
+        let ssh = if fields["type"] == "ssh" {
+            crate::ssh::Options::take(&mut fields)?
+        } else {
+            None
+        };
         let mut p: Self = serde_json::from_value(fields).map_err(|err| {
             // A type error may quote a password, key or identifier. Report only field names.
             let message = err.to_string();
-            let detail = if message.starts_with("unknown field `")
-                || message.starts_with("missing field `")
-            {
-                message
-                    .split(',')
-                    .next()
-                    .unwrap_or("invalid proxy field")
-                    .chars()
-                    .take(96)
-                    .collect()
+            for (prefix, reason) in [
+                ("unknown field `", "无法识别的节点字段"),
+                ("missing field `", "缺少节点字段"),
+            ] {
+                if let Some((name, _)) = message
+                    .strip_prefix(prefix)
+                    .and_then(|rest| rest.split_once('`'))
+                {
+                    if name.len() <= 48
+                        && name
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                    {
+                        return io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            Diagnostic(format!("{reason} {name}").into()),
+                        );
+                    }
+                }
+            }
+            if message.starts_with("unknown variant") {
+                invalid("节点类型或选项不受支持")
             } else {
-                String::from("invalid proxy field value")
-            };
-            io::Error::new(io::ErrorKind::InvalidData, detail)
+                invalid("节点字段值的类型或格式错误")
+            }
         })?;
         p.hy_options = hy_options;
         if p.kind == Kind::Ssh {
             p.ssh = Some(crate::ssh::Plan::build(ssh, p.password.as_deref())?);
-        } else if ssh.is_some() {
-            return Err(invalid("SSH options on other protocol"));
         }
         p.shadow_tls = shadow_tls;
         if let Some(options) = obfs {
@@ -492,7 +515,13 @@ impl Proxy {
                 return Err(invalid("certificate pin on REALITY is unsupported"));
             }
             let alpn = p.carrier.alpn(&p.alpn);
-            let mut transport = Tls::with_trust(name, roots, &alpn, pin, p.insecure)?;
+            let plain_trojan = p.kind == Kind::Trojan
+                && matches!(p.carrier, crate::carrier::Carrier::Tcp)
+                && p.xhttp.is_none() && p.reality.is_none() && p.ech_opts.is_none()
+                && p.client_fingerprint.as_deref().map(str::trim)
+                    .is_none_or(|s| s.is_empty() || s.eq_ignore_ascii_case("none"));
+            let build_tls = if plain_trojan { Tls::for_tcp_trojan } else { Tls::with_trust };
+            let mut transport = build_tls(name, roots, &alpn, pin, p.insecure)?;
             if let Some(options) = &p.reality {
                 transport.reality = Some(options.parse()?);
             } else if let Some(opts) = p.ech_opts.take() {
@@ -501,6 +530,7 @@ impl Proxy {
                     return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
                 }
             }
+            transport.set_profile(p.client_fingerprint.as_deref(),roots)?;
             p.transport = Some(transport);
         }
         if (p.reality.is_some()
@@ -562,11 +592,20 @@ struct Group {
     _icon: Option<String>,
 }
 
+#[derive(Default, Deserialize)]
+struct TunFlags {
+    #[serde(default, rename = "disable-icmp-forwarding")]
+    disable_icmp_forwarding: bool,
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Document {
+    #[serde(default)]
+    tun: TunFlags,
+    #[serde(default)]
+    sniffer: Value,
     ipv6: Option<bool>,
-    #[serde(rename="global-ua")]
+    #[serde(rename = "global-ua")]
     _global_ua: Option<String>,
     #[serde(default, rename = "unified-delay")]
     unified_delay: bool,
@@ -598,7 +637,7 @@ struct Document {
     sub_rules: HashMap<String, Vec<String>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Target {
     Direct,
     Reject,
@@ -608,8 +647,23 @@ enum Condition {
     Test(Test),
     MeshZone(usize),
 }
+#[derive(Clone)]
+pub struct Decision {
+    pub target: Target,
+    pub rule: Option<Arc<(String, String)>>,
+    pub groups: Vec<String>,
+}
+impl From<Target> for Decision {
+    fn from(target: Target) -> Self {
+        Self {
+            target,
+            rule: None,
+            groups: Vec::new(),
+        }
+    }
+}
 enum Route {
-    Target(String),
+    Target(String, Arc<(String, String)>),
     Sub(Arc<Vec<RouteRule>>),
 }
 type RouteRule = (Condition, Route);
@@ -674,6 +728,7 @@ impl Compiler<'_> {
                 .get(dest)
                 .ok_or(invalid("unknown route target"))?;
             let test = Test::parse_with(&parts.join(","), self.sets, 0)?;
+            let label = Arc::new((op.clone(), parts[1..].join(",")));
             if self.android_dns && op == "DOMAIN-SUFFIX" {
                 if let (Target::Proxy(i), Test::Suffix(suffix)) = (target, &test) {
                     if self.proxies[i].kind == Kind::Tailscale {
@@ -683,7 +738,7 @@ impl Compiler<'_> {
                         });
                         out.push((
                             Condition::MeshZone(self.zones.len() - 1),
-                            Route::Target(dest.to_owned()),
+                            Route::Target(dest.to_owned(), label),
                         ));
                         continue;
                     }
@@ -694,12 +749,14 @@ impl Compiler<'_> {
             } else {
                 test
             };
-            out.push((Condition::Test(test), Route::Target(dest.to_owned())))
+            out.push((Condition::Test(test), Route::Target(dest.to_owned(), label)))
         }
         Ok(out)
     }
 }
 pub struct Config {
+    pub disable_icmp_forwarding: bool,
+    pub sniffer: crate::sniff::Policy,
     pub ipv6: bool,
     pub dns_ipv6: bool,
     pub unified_delay: bool,
@@ -708,6 +765,9 @@ pub struct Config {
     pub hosts: crate::dns::Hosts,
     pub dns_cache: crate::dns::Cache,
     pub dns_roots: Vec<String>,
+    /// direct-nameserver / proxy-server-nameserver / default-nameserver（见 provider_dns::DnsServers）
+    pub dns_policy: crate::dns::Policy,
+    pub dns_servers: crate::provider_dns::DnsServers,
     pub proxies: Vec<Proxy>,
     rules: Vec<RouteRule>,
     rule_mode: bool,
@@ -725,12 +785,19 @@ impl Config {
         catalog.load(Load::Cached);
         let (mut expanded, proxies) = catalog.expand(&raw)?;
         if let Some(obj) = expanded.as_object_mut() {
+            obj.remove("profile-warnings");
+            obj.remove("provider-members");
+            obj.remove("traffic-ledger");
             obj.remove("rule-providers");
             obj.remove("proxy-providers");
         }
         Self::from_document(&expanded, &catalog, proxies)
     }
-    pub fn from_document(raw: &Value, catalog: &Catalog, proxies: Vec<Proxy>) -> io::Result<Self> {
+    pub fn from_document(
+        raw: &Value,
+        catalog: &Catalog,
+        mut proxies: Vec<Proxy>,
+    ) -> io::Result<Self> {
         let doc: Document = serde_json::from_value(raw.clone()).map_err(|err| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -768,7 +835,7 @@ impl Config {
         for group in &doc.groups {
             if !matches!(
                 group.kind.as_str(),
-                "select" | "url-test" | "fallback" | "load-balance" | "relay"
+                "select" | "url-test" | "fallback" | "load-balance" | "relay" | "smart"
             ) || group.name.is_empty()
                 || group.proxies.is_empty()
                 || targets.contains_key(&group.name)
@@ -820,11 +887,6 @@ impl Config {
                 if !targets.contains_key(dialer) {
                     return Err(invalid("unknown dialer-proxy"));
                 }
-                if matches!(p.kind, Kind::Hysteria2 | Kind::Wireguard | Kind::Tailscale) {
-                    return Err(invalid(
-                        "dialer-proxy for a packet transport is unsupported",
-                    ));
-                }
                 let mut next = p;
                 let mut seen = std::collections::HashSet::new();
                 while let Some(parent) = next.dialer.as_deref() {
@@ -838,6 +900,8 @@ impl Config {
                 }
             }
         }
+        let mut groups = crate::group_health::Groups::new(raw)?;
+        groups.build_relays(raw, &targets, &mut proxies, &doc.tls.roots)?;
         let mut compiler = Compiler {
             tables: &doc.sub_rules,
             sets: &catalog.rules,
@@ -865,12 +929,13 @@ impl Config {
                 let name = if mode == "direct" { "DIRECT" } else { "GLOBAL" };
                 rules.push((
                     Condition::Test(Test::Always),
-                    Route::Target(name.to_owned()),
+                    Route::Target(name.to_owned(), Arc::new((mode.to_owned(), String::new()))),
                 ));
             }
             _ => return Err(invalid("unsupported routing mode")),
         }
         Ok(Self {
+            disable_icmp_forwarding: doc.tun.disable_icmp_forwarding,
             ipv6:doc.ipv6.unwrap_or(true),
             dns_ipv6:doc.ipv6.unwrap_or(true) && doc.dns["ipv6"].as_bool().unwrap_or(true),
             unified_delay: doc.unified_delay,
@@ -878,7 +943,7 @@ impl Config {
                 .mode
                 .as_deref()
                 .is_none_or(|m| m.eq_ignore_ascii_case("rule")),
-            groups: crate::group_health::Groups::new(raw)?,
+            groups,
             global_member: if doc.groups.iter().any(|g| g.name == "GLOBAL") {
                 None
             } else {
@@ -889,8 +954,11 @@ impl Config {
                     .or_else(|| doc.groups.first().map(|g| g.name.clone()))
             },
             dns_cache: Default::default(),
-            hosts: crate::dns::Hosts::new(&doc.hosts, &doc.dns),
+            hosts: crate::dns::Hosts::new(&doc.hosts, &doc.dns)?,
             dns_roots: doc.tls.roots,
+            sniffer: crate::sniff::Policy::new(&doc.sniffer,&catalog.rules)?,
+            dns_policy: crate::dns::Policy::new(&doc.dns, &catalog.rules)?,
+            dns_servers: crate::provider_dns::DnsServers::new(&doc.dns),
             targets,
             mesh_zones,
             dns_port: doc.dns_port,
@@ -914,6 +982,41 @@ impl Config {
             })
             .flatten()
     }
+    /// 内核自己的 DNS 地址（安卓 VPN 下发给系统的那个）
+    pub const DNS_ADDRESS: SocketAddrV4 =
+        SocketAddrV4::new(std::net::Ipv4Addr::new(192, 0, 0, 53), 53);
+    /// 目标端口 53 不论地址都由内核 DNS 就地应答（同 iOS SystemStack / DNSOverTCP 与 mihomo 的 dns-hijack any:53）：
+    /// 写死 8.8.8.8、114 等的 App 也拿到 fake-ip / 记下域名，否则之后的连接只有 IP、DOMAIN 规则全不命中。
+    /// 只在内核自己接管 DNS 时（安卓 VPN，有 dns_port）生效
+    pub fn hijacks_dns(&self, port: u16) -> bool {
+        port == 53 && self.dns_port.is_some()
+    }
+    pub fn dialer(&self, name: &str, exit: usize) -> Option<Target> {
+        let actual = if name == "GLOBAL" {
+            self.global_member.as_deref().unwrap_or(name)
+        } else {
+            name
+        };
+        self.groups.dialer(actual, exit, &self.targets)
+    }
+    pub fn preview(&self, name: &str) -> Option<Target> {
+        self.groups.resolve(name.to_owned(), &self.targets, false)
+    }
+    pub fn packet_parent(&self, node: &Proxy) -> io::Result<Target> {
+        let Some(parent) = &node.dialer else {
+            return Ok(Target::Direct);
+        };
+        match self.target(parent) {
+            Some(Target::Direct) => Ok(Target::Direct),
+            Some(Target::Proxy(i))
+                if self.proxies[i].dialer.is_none()
+                    || self.proxies[i].dialer.as_deref() == Some("DIRECT") =>
+            {
+                Ok(Target::Proxy(i))
+            }
+            _ => Err(invalid("UDP dialer unavailable or exceeds one packet hop")),
+        }
+    }
     pub fn target(&self, name: &str) -> Option<Target> {
         let actual = if name == "GLOBAL" {
             self.global_member.as_deref().unwrap_or(name)
@@ -924,9 +1027,13 @@ impl Config {
     }
     fn route(&self, src: SocketAddrV4, dst: SocketAddrV4, udp: bool) -> Target {
         match crate::fake_ip::resolve(*dst.ip()) {
-            Ok(Some((name, real))) => {
+            Ok(Some((name, Some(real)))) => {
                 self.select_with_origin(src, SocketAddrV4::new(real, dst.port()), udp, &name, false)
             }
+            // 立即应答的假地址还没解析过真实地址：只按域名分流（IP 类规则跳过），选不出就当直连
+            Ok(Some((name, None))) => self
+                .select_unresolved(src, SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, dst.port()), &name, None)
+                .unwrap_or(Target::Direct),
             Err(_) => Target::Reject,
             Ok(None) => {
                 let name = crate::dns::name(*dst.ip());
@@ -965,38 +1072,110 @@ impl Config {
         original_ip: bool,
         ip_available: bool,
     ) -> Option<Target> {
+        self.decide_http(src, dst, udp, host, http, original_ip, ip_available)
+            .map(|r| r.target)
+    }
+    pub fn decide_http(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        udp: bool,
+        host: &str,
+        http: Option<(&str, &str)>,
+        original_ip: bool,
+        ip_available: bool,
+    ) -> Option<Decision> {
         if self.local_dns(dst).is_some() {
-            return Some(Target::Direct);
+            return Some(Target::Direct.into());
         }
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
         let flow = Flow {
             host: &normalized,
             original_ip,
             http,
-            src: src.into(),
+            src: crate::flow_context::source(src.into()),
             dst: dst.into(),
             udp,
         };
-        self.match_rules(&self.rules, &flow, Some(ip_available))
+        self.match_rules(&self.rules, &flow, Some(ip_available), true)
             .map(|matched| {
-                let target = matched.unwrap_or(Target::Direct);
-                if let Target::Proxy(index) = target {
+                let target = matched.unwrap_or_else(|| Target::Direct.into());
+                if let Target::Proxy(index) = target.target {
                     if ip_available
                         && self.proxies[index]
                             .tailscale
                             .as_ref()
                             .is_some_and(|n| n.allows_local((*dst.ip()).into()))
                     {
-                        return Target::Direct;
+                        return Target::Direct.into();
                     }
                 }
                 target
             })
     }
-    pub fn select_v6(&self, src: std::net::SocketAddrV6, dst: std::net::SocketAddrV6, udp: bool, host: &str) -> Target {
-        let flow = Flow { src: src.into(), dst: dst.into(), udp, host, http: None, original_ip: true };
-        let target=self.match_rules(&self.rules, &flow, Some(true)).flatten().unwrap_or(Target::Direct);
-        if matches!(target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local(flow.dst.ip()))){Target::Direct}else{target}
+    pub fn select_v6(
+        &self,
+        src: std::net::SocketAddrV6,
+        dst: std::net::SocketAddrV6,
+        udp: bool,
+        host: &str,
+    ) -> Target {
+        self.decide_v6(src, dst, udp, host).target
+    }
+    pub fn decide_v6(
+        &self,
+        src: std::net::SocketAddrV6,
+        dst: std::net::SocketAddrV6,
+        udp: bool,
+        host: &str,
+    ) -> Decision {
+        self.decide_v6_http(src, dst, udp, host, None)
+    }
+    pub fn decide_v6_http(
+        &self,
+        src: std::net::SocketAddrV6,
+        dst: std::net::SocketAddrV6,
+        udp: bool,
+        host: &str,
+        http: Option<(&str, &str)>,
+    ) -> Decision {
+        let flow = Flow {
+            src: src.into(),
+            dst: dst.into(),
+            udp,
+            host,
+            http,
+            original_ip: true,
+        };
+        let target = self
+            .match_rules(&self.rules, &flow, Some(true), true)
+            .flatten()
+            .unwrap_or_else(|| Target::Direct.into());
+        if matches!(target.target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local(flow.dst.ip())))
+        {
+            Target::Direct.into()
+        } else {
+            target
+        }
+    }
+    pub(crate) fn decide_named6(
+        &self,
+        src: std::net::SocketAddrV6,
+        dst: std::net::SocketAddrV6,
+        udp: bool,
+        host: &str,
+        available: bool,
+    ) -> Option<Decision> {
+        let flow = Flow {
+            src: src.into(),
+            dst: dst.into(),
+            udp,
+            host,
+            http: None,
+            original_ip: false,
+        };
+        self.match_rules(&self.rules, &flow, Some(available), true)
+            .flatten()
     }
     pub fn select_unresolved(
         &self,
@@ -1005,24 +1184,67 @@ impl Config {
         host: &str,
         http: Option<(&str, &str)>,
     ) -> Option<Target> {
+        self.decide_unresolved(src, dst, host, http)
+            .map(|r| r.target)
+    }
+    pub fn decide_unresolved(
+        &self,
+        src: SocketAddrV4,
+        dst: SocketAddrV4,
+        host: &str,
+        http: Option<(&str, &str)>,
+    ) -> Option<Decision> {
         let normalized = host.trim_end_matches('.').to_ascii_lowercase();
         let flow = Flow {
             host: &normalized,
             original_ip: false,
             http,
-            src: src.into(),
+            src: crate::flow_context::source(src.into()),
             dst: dst.into(),
             udp: false,
         };
-        self.match_rules(&self.rules, &flow, None)
-            .map(|t| t.unwrap_or(Target::Direct))
+        self.match_rules(&self.rules, &flow, None, true)
+            .map(|t| t.unwrap_or_else(|| Target::Direct.into()))
     }
+    /// A DNS rule can select a TCP-only hop even for a UDP upstream: DNS can use
+    /// framed TCP on that same hop. Ordinary UDP flows still require datagrams.
+    pub fn dns_target(&self, host: &str, port: u16, udp: bool) -> Target {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        let literal = host.trim_matches(['[', ']']).parse::<IpAddr>().ok();
+        let ip = literal.or_else(|| {
+            self.hosts
+                .get(host)?
+                .iter()
+                .copied()
+                .find(|ip| ip.is_ipv4() || self.ipv6)
+        });
+        let dst = SocketAddr::new(ip.unwrap_or(Ipv4Addr::UNSPECIFIED.into()), port);
+        let local: IpAddr = if dst.is_ipv6() {
+            Ipv6Addr::LOCALHOST.into()
+        } else {
+            Ipv4Addr::LOCALHOST.into()
+        };
+        let normalized = host.trim_end_matches('.').to_ascii_lowercase();
+        let flow = Flow {
+            src: SocketAddr::new(local, 0),
+            dst,
+            host: &normalized,
+            original_ip: literal.is_some(),
+            udp,
+            http: None,
+        };
+        self.match_rules(&self.rules, &flow, ip.map(|_| true), false)
+            .flatten()
+            .map_or(Target::Direct, |decision| decision.target)
+    }
+
     fn match_rules(
         &self,
         rules: &[RouteRule],
         flow: &Flow,
         ip_available: Option<bool>,
-    ) -> Option<Option<Target>> {
+        require_udp_support: bool,
+    ) -> Option<Option<Decision>> {
         for (cond, action) in rules {
             if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
                 if ip_available.is_none() {
@@ -1042,19 +1264,26 @@ impl Config {
             };
             if matches {
                 match action {
-                    Route::Target(n) => {
-                        let target = self.target(n).unwrap_or(Target::Reject);
-                        if self.rule_mode && flow.udp {
+                    Route::Target(n, rule) => {
+                        let name = if n == "GLOBAL" { self.global_member.as_ref().unwrap_or(n) } else { n };
+                        let (target, groups) = self.groups.route(name.clone(), &self.targets, true, Some(flow))
+                            .unwrap_or((Target::Reject, Vec::new()));
+                        if self.rule_mode && flow.udp && require_udp_support {
                             if let Target::Proxy(i) = target {
                                 if !crate::udp::supported(self, &self.proxies[i]) {
+                                    if self.proxies[i].dialer.is_some() {
+                                        return Some(Some(Decision { target: Target::Reject, groups, rule: Some(rule.clone()) }));
+                                    }
                                     continue;
                                 }
                             }
                         }
-                        return Some(Some(target));
+                        return Some(Some(Decision { target, groups, rule: Some(rule.clone()) }));
                     }
                     Route::Sub(sub) => {
-                        if let Some(t) = self.match_rules(sub, flow, ip_available)? {
+                        if let Some(t) =
+                            self.match_rules(sub, flow, ip_available, require_udp_support)?
+                        {
                             return Some(Some(t));
                         }
                     }

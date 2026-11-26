@@ -301,6 +301,9 @@ impl ServerCertVerifier for Verify {
     }
 }
 impl Reality {
+    pub fn browser_config(&self)->meow_transport::tls::RealityConfig{
+        meow_transport::tls::RealityConfig{public_key:self.server,short_id:self.id,support_x25519_mlkem768:self.hybrid}
+    }
     pub async fn connect(
         &self,
         raw: BoxStream,

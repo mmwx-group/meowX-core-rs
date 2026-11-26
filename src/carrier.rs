@@ -2,9 +2,10 @@ use crate::{
     config::{invalid, Kind},
     transport::BoxStream,
 };
-use bytes::{Buf, Bytes, BytesMut};
+mod grpc;
+use bytes::Bytes;
 use futures_util::{future::poll_fn, SinkExt, StreamExt};
-use http::{HeaderName, HeaderValue, Request, Uri, Version};
+use http::{HeaderName, HeaderValue, Uri};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -25,6 +26,8 @@ pub struct WsOptions {
     path: String,
     headers: BTreeMap<String, String>,
     max_early_data: usize,
+    v2ray_http_upgrade: bool,
+    v2ray_http_upgrade_fast_open: bool,
     early_data_header_name: String,
 }
 #[derive(Default, Deserialize)]
@@ -41,6 +44,10 @@ pub enum Carrier {
         headers: http::HeaderMap,
         early: usize,
         early_header: Option<HeaderName>,
+    },
+    Upgrade {
+        request: Vec<u8>,
+        fast_open: bool,
     },
     Grpc(Uri),
     H2(Vec<Uri>),
@@ -76,7 +83,7 @@ impl Carrier {
                 };
                 Ok(Self::Grpc(uri(secure, host, &format!("/{service}/Tun"))?))
             }
-            "ws" => {
+            "ws" | "httpupgrade" => {
                 let o = ws.unwrap_or_default();
                 let mut authority = host.to_owned();
                 let mut headers = http::HeaderMap::new();
@@ -97,6 +104,27 @@ impl Carrier {
                 }
                 let path = if o.path.is_empty() { "/" } else { &o.path };
                 let mut url = uri(secure, &authority, path)?.into_parts();
+                if net == "httpupgrade" || o.v2ray_http_upgrade {
+                    let path = url
+                        .path_and_query
+                        .as_ref()
+                        .ok_or(invalid("missing HTTPUpgrade path"))?;
+                    let mut request = format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n").into_bytes();
+                    for (name, value) in headers.iter() {
+                        if matches!(name.as_str(), "content-length" | "transfer-encoding") {
+                            return Err(invalid("reserved HTTPUpgrade framing header"));
+                        }
+                        request.extend(name.as_str().bytes());
+                        request.extend(b": ");
+                        request.extend(value.as_bytes());
+                        request.extend(b"\r\n");
+                    }
+                    request.extend(b"\r\n");
+                    return Ok(Self::Upgrade {
+                        request,
+                        fast_open: o.v2ray_http_upgrade_fast_open,
+                    });
+                }
                 url.scheme = Some(if secure { "wss" } else { "ws" }.parse().unwrap());
                 let url = Uri::from_parts(url).map_err(io::Error::other)?;
                 let early_header = if o.early_data_header_name.is_empty() {
@@ -132,7 +160,7 @@ impl Carrier {
     pub fn alpn(&self, configured: &[String]) -> Vec<String> {
         match self {
             Self::H2(_) | Self::Grpc(_) => vec!["h2".into()],
-            Self::Ws { .. } => vec!["http/1.1".into()],
+            Self::Ws { .. } | Self::Upgrade { .. } => vec!["http/1.1".into()],
             Self::Tcp | Self::Http(_) => configured.to_vec(),
         }
     }
@@ -140,8 +168,9 @@ impl Carrier {
         match self {
             Self::Tcp => Ok(wire),
             Self::Http(header) => header.stream(wire),
+            Self::Upgrade { request, fast_open } => http_upgrade(wire, request, *fast_open).await,
             Self::H2(uris) => crate::http_carrier::h2(wire, uris).await,
-            Self::Grpc(uri) => grpc(wire, uri).await,
+            Self::Grpc(uri) => grpc::connect(wire, uri).await,
             Self::Ws {
                 uri,
                 headers,
@@ -194,6 +223,66 @@ impl Carrier {
         }
     }
 }
+// The HTTPUpgrade data stream is raw, including bytes received alongside the 101.
+async fn http_upgrade(
+    mut wire: BoxStream,
+    request: &[u8],
+    fast_open: bool,
+) -> io::Result<BoxStream> {
+    wire.write_all(request).await?;
+    wire.flush().await?;
+    let mut wire = tokio::io::BufReader::new(wire);
+    if !fast_open {
+        read_upgrade(&mut wire).await?;
+        return Ok(Box::new(wire));
+    }
+    Ok(pipe(move |app| async move {
+        let (mut reader, mut writer) = tokio::io::split(wire);
+        let (mut src, mut dst) = tokio::io::split(app);
+        let upload = async {
+            tokio::io::copy(&mut src, &mut writer).await?;
+            writer.shutdown().await
+        };
+        let download = async {
+            read_upgrade(&mut reader).await?;
+            tokio::io::copy(&mut reader, &mut dst).await?;
+            dst.shutdown().await
+        };
+        tokio::try_join!(upload, download)?;
+        Ok(())
+    }))
+}
+
+async fn read_upgrade(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<()> {
+    let mut head = Vec::with_capacity(256);
+    while head.len() < 16384 {
+        head.push(reader.read_u8().await?);
+        if head.ends_with(b"\r\n\r\n") {
+            let mut headers = [httparse::EMPTY_HEADER; 64];
+            let mut response = httparse::Response::new(&mut headers);
+            response.parse(&head).map_err(io::Error::other)?;
+            let token = |key: &str, expected: &str| {
+                response
+                    .headers
+                    .iter()
+                    .filter(|h| h.name.eq_ignore_ascii_case(key))
+                    .filter_map(|h| std::str::from_utf8(h.value).ok())
+                    .flat_map(|s| s.split(','))
+                    .any(|t| t.trim().eq_ignore_ascii_case(expected))
+            };
+            return if response.code == Some(101)
+                && token("connection", "upgrade")
+                && token("upgrade", "websocket")
+            {
+                Ok(())
+            } else {
+                Err(invalid("invalid HTTPUpgrade response"))
+            };
+        }
+    }
+    Err(invalid("HTTPUpgrade response header too large"))
+}
+
 // Xray can consume the early-data subprotocol without echoing it. Validate the
 // HTTP upgrade and challenge, and keep any frame bytes read with the response.
 async fn early_upgrade(
@@ -351,11 +440,6 @@ async fn websocket(
     tokio::try_join!(upload, download)?;
     Ok(())
 }
-#[derive(prost::Message)]
-struct Hunk {
-    #[prost(bytes = "bytes", tag = "1")]
-    data: Bytes,
-}
 pub async fn send_h2(s: &mut h2::SendStream<Bytes>, mut b: Bytes) -> io::Result<()> {
     while !b.is_empty() {
         s.reserve_capacity(b.len());
@@ -380,86 +464,47 @@ pub async fn h2_connect(wire: BoxStream) -> io::Result<h2::client::SendRequest<B
     tokio::spawn(conn);
     Ok(client)
 }
-async fn grpc(wire: BoxStream, uri: &Uri) -> io::Result<BoxStream> {
-    use prost::Message as _;
-    let mut h = h2_connect(wire)
-        .await?
-        .ready()
-        .await
-        .map_err(io::Error::other)?;
-    let req = Request::post(uri)
-        .version(Version::HTTP_2)
-        .header("content-type", "application/grpc")
-        .header("te", "trailers")
-        .body(())
-        .map_err(io::Error::other)?;
-    let (resp, mut tx) = h.send_request(req, false).map_err(io::Error::other)?;
-    Ok(pipe(move |app| async move {
-        let (mut reader, mut writer) = tokio::io::split(app);
-        let up = async {
-            let mut data = vec![0; 32768];
-            loop {
-                let n = reader.read(&mut data).await?;
-                if n == 0 {
-                    break;
+#[cfg(test)]
+mod upgrade_tests {
+    use super::*;
+    #[tokio::test]
+    async fn raw_upgrade_validates_101_and_preserves_coalesced_bytes() {
+        for fast in [false, true] {
+            let opts: WsOptions = serde_json::from_value(serde_json::json!({
+                "path":"/raw?x=1","headers":{"Host":"virtual.test"},
+                "v2ray-http-upgrade":true,"v2ray-http-upgrade-fast-open":fast
+            }))
+            .unwrap();
+            let carrier = Carrier::new(
+                Some(if fast { "ws" } else { "httpupgrade" }),
+                Some(opts),
+                None,
+                "server.test",
+                false,
+                Kind::Vless,
+            )
+            .unwrap();
+            let (a, mut b) = tokio::io::duplex(2048);
+            let server = tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(b.read_u8().await.unwrap())
                 }
-                let hunk = Hunk {
-                    data: Bytes::copy_from_slice(&data[..n]),
-                };
-                let mut buf = Vec::with_capacity(5 + hunk.encoded_len());
-                buf.push(0);
-                buf.extend_from_slice(&(hunk.encoded_len() as u32).to_be_bytes());
-                hunk.encode(&mut buf).map_err(io::Error::other)?;
-                send_h2(&mut tx, buf.into()).await?;
-            }
-            tx.send_data(Bytes::new(), true).map_err(io::Error::other)
-        };
-        let down = async {
-            let response = resp.await.map_err(io::Error::other)?;
-            if response.status() != 200
-                || response
-                    .headers()
-                    .get("grpc-status")
-                    .is_some_and(|s| s != "0")
-            {
-                return Err(invalid("gRPC request refused"));
-            }
-            let mut rx = response.into_body();
-            let mut pending = BytesMut::new();
-            while let Some(chunk) = rx.data().await {
-                let bytes = chunk.map_err(io::Error::other)?;
-                pending.extend_from_slice(&bytes);
-                rx.flow_control()
-                    .release_capacity(bytes.len())
-                    .map_err(io::Error::other)?;
-                while pending.len() >= 5 {
-                    let n = u32::from_be_bytes(pending[1..5].try_into().unwrap()) as usize;
-                    if pending[0] != 0 || n > 4 << 20 {
-                        return Err(invalid("invalid gRPC message"));
-                    }
-                    if pending.len() < n + 5 {
-                        break;
-                    }
-                    pending.advance(5);
-                    let hunk =
-                        Hunk::decode(pending.split_to(n).freeze()).map_err(io::Error::other)?;
-                    writer.write_all(&hunk.data).await?;
+                let head = String::from_utf8(head).unwrap();
+                assert!(head.starts_with("GET /raw?x=1 HTTP/1.1\r\nHost: virtual.test"));
+                assert!(!head.to_lowercase().contains("sec-websocket-key"));
+                if fast {
+                    assert_eq!(b.read_u8().await.unwrap(), 0xfe)
                 }
-            }
-            if !pending.is_empty()
-                || rx
-                    .trailers()
-                    .await
-                    .map_err(io::Error::other)?
-                    .as_ref()
-                    .and_then(|t| t.get("grpc-status"))
-                    .is_some_and(|s| s != "0")
-            {
-                return Err(invalid("incomplete or unsuccessful gRPC stream"));
-            }
-            writer.shutdown().await
-        };
-        tokio::try_join!(up, down)?;
-        Ok(())
-    }))
+                b.write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n\xfa").await.unwrap();
+                if !fast {
+                    assert_eq!(b.read_u8().await.unwrap(), 0xfe)
+                }
+            });
+            let mut raw = carrier.open(Box::new(a)).await.unwrap();
+            raw.write_all(&[0xfe]).await.unwrap();
+            assert_eq!(raw.read_u8().await.unwrap(), 0xfa);
+            server.await.unwrap();
+        }
+    }
 }

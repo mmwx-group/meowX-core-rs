@@ -83,6 +83,7 @@ pub async fn run<N: Network>(
     cfg: Arc<Config>,
     net: Arc<N>,
     mtu: usize,
+    normalized: bool,
 ) -> io::Result<()> {
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
         .enable_tcp(true)
@@ -97,7 +98,8 @@ pub async fn run<N: Network>(
     drivers.spawn(async move {
         let mut ipv6 = crate::ipv6_packets::Decoder::default();
         while let Some(p) = input.recv().await {
-            if let Some(p) = ipv6.accept(p, std::time::Instant::now()) {
+            if let Some(p) = if normalized {Some(p)} else {ipv6.accept(p, std::time::Instant::now())} {
+                crate::flow_context::observe_packet(&p);
                 sink.send(p).await?;
             }
         }
@@ -115,37 +117,71 @@ pub async fn run<N: Network>(
             Some((stream,src,dst))=tcp.next()=> {
                 if workers.len()>=192 {continue}
                 let (cfg,net)=(cfg.clone(),net.clone());
-                workers.spawn(async move {
+                workers.spawn(crate::flow_context::Facts::new(src,dst,false,"Tun").scope(async move {
                     let result = match (src,dst) {
                         (SocketAddr::V4(s),SocketAddr::V4(d)) => relay::relay(stream,Flow{src:s,dst:d},&cfg,&*net).await,
-                        (SocketAddr::V6(s),SocketAddr::V6(d)) => {
-                            let host = crate::dns::remembered(dst.ip()).unwrap_or_default();
-                            let target = cfg.select_v6(s,d,false,&host);
-                            let (meter,stop) = crate::observe::Traffic::addresses(src,dst,&cfg,target,"Tun",&host,"tcp");
-                            let app = crate::observe::Metered::tracked(stream,meter);
-                            let literal = d.ip().to_string();
+                        (SocketAddr::V6(_),SocketAddr::V6(d)) if cfg.hijacks_dns(d.port()) => {
+                            // IPv6 的 TCP 53 也由内核 DNS 就地应答（DNS over TCP）
+                            let (meter,_stop) = crate::observe::Traffic::addresses(src,dst,&cfg,crate::config::Target::Direct,"Tun","","tcp");
+                            crate::dns::tcp(crate::observe::Metered::tracked(stream,meter),&cfg,&*net).await
+                        },
+                        (SocketAddr::V6(s),SocketAddr::V6(d)) => async {
+                            let fake=crate::fake_ip::resolve6(*d.ip())?;
+                            let host = fake.as_ref().map(|(name,_)|name.clone()).or_else(||crate::dns::remembered(dst.ip())).unwrap_or_default();
+                            let mut stream=stream;
+                            let preface=cfg.sniffer.inspect(&mut stream,src.ip(),dst,&host).await?;
+                            let host=if preface.host.is_empty(){host}else{preface.host};
+                            let http=preface.http.as_ref().map(|(a,b)|(a.as_str(),b.as_str()));
+                            let (decision,remote)=if let Some((original,real))=fake{
+                                let first=cfg.decide_named6(s,d,false,&original,false);
+                                if first.as_ref().is_some_and(|r|!matches!(r.target,crate::config::Target::Direct)){
+                                    (first.unwrap(),original)
+                                }else{
+                                    let real=match real{Some(v)=>v,None=>crate::dns::direct6(&cfg,&original,&*net).await?};
+                                    crate::fake_ip::remember6(*d.ip(),&original,real);
+                                    let endpoint=SocketAddrV6::new(real,d.port(),0,0);
+                                    (first.or_else(||cfg.decide_named6(s,endpoint,false,&original,true)).ok_or(crate::config::invalid("unresolved IPv6 route"))?,real.to_string())
+                                }
+                            }else{(cfg.decide_v6_http(s,d,false,&host,http),if preface.replace {host.clone()}else{d.ip().to_string()})};
+                            let target = decision.target;
+                            let (meter,stop) = crate::observe::Traffic::addresses(src,dst,&cfg,decision,"Tun",&host,"tcp");
+                            let app = crate::observe::Metered::tracked(stream,meter).prefixed(preface.bytes);
+                            let session=app.session();
+
                             tokio::select! {
-                                result=relay::forward(app,ports(s,d),&cfg,&*net,target,Command::Tcp(Some(&literal)),vec![])=>result,
+                                result=relay::forward(app,ports(s,d),&cfg,&*net,target,Command::Tcp(Some(&remote)),vec![])=>{if let Some(s)=&session{s.finish(&result);} result},
                                 _=stop=>Ok(())
                             }
-                        },
+                        }.await,
                         _=>Ok(()),
                     };
                     if let Err(e)=result {crate::observe::log("warning",&format!("TCP {dst}: {e}"));}
-                });
+                }));
             },
             Some((body,src,dst))=datagrams.next()=>match(src,dst) {
-                (SocketAddr::V6(s),SocketAddr::V6(d))=>hub.send_v6(s,d,&body,&cfg,net.clone(),mtu),
+                (SocketAddr::V6(s),SocketAddr::V6(d))=>if cfg.hijacks_dns(d.port()) {
+                    // IPv6 的 53 端口同样就地应答（同 iOS）
+                    if workers.len()<192 {
+                        let (cfg,net,output)=(cfg.clone(),net.clone(),output.clone());
+                        workers.spawn(async move {if let Ok(a)=crate::dns::tun_datagram(s.into(),d.into(),&cfg,&body,&*net).await {
+                            for p in udp6_reply(d,s,&a,mtu) {let _=output.send(p).await;}
+                        }});
+                    } else if let Some(answer)=crate::dns::busy(src,dst,&cfg,&body) {
+                        for packet in udp6_reply(d,s,&answer,mtu){let _=output.try_send(packet);}
+                    }
+                } else {hub.send_v6(s,d,&body,&cfg,net.clone(),mtu)},
                 (SocketAddr::V4(s),SocketAddr::V4(d))=>{
                     let flow=Flow{src:s,dst:d};
-                    if cfg.local_dns(d).is_some() {
+                    if cfg.local_dns(d).is_some() || cfg.hijacks_dns(d.port()) {
                         if workers.len()<192 {
                             let (cfg,net,output)=(cfg.clone(),net.clone(),output.clone());
-                            workers.spawn(async move {if let Ok(a)=crate::dns::lookup(&cfg,&body,&*net).await {
+                            workers.spawn(async move {if let Ok(a)=crate::dns::tun_lookup(flow,&cfg,&body,&*net).await {
                                 if let Some(p)=crate::udp::response(flow,&a,65535) {
                                     for fragment in crate::ipv4_fragments::split(p,mtu){let _=output.send(fragment).await;}
                                 }
                             }});
+                        } else if let Some(answer)=crate::dns::busy(src,dst,&cfg,&body) {
+                            if let Some(packet)=crate::udp::response(flow,&answer,mtu){let _=output.try_send(packet);}
                         }
                     } else {hub.send(flow,&body,&cfg,net.clone());}
                 },_=>{},

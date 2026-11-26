@@ -35,6 +35,9 @@ pub fn user_agent() -> String {
 }
 
 pub(crate) async fn socket(cfg: Arc<Config>, target: Target, url: &Url) -> io::Result<BoxStream> {
+    socket_path(cfg,target,url,None).await
+}
+pub(crate) async fn socket_path(cfg:Arc<Config>,target:Target,url:&Url,probe:Option<crate::chain_health::Probe>)->io::Result<BoxStream>{
     let port = url
         .port_or_known_default()
         .ok_or(invalid("provider port missing"))?;
@@ -72,8 +75,10 @@ pub(crate) async fn socket(cfg: Arc<Config>, target: Target, url: &Url) -> io::R
                     src: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
                     dst,
                 };
+                let mut client=Metered::hop(local);
+                client.probe=probe;
                 relay::forward(
-                    Metered::hop(local),
+                    client,
                     flow,
                     &cfg,
                     &SystemNet,

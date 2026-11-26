@@ -38,6 +38,15 @@ public final class RustTunnel implements Closeable {
         return MeshIdentity.load(service, namespace, fresh);
     }
 
+    private String networkLabel() {
+        android.net.ConnectivityManager cm=service.getSystemService(android.net.ConnectivityManager.class);
+        android.net.NetworkCapabilities caps=cm==null || underlying==null?null:cm.getNetworkCapabilities(underlying);
+        if(caps==null) return "";
+        if(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI)) return "Wi-Fi";
+        if(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)) return "移动网络";
+        if(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) return "以太网";
+        return "其他网络";
+    }
     private byte[] resolve6(String host) throws IOException {
         Network current = underlying;
         if (current == null) throw new IOException("A physical Network is required for proxy DNS");
@@ -84,6 +93,28 @@ public final class RustTunnel implements Closeable {
             }
         }
         return false;
+    }
+
+    private String flowOwner(int protocol, String src, int srcPort, String dst, int dstPort) {
+        if (android.os.Build.VERSION.SDK_INT < 29) return "";
+        try {
+            android.net.ConnectivityManager cm = service.getSystemService(android.net.ConnectivityManager.class);
+            int uid = cm.getConnectionOwnerUid(protocol, new java.net.InetSocketAddress(src, srcPort),
+                    new java.net.InetSocketAddress(dst, dstPort));
+            if (uid < 0) return "";
+            String[] packages = service.getPackageManager().getPackagesForUid(uid);
+            if (packages == null || packages.length != 1) return uid + "||";
+            String name = packages[0];
+            String path = "";
+            try {
+                path = service.getPackageManager().getApplicationInfo(name, 0).sourceDir;
+            } catch (android.content.pm.PackageManager.NameNotFoundException ignored) {
+                // A package can disappear after the socket owner has been queried.
+            }
+            return uid + "|" + name + "|" + path;
+        } catch (RuntimeException ignored) {
+            return "";
+        }
     }
 
     private boolean protectSocket(int fd) throws IOException {

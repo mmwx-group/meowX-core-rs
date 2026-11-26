@@ -157,13 +157,15 @@ impl Method {
     }
     pub(crate) async fn udp(
         &self,
-        cfg: &Config,
+        cfg: &std::sync::Arc<Config>,
         node: &Proxy,
         net: &impl Network,
         assoc: &Association,
         mut queue: mpsc::Receiver<Datagram>,
     ) -> io::Result<()> {
-        let socket = crate::udp::node_socket(cfg, node, net).await?;
+        let endpoint = crate::udp::node_address(cfg, node, net).await?;
+        let socket =
+            crate::udp::packet_socket(cfg, cfg.packet_parent(node)?, endpoint.into(), net).await?;
         let mut id = [0; 8];
         fill(&mut id)?;
         let mut sequence = 0u64;

@@ -89,20 +89,41 @@ struct SessionKey {
     index: Option<usize>,
     config_id: usize,
 }
+// Allow a scheduling burst without letting a slow uplink accumulate unbounded payloads.
+// The process-wide budget is charged before copying and released with the datagram.
+const ASSOCIATION_BURST: usize = 128;
+static QUEUED_BYTES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)));
+static QUEUE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub(crate) fn queue_drops() -> u64 {
+    QUEUE_DROPS.load(std::sync::atomic::Ordering::Relaxed)
+}
 pub(crate) struct Datagram {
+    _budget: tokio::sync::OwnedSemaphorePermit,
     pub dst: SocketAddrV4,
     pub payload: Vec<u8>,
     pub reply_as: Option<SocketAddrV4>,
 }
 #[derive(Clone, Copy)]
 enum Inbound {
-    Tun { mtu: usize },
+    Carrier(std::net::SocketAddr),
+    NamedCarrier,
+    Tun {
+        mtu: usize,
+    },
     Socks,
-    V6 { src: SocketAddrV6, dst: SocketAddrV6, mtu: usize, socks:bool },
+    V6 {
+        src: SocketAddrV6,
+        dst: SocketAddrV6,
+        remote: SocketAddrV6,
+        mtu: usize,
+        socks: bool,
+    },
 }
 impl Inbound {
     fn frames(self, flow: Flow, body: &[u8]) -> Vec<Vec<u8>> {
         match self {
+            Self::Carrier(_) | Self::NamedCarrier => vec![body.to_vec()],
             Self::Tun { mtu } => response(flow, body, 65535)
                 .map_or_else(Vec::new, |ip| crate::ipv4_fragments::split(ip, mtu)),
             Self::V6 {dst,socks:true,..} => {
@@ -131,12 +152,50 @@ pub(crate) struct Association {
     pub remote_name: Option<String>,
     replies: mpsc::Sender<Vec<u8>>,
     inbound: Inbound,
-    pub meter: crate::observe::Traffic,
+    pub meter: Meter,
+}
+pub(crate) struct Meter(Option<crate::observe::Traffic>);
+impl Meter {
+    pub fn count(&self, n: usize, up: bool) {
+        if let Some(t) = &self.0 {
+            t.count(n, up);
+        }
+    }
 }
 impl Association {
-    pub fn destination6(&self)->Option<SocketAddrV6>{match self.inbound{Inbound::V6{dst,..}=>Some(dst), _=>None}}
+    pub fn destination6(&self) -> Option<SocketAddrV6> {
+        match self.inbound {
+            Inbound::V6 { remote, .. } | Inbound::Carrier(std::net::SocketAddr::V6(remote)) => {
+                Some(remote)
+            }
+            _ => None,
+        }
+    }
     pub fn named_reply(&self, port: u16) -> Option<SocketAddrV4> {
         (self.remote_name.is_some() && self.endpoint.port() == port).then_some(self.endpoint)
+    }
+    pub fn v4_reply(&self, source: SocketAddrV4) -> Option<SocketAddrV4> {
+        if matches!(self.inbound, Inbound::NamedCarrier) {
+            return self.named_reply(source.port());
+        }
+        if let Inbound::Carrier(expected) = self.inbound {
+            return (expected == std::net::SocketAddr::V4(source)).then_some(source);
+        }
+        Some(source)
+    }
+    pub fn v6_reply(&self, ip: &[u8], port: u16) -> Option<SocketAddrV4> {
+        if let Inbound::Carrier(expected) = self.inbound {
+            let ip = std::net::Ipv6Addr::from(<[u8; 16]>::try_from(ip).ok()?);
+            return (expected == std::net::SocketAddr::from((ip, port))).then_some(self.endpoint);
+        }
+        self.named_reply(port)
+    }
+    pub fn domain_reply(&self, name: &[u8], port: u16) -> Option<SocketAddrV4> {
+        if matches!(self.inbound, Inbound::Carrier(_)) || (matches!(self.inbound, Inbound::NamedCarrier) &&
+            !self.remote_name.as_ref().is_some_and(|h| h.as_bytes().eq_ignore_ascii_case(name))) {
+            return None;
+        }
+        self.named_reply(port)
     }
     pub fn socks_source(&self, bytes: &[u8]) -> Option<(SocketAddrV4, usize)> {
         let end = match bytes.first()? {
@@ -147,12 +206,14 @@ impl Association {
         };
         let port = u16::from_be_bytes(bytes.get(end..end + 2)?.try_into().ok()?);
         let source = if bytes[0] == 1 {
-            SocketAddrV4::new(
+            self.v4_reply(SocketAddrV4::new(
                 Ipv4Addr::from(<[u8; 4]>::try_from(&bytes[1..5]).ok()?),
                 port,
-            )
+            ))?
+        } else if bytes[0] == 4 {
+            self.v6_reply(&bytes[1..17], port)?
         } else {
-            self.named_reply(port)?
+            self.domain_reply(&bytes[2..end],port)?
         };
         Some((source, end + 2))
     }
@@ -167,14 +228,16 @@ impl Association {
     ) -> io::Result<()> {
         if !self.shared
             && source != self.endpoint
-            && !(self.remote_name.is_some() && source.port() == self.endpoint.port())
+            && !(self.remote_name.is_some()
+                && !matches!(self.inbound, Inbound::Carrier(_))
+                && source.port() == self.endpoint.port())
         {
             return Ok(());
         }
         let ip = source.ip();
         if source.port() == 0
             || ip.is_multicast()
-            || (ip.is_unspecified() && !matches!(self.inbound, Inbound::V6 { .. }))
+            || (ip.is_unspecified() && self.destination6().is_none())
             || ip.is_broadcast()
             || (matches!(self.inbound, Inbound::Tun { .. }) && *ip == *self.flow.src.ip())
         {
@@ -215,19 +278,15 @@ enum Relay {
     Direct,
 }
 impl Relay {
-    fn for_node(cfg: &Config, node: &Proxy, port: u16) -> Option<Self> {
-        let direct_dialer = node
-            .dialer
-            .as_deref()
-            .is_none_or(|n| matches!(cfg.target(n), Some(Target::Direct)));
+    fn for_node(_cfg: &Config, node: &Proxy, port: u16) -> Option<Self> {
         Some(match node.kind {
             _ if node.smux.as_ref().is_some_and(|m| !m.only_tcp) => {
                 Relay::Stream(crate::datagram::Codec::Singmux)
             }
             Kind::Wireguard | Kind::Tailscale if node.udp => Relay::Mesh,
-            Kind::Hysteria2 if direct_dialer => Relay::Hysteria2,
-            Kind::Socks5 if node.udp && direct_dialer && node.xhttp.is_none() => Relay::Socks5,
-            Kind::Ss if node.udp && node.shadow_tls.is_none() && direct_dialer => {
+            Kind::Hysteria2 => Relay::Hysteria2,
+            Kind::Socks5 if node.udp && node.xhttp.is_none() => Relay::Socks5,
+            Kind::Ss if node.udp && node.shadow_tls.is_none() => {
                 Relay::Shadowsocks
             }
             _ => match crate::datagram::Codec::for_proxy(node, port) {
@@ -267,6 +326,123 @@ pub(crate) async fn node_socket(
     socket.connect(node_address(cfg, node, net).await?).await?;
     Ok(socket)
 }
+pub(crate) enum PacketSocket {
+    Direct(UdpSocket),
+    Via {
+        out: mpsc::Sender<Vec<u8>>,
+        incoming: tokio::sync::Mutex<mpsc::Receiver<Vec<u8>>>,
+        job: tokio::task::JoinHandle<()>,
+    },
+}
+impl Drop for PacketSocket {
+    fn drop(&mut self) {
+        if let Self::Via { job, .. } = self {
+            job.abort();
+        }
+    }
+}
+impl PacketSocket {
+    pub async fn send(&self, bytes: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(sock) => sock.send(bytes).await,
+            Self::Via { out, .. } => {
+                out.send(bytes.to_vec())
+                    .await
+                    .map_err(|_| io::ErrorKind::BrokenPipe)?;
+                Ok(bytes.len())
+            }
+        }
+    }
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Direct(sock) => sock.recv(buf).await,
+            Self::Via { incoming, .. } => {
+                let data = incoming
+                    .lock()
+                    .await
+                    .recv()
+                    .await
+                    .ok_or(io::ErrorKind::UnexpectedEof)?;
+                if data.len() > buf.len() {
+                    return Err(invalid("oversized datagram from dialer"));
+                }
+                buf[..data.len()].copy_from_slice(&data);
+                Ok(data.len())
+            }
+        }
+    }
+}
+pub(crate) fn packet_socket<'a, N: Network>(
+    cfg: &'a Arc<Config>,
+    parent: Target,
+    endpoint: std::net::SocketAddr,
+    net: &'a N,
+) -> futures_util::future::BoxFuture<'a, io::Result<PacketSocket>> {
+    packet_channel(cfg,parent,endpoint,None,net)
+}
+
+pub(crate) fn can_name(cfg: &Config, node: &Proxy, port: u16) -> bool {
+    !matches!(Relay::for_node(cfg,node,port), None | Some(Relay::Direct | Relay::Mesh | Relay::Stream(crate::datagram::Codec::Snell)))
+}
+
+pub(crate) fn packet_channel<'a, N: Network>(
+    cfg: &'a Arc<Config>, parent: Target, endpoint: std::net::SocketAddr, name: Option<String>, net: &'a N,
+) -> futures_util::future::BoxFuture<'a, io::Result<PacketSocket>> {
+    Box::pin(async move {
+        if matches!(parent, Target::Direct) {
+            if name.is_some() { return Err(invalid("named channel requires a proxy")); }
+            let bind = if endpoint.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            let raw = std::net::UdpSocket::bind(bind)?;
+            raw.set_nonblocking(true)?;
+            net.protect_to(crate::socket::handle(&raw), endpoint.ip())?;
+            let sock = UdpSocket::from_std(raw)?;
+            sock.connect(endpoint).await?;
+            return Ok(PacketSocket::Direct(sock));
+        }
+        let Target::Proxy(index) = parent else {
+            return Err(invalid("UDP dialer rejected"));
+        };
+        if !supported(cfg, &cfg.proxies[index]) {
+            return Err(invalid("selected dialer cannot carry datagrams"));
+        }
+        if name.is_some() && !can_name(cfg,&cfg.proxies[index],endpoint.port()) {
+            return Err(invalid("selected UDP dialer requires an IP address"));
+        }
+        let inbound = if name.is_some() { Inbound::NamedCarrier } else { Inbound::Carrier(endpoint) };
+        let host = name.unwrap_or_default();
+        let destination = match endpoint {
+            std::net::SocketAddr::V4(ip) => ip,
+            std::net::SocketAddr::V6(ip) => SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, ip.port()),
+        };
+        let (mut hub, incoming) = Hub::with_inbound(inbound);
+        let cfg = cfg.clone();
+        let net = Arc::new(net.clone());
+        let (out, mut from_caller) = mpsc::channel::<Vec<u8>>(16);
+        let job = tokio::spawn(async move {
+            let flow = Flow {
+                src: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+                dst: destination,
+            };
+            loop {
+                tokio::select! {
+                    item=from_caller.recv()=>match item{
+                        None=>break,Some(bytes)=>{hub.dispatch(flow,destination,host.clone(),false,parent.into(),inbound,&bytes,&cfg,net.clone());if hub.workers.is_empty(){break;}}
+                    },
+                    _=hub.workers.join_next(),if !hub.workers.is_empty()=>break
+                }
+            }
+        });
+        Ok(PacketSocket::Via {
+            out,
+            incoming: tokio::sync::Mutex::new(incoming),
+            job,
+        })
+    })
+}
 fn protected_socket(net: &impl Network) -> io::Result<UdpSocket> {
     let raw = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     raw.set_nonblocking(true)?;
@@ -276,6 +452,8 @@ fn protected_socket(net: &impl Network) -> io::Result<UdpSocket> {
 pub struct Hub {
     connections: HashMap<SessionKey, mpsc::Sender<Datagram>>,
     workers: JoinSet<SessionKey>,
+    pending6: HashMap<(SocketAddrV6, SocketAddrV6), mpsc::Sender<Vec<u8>>>,
+    resolving6: JoinSet<(SocketAddrV6, SocketAddrV6)>,
     returned: mpsc::Sender<Vec<u8>>,
     inbound: Inbound,
 }
@@ -292,6 +470,7 @@ impl Hub {
             Self {
                 connections: HashMap::new(),
                 workers: JoinSet::new(),
+                pending6:Default::default(),resolving6:JoinSet::new(),
                 returned,
                 inbound,
             },
@@ -315,6 +494,29 @@ impl Hub {
         net: Arc<N>,
         name: Option<&str>,
     ) {
+        let kind = if matches!(self.inbound, Inbound::Socks) {
+            "Socks5"
+        } else {
+            "Tun"
+        };
+        let mut facts =
+            crate::flow_context::Facts::new(crate::flow_context::source(flow.src.into()), flow.dst.into(), true, kind);
+        if matches!(self.inbound, Inbound::Socks) {
+            let _ = crate::flow_context::INBOUND.try_with(|parent| {
+                facts.port = parent.port;
+                facts.user.clone_from(&parent.user);
+            });
+        }
+        crate::flow_context::INBOUND.sync_scope(facts, || self.send_v4(flow, data, cfg, net, name))
+    }
+    fn send_v4<N: Network>(
+        &mut self,
+        flow: Flow,
+        data: &[u8],
+        cfg: &Arc<Config>,
+        net: Arc<N>,
+        name: Option<&str>,
+    ) {
         if !cfg.mesh_zones.is_empty() && cfg.local_dns(flow.dst).is_some() {
             if let Some(answer) = crate::mesh_dns::answer(cfg, data) {
                 for packet in self.inbound.frames(flow, &answer) {
@@ -329,9 +531,37 @@ impl Hub {
         let mut endpoint = cfg.local_dns(flow.dst).unwrap_or(flow.dst);
         let (host, original_ip, fake) = match crate::fake_ip::resolve(*flow.dst.ip()) {
             Err(_) => return,
-            Ok(Some((host, ip))) => {
+            Ok(Some((host, Some(ip)))) => {
                 endpoint.set_ip(ip);
                 (host, false, true)
+            }
+            // fake-ip 立即应答的假地址还没有真实地址：只按域名分流。走代理且出站能带域名时直接发（域名在远端解析）；
+            // 要 IP（IP 类规则、直连、Snell 这类只认 IP 的）就在后台解析一次记回 fake_ip，这一包丢掉，App 重发时就有了
+            Ok(Some((host, None))) => {
+                let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, flow.dst.port());
+                let target = cfg.decide_http(flow.src, unresolved, true, &host, None, false, false);
+                let by_name = matches!(target.as_ref().map(|r|r.target), Some(Target::Proxy(i))
+                    if Relay::for_node(cfg, &cfg.proxies[i], flow.dst.port())
+                        .is_some_and(|r| !matches!(r, Relay::Direct | Relay::Stream(crate::datagram::Codec::Snell))
+                            && (!matches!(r, Relay::Stream(crate::datagram::Codec::Trojan)) || cfg.proxies[i].udp_remote_dns)));
+                if let (true, Some(target)) = (by_name, target) {
+                    self.dispatch(flow, flow.dst, host, true, target, self.inbound, data, cfg, net);
+                } else {
+                    let (cfg, fake) = (cfg.clone(), *flow.dst.ip());
+                    tokio::spawn(async move {
+                        if let Ok(Ok(ips)) = tokio::time::timeout(
+                            std::time::Duration::from_secs(8),
+                            crate::dns::resolve_direct(&cfg, &host, net.as_ref()),
+                        )
+                        .await
+                        {
+                            if let Some(ip) = ips.first() {
+                                crate::fake_ip::set_real(fake, *ip);
+                            }
+                        }
+                    });
+                }
+                return;
             }
             Ok(None) if name.is_some() => (name.unwrap().to_owned(), false, false),
             Ok(None) => (
@@ -340,23 +570,145 @@ impl Hub {
                 false,
             ),
         };
-        let target = cfg.select_with_origin(flow.src, endpoint, true, &host, original_ip);
+        let host = if fake {
+            host
+        } else {
+            cfg.sniffer
+                .datagram(flow.src.into(), flow.dst.into(), &host, data)
+                .unwrap_or(host)
+        };
+        let target = cfg
+            .decide_http(flow.src, endpoint, true, &host, None, original_ip, true)
+            .unwrap_or_else(|| Target::Reject.into());
         self.dispatch(flow, endpoint, host, fake, target, self.inbound, data, cfg, net);
     }
-    pub fn send_v6<N: Network>(&mut self, src: SocketAddrV6, dst: SocketAddrV6,
-        data: &[u8], cfg: &Arc<Config>, net: Arc<N>, mtu: usize) {
+    pub fn send_v6<N: Network>(
+        &mut self,
+        src: SocketAddrV6,
+        dst: SocketAddrV6,
+        data: &[u8],
+        cfg: &Arc<Config>,
+        net: Arc<N>,
+        mtu: usize,
+    ) {
+        match crate::fake_ip::resolve6(*dst.ip()) {
+            Err(_) => return,
+            Ok(Some((host, real))) => {
+                while let Some(Ok(key)) = self.resolving6.try_join_next() {
+                    self.pending6.remove(&key);
+                }
+                if let Some(tx) = self.pending6.get(&(src, dst)) {
+                    let _ = tx.try_send(data.to_vec());
+                    return;
+                }
+                if self.pending6.len() >= 128 {
+                    return;
+                }
+                let (tx, mut rx) = mpsc::channel::<Vec<u8>>(16);
+                let _ = tx.try_send(data.to_vec());
+                self.pending6.insert((src, dst), tx);
+                let cfg = cfg.clone();
+                let returned = self.returned.clone();
+                let socks = matches!(self.inbound, Inbound::Socks);
+                let task = async move {
+                    let real = match real {
+                        Some(v) => v,
+                        None => match crate::dns::direct6(&cfg, &host, &*net).await {
+                            Ok(v) => v,
+                            Err(_) => return (src, dst),
+                        },
+                    };
+                    crate::fake_ip::remember6(*dst.ip(), &host, real);
+                    let remote = SocketAddrV6::new(real, dst.port(), 0, 0);
+                    let Some(decision) = cfg.decide_named6(src, remote, true, &host, true) else {
+                        return (src, dst);
+                    };
+                    let inbound = Inbound::V6 {
+                        src,
+                        dst,
+                        remote,
+                        mtu,
+                        socks,
+                    };
+                    let (mut inner, _unused) = Self::with_inbound(inbound);
+                    inner.returned = returned;
+                    let flow = crate::ip_stack::ports(src, dst);
+                    loop {
+                        tokio::select! {
+                            item=rx.recv()=>match item{
+                                Some(bytes)=>{inner.dispatch(flow,flow.dst,host.clone(),false,decision.clone(),inbound,&bytes,&cfg,net.clone());if inner.workers.is_empty(){break}},
+                                None=>break
+                            },
+                            _=inner.workers.join_next(),if !inner.workers.is_empty()=>break,
+                        }
+                    }
+                    (src, dst)
+                };
+                self.resolving6.spawn(
+                    crate::flow_context::Facts::new(
+                        src.into(),
+                        dst.into(),
+                        true,
+                        if socks { "Socks5" } else { "Tun" },
+                    )
+                    .scope(task),
+                );
+                return;
+            }
+            Ok(None) => {}
+        }
+        let kind = if matches!(self.inbound, Inbound::Socks) {
+            "Socks5"
+        } else {
+            "Tun"
+        };
+        crate::flow_context::INBOUND.sync_scope(
+            crate::flow_context::Facts::new(src.into(), dst.into(), true, kind),
+            || {
         let host = crate::dns::remembered((*dst.ip()).into()).unwrap_or_default();
-        let target = cfg.select_v6(src, dst, true, &host);
+                let host = cfg
+                    .sniffer
+                    .datagram(src.into(), dst.into(), &host, data)
+                    .unwrap_or(host);
+                let target = cfg.decide_v6(src, dst, true, &host);
         let flow = crate::ip_stack::ports(src, dst);
-        self.dispatch(flow, flow.dst, host, false, target, Inbound::V6{src, dst, mtu,socks:matches!(self.inbound,Inbound::Socks)}, data, cfg, net);
+                self.dispatch(
+                    flow,
+                    flow.dst,
+                    host,
+                    false,
+                    target,
+                    Inbound::V6 {
+                        src,
+                        dst,
+                        remote: dst,
+                        mtu,
+                        socks: matches!(self.inbound, Inbound::Socks),
+                    },
+                    data,
+                    cfg,
+                    net,
+                );
+            },
+        );
     }
-    fn dispatch<N: Network>(&mut self, flow: Flow, endpoint: SocketAddrV4, host: String,
-        fake: bool, target: Target, inbound: Inbound, data: &[u8], cfg: &Arc<Config>, net: Arc<N>) {
+    fn dispatch<N: Network>(
+        &mut self,
+        flow: Flow,
+        endpoint: SocketAddrV4,
+        host: String,
+        fake: bool,
+        decision: crate::config::Decision,
+        inbound: Inbound,
+        data: &[u8],
+        cfg: &Arc<Config>,
+        net: Arc<N>,
+    ) {
         while let Some(Ok(key)) = self.workers.try_join_next() {
             self.connections.remove(&key);
         }
         let v6 = match inbound { Inbound::V6 {src, dst, ..} => Some((src, dst)), _ => None };
-        let (index, relay) = match target {
+        let (index, relay) = match decision.target {
             Target::Direct => (None, Relay::Direct),
             Target::Reject => return,
             Target::Proxy(i) => {
@@ -368,18 +720,30 @@ impl Hub {
             }
         };
         let direct_fake = fake && matches!(relay, Relay::Direct);
-        let shared = v6.is_none() && (direct_fake
-            || (!fake
-                && endpoint == flow.dst
-                && !matches!(relay, Relay::Stream(crate::datagram::Codec::Length))));
-        let use_domain = !matches!(relay, Relay::Stream(crate::datagram::Codec::Trojan)) ||
-            index.is_some_and(|i|cfg.proxies[i].udp_remote_dns);
-        let remote_name = v6.map(|(_,dst)|dst.ip().to_string()).or_else(|| (use_domain && fake
-            && !matches!(
-                relay,
-                Relay::Direct | Relay::Stream(crate::datagram::Codec::Snell)
-            ))
-        .then(|| host.clone()));
+        let shared = !matches!(inbound, Inbound::Carrier(_) | Inbound::NamedCarrier)
+            && v6.is_none()
+            && (direct_fake
+                || (!fake
+                    && endpoint == flow.dst
+                    && !matches!(relay, Relay::Stream(crate::datagram::Codec::Length))));
+        let use_domain = !matches!(relay, Relay::Stream(crate::datagram::Codec::Trojan))
+            || index.is_some_and(|i| cfg.proxies[i].udp_remote_dns);
+        let remote_name = match inbound {
+            Inbound::NamedCarrier => Some(host.clone()),
+            Inbound::V6 { remote, .. } | Inbound::Carrier(std::net::SocketAddr::V6(remote)) => {
+                Some(remote.ip().to_string())
+            }
+            _ if use_domain
+                && fake
+                && !matches!(
+                    relay,
+                    Relay::Direct | Relay::Stream(crate::datagram::Codec::Snell)
+                ) =>
+            {
+                Some(host.clone())
+            }
+            _ => None,
+        };
         let key = SessionKey {
             v6,
             source: flow.src,
@@ -387,7 +751,16 @@ impl Hub {
             index,
             config_id: Arc::as_ptr(cfg) as usize,
         };
+        if self.connections.get(&key).is_some_and(|tx| tx.capacity() == 0) {
+            QUEUE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let Ok(budget) = QUEUED_BYTES.clone().try_acquire_many_owned(data.len().max(1) as u32) else {
+            QUEUE_DROPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return;
+        };
         let packet = Datagram {
+            _budget: budget,
             dst: endpoint,
             payload: data.to_vec(),
             reply_as: direct_fake.then_some(flow.dst),
@@ -400,10 +773,31 @@ impl Hub {
             return;
         }
         let (src, dst) = v6.map(|(s,d)|(s.into(),d.into())).unwrap_or((flow.src.into(),flow.dst.into()));
-        let (meter, stop) = crate::observe::Traffic::addresses(src, dst, cfg, target,
-            if matches!(inbound, Inbound::Socks|Inbound::V6{socks:true,..}) { "Socks5" } else { "Tun" }, &host, "udp");
+        let record = (!matches!(inbound, Inbound::Carrier(_) | Inbound::NamedCarrier)).then(|| {
+            crate::observe::Traffic::addresses(
+                src,
+                dst,
+                cfg,
+                decision,
+                if matches!(inbound, Inbound::Socks | Inbound::V6 { socks: true, .. }) {
+                    "Socks5"
+                } else {
+                    "Tun"
+                },
+                &host,
+                "udp",
+            )
+        });
+        let (meter, stop) = record.unzip();
+        let stop = async move {
+            if let Some(stop) = stop {
+                let _ = stop.await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
         let cfg = cfg.clone();
-        let (tx, rx) = mpsc::channel(16);
+        let (tx, rx) = mpsc::channel(ASSOCIATION_BURST);
         let _ = tx.try_send(packet);
         self.connections.insert(key, tx);
         let replies = self.returned.clone();
@@ -414,22 +808,30 @@ impl Hub {
             remote_name,
             replies,
             inbound,
-            meter,
+            meter: Meter(meter),
         };
         self.workers.spawn(async move {
             let transfer = async {
                 match relay {
                     Relay::Mesh => {
-                        let index=index.unwrap();
-                        #[cfg(any(target_os="linux",windows))]
-                        if v6.is_none() && crate::desktop::active(){return crate::desktop::overlay_datagrams(&cfg.proxies[index].name,&assoc,rx).await;}
-                        crate::mesh_socket::udp(&cfg,index,&assoc,rx).await
+                        let index = index.unwrap();
+                        #[cfg(any(target_os = "linux", windows))]
+                        if assoc.destination6().is_none() && crate::desktop::active() {
+                            return crate::desktop::overlay_datagrams(
+                                &cfg.proxies[index].name,
+                                &assoc,
+                                rx,
+                            )
+                            .await;
+                        }
+                        crate::mesh_socket::udp(&cfg, index, &assoc, rx).await
                     }
                     Relay::Socks5 => {
                         socks5(&cfg, &cfg.proxies[index.unwrap()], net.as_ref(), &assoc, rx).await
                     }
                     Relay::Hysteria2 => {
                         crate::hysteria2::datagrams(
+                            &cfg,
                             &cfg.proxies[index.unwrap()],
                             net.as_ref(),
                             &assoc,
@@ -466,7 +868,7 @@ async fn direct<N: Network>(
     assoc: &Association,
     mut outbound: mpsc::Receiver<Datagram>,
 ) -> io::Result<()> {
-    if let Inbound::V6 { dst, .. } = assoc.inbound {
+    if let Inbound::V6 { remote: dst, .. } = assoc.inbound {
         let raw = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))?;
         raw.set_nonblocking(true)?;
         net.protect(crate::socket::handle(&raw))?;
@@ -515,7 +917,7 @@ async fn direct<N: Network>(
 }
 
 async fn socks5(
-    cfg: &Config,
+    cfg: &Arc<Config>,
     node: &Proxy,
     net: &impl Network,
     assoc: &Association,
@@ -524,7 +926,14 @@ async fn socks5(
     use tokio::io::{AsyncReadExt, BufReader};
     let (mut control, socket) = tokio::time::timeout(Duration::from_secs(10), async {
         let addr = node_address(cfg, node, net).await?;
+        let parent=cfg.packet_parent(node)?;
         let dial = || async {
+            if let Target::Proxy(_)=parent{
+                let (cfg,net)=(cfg.clone(),net.clone());let flow=Flow{src:assoc.flow.src,dst:addr};
+                return Ok(crate::carrier::pipe(move|inner|async move{
+                    crate::relay::forward(crate::observe::Metered::hop(inner),flow,&cfg,&net,parent,crate::relay::Command::Tcp(None),Vec::new()).await
+                }));
+            }
             let tcp = tokio::net::TcpSocket::new_v4()?;
             net.protect(crate::socket::handle(&tcp))?;
             Ok::<crate::transport::BoxStream, io::Error>(Box::new(tcp.connect(addr.into()).await?))
@@ -562,8 +971,7 @@ async fn socks5(
         let ip = address
             .filter(|ip| !ip.is_unspecified())
             .unwrap_or(*addr.ip());
-        let socket = protected_socket(net)?;
-        socket.connect(SocketAddrV4::new(ip, port)).await?;
+        let socket = packet_socket(cfg, parent, SocketAddrV4::new(ip, port).into(), net).await?;
         Ok::<_, io::Error>((control, socket))
     })
     .await??;
@@ -589,4 +997,108 @@ async fn socks5(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod packet_chain_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    /// SOCKS controls and relay ports are separate listeners. All traffic stays on loopback.
+    async fn peer(exit: bool) -> (SocketAddrV4, Arc<AtomicUsize>) {
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let port = udp.local_addr().unwrap().port();
+        let data = udp.clone();
+        let count = Arc::new(AtomicUsize::new(0));
+        let seen = count.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 2048];
+            loop {
+                let Ok((n, from)) = data.recv_from(&mut buf).await else {
+                    break;
+                };
+                if n < 10 || buf[..4] != [0, 0, 0, 1] {
+                    continue;
+                }
+                seen.fetch_add(1, Ordering::Relaxed);
+                if exit {
+                    let mut reply = buf[..10].to_vec();
+                    reply.extend_from_slice(b"reply:");
+                    reply.extend_from_slice(&buf[10..n]);
+                    data.send_to(&reply, from).await.unwrap();
+                } else {
+                    let dst = SocketAddrV4::new(
+                        Ipv4Addr::new(buf[4], buf[5], buf[6], buf[7]),
+                        u16::from_be_bytes([buf[8], buf[9]]),
+                    );
+                    assert!(dst.ip().is_loopback());
+                    let outgoing = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+                    outgoing.connect(dst).await.unwrap();
+                    outgoing.send(&buf[10..n]).await.unwrap();
+                    let mut tmp = [0; 2048];
+                    let size = outgoing.recv(&mut tmp).await.unwrap();
+                    let mut reply = buf[..10].to_vec();
+                    reply.extend_from_slice(&tmp[..size]);
+                    data.send_to(&reply, from).await.unwrap();
+                }
+            }
+        });
+        let listen = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = SocketAddrV4::new(Ipv4Addr::LOCALHOST, listen.local_addr().unwrap().port());
+        tokio::spawn(async move {
+            while let Ok((mut conn, _)) = listen.accept().await {
+                tokio::spawn(async move {
+                    let mut greeting = [0; 3];
+                    conn.read_exact(&mut greeting).await.unwrap();
+                    conn.write_all(&[5, 0]).await.unwrap();
+                    let mut head = [0; 10];
+                    conn.read_exact(&mut head).await.unwrap();
+                    assert_eq!(head[3], 1);
+                    let mut reply = vec![5, 0, 0, 1, 127, 0, 0, 1];
+                    reply.extend(port.to_be_bytes());
+                    if head[1] == 1 {
+                        let dst = SocketAddrV4::new(
+                            Ipv4Addr::new(head[4], head[5], head[6], head[7]),
+                            u16::from_be_bytes([head[8], head[9]]),
+                        );
+                        assert!(dst.ip().is_loopback());
+                        let mut next = tokio::net::TcpStream::connect(dst).await.unwrap();
+                        conn.write_all(&reply).await.unwrap();
+                        let _ = tokio::io::copy_bidirectional(&mut conn, &mut next).await;
+                    } else {
+                        assert_eq!(head[1], 3);
+                        conn.write_all(&reply).await.unwrap();
+                        let _ = conn.read_u8().await;
+                    }
+                });
+            }
+        });
+        (address, count)
+    }
+    #[tokio::test]
+    async fn two_socks_nodes_carry_both_control_and_udp_reply() {
+        let (front, front_count) = peer(false).await;
+        let (exit, exit_count) = peer(true).await;
+        let config = serde_json::json!({"proxies":[{"type":"socks5","name":"a","server":"127.0.0.1","port":front.port(),"udp":true},
+            {"type":"socks5","name":"b","server":"127.0.0.1","port":exit.port(),"udp":true,"dialer-proxy":"a"}],"rules":["MATCH,b"]});
+        let cfg = Arc::new(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap());
+        let net = Arc::new(crate::ingress::SystemNet);
+        let (mut hub, mut rx) = Hub::new(1500);
+        let flow = Flow {
+            src: "10.10.0.11:2345".parse().unwrap(),
+            dst: "192.0.2.67:4321".parse().unwrap(),
+        };
+        hub.send(flow, b"first", &cfg, net);
+        let reply = tokio::time::timeout(Duration::from_secs(4), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&reply[28..], b"reply:first");
+        assert_eq!(front_count.load(Ordering::Relaxed), 1);
+        assert_eq!(exit_count.load(Ordering::Relaxed), 1);
+    }
 }

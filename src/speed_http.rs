@@ -1,6 +1,6 @@
 use crate::{
     config::{invalid, Config, Target},
-    provider_http::socket,
+    provider_http::socket_path,
 };
 use bytes::Bytes;
 use futures_util::stream;
@@ -38,10 +38,13 @@ pub enum Payload {
 }
 impl Client {
     pub async fn open(route: &Route, url: &Url) -> io::Result<Self> {
+        Self::open_path(route,url,None).await
+    }
+    pub async fn open_path(route:&Route,url:&Url,probe:Option<crate::chain_health::Probe>)->io::Result<Self>{
         if !matches!(url.scheme(), "https" | "http") || url.host().is_none() {
             return Err(invalid("地址无效"));
         }
-        let stream = socket(route.cfg.clone(), route.target, url).await?;
+        let stream = socket_path(route.cfg.clone(), route.target, url,probe).await?;
         let (tx, conn) = http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|_| invalid("HTTP 握手失败"))?;

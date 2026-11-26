@@ -36,13 +36,12 @@ fn share_transport(
 ) {
     let net = net.to_ascii_lowercase();
     let name = match net.as_str() {
-        "httpupgrade" => "ws",
         "splithttp" => "xhttp",
         s => s,
     };
     n["network"] = json!(name);
     match name {
-        "ws" => {
+        "ws" | "httpupgrade" => {
             if let Some(v) = path {
                 n["ws-opts"]["path"] = json!(v)
             }
@@ -259,6 +258,9 @@ fn share_link(line: &str) -> Option<V> {
             get("servicename"),
             get("mode"),
         );
+        if net.eq_ignore_ascii_case("httpupgrade") && get("ed").is_some_and(|v| v == "true" || v.parse::<usize>().is_ok_and(|n| n>0)) {
+            n["ws-opts"]["v2ray-http-upgrade-fast-open"] = json!(true);
+        }
     }
     Some(n)
 }

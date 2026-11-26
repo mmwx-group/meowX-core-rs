@@ -188,14 +188,14 @@ pub(crate) fn endpoints(p: &[u8]) -> Option<(Ends, bool, usize, usize)> {
         }
         _ => return None,
     };
-    if proto == 58 && src.is_ipv6() {
+    if (src.is_ipv6() && proto == 58) || (src.is_ipv4() && proto == 1 && h >= 20) {
         if n > p.len() || n < h + 8 || p[h + 1] != 0 {
             return None;
         }
         let id = word(p, h + 4);
-        let (sport, dport) = match p[h] {
-            128 => (id, 0),
-            129 => (0, id),
+        let (sport, dport) = match (proto, p[h]) {
+            (58,128) | (1,8) => (id, 0),
+            (58,129) | (1,0) => (0, id),
             _ => return None,
         };
         return Some((
@@ -248,7 +248,7 @@ fn translate(
         }
         _ => return Err(invalid("mismatched inner address family")),
     }
-    let echo = p[0] >> 4 == 6 && p[6] == 58;
+    let echo = crate::icmp::protocol(p);
     if !echo && !udp && p[h + 13] & 2 != 0 {
         let end = h + usize::from(p[h + 12] >> 4) * 4;
         let mut opt = h + 20;
@@ -283,6 +283,7 @@ fn translate(
         p[10..12].fill(0);
         let c = checksum(add(&p[..h]));
         p[10..12].copy_from_slice(&c.to_be_bytes());
+        if echo { return Ok(()); } // ICMPv4 has no IP pseudo-header.
         add(&p[12..20]) + u32::from(p[9])
     } else {
         add(&p[8..40]) + u32::from(p[6])
@@ -322,6 +323,7 @@ fn too_big(original: &[u8], mtu: u16) -> Vec<u8> {
     msg
 }
 pub struct Hub {
+    echoes: JoinSet<()>,
     workers: HashMap<usize, mpsc::Sender<Vec<u8>>>,
     jobs: JoinSet<()>,
     replies: mpsc::Sender<Vec<u8>>,
@@ -331,6 +333,7 @@ impl Hub {
         let (replies, rx) = mpsc::channel(128);
         (
             Self {
+                echoes: JoinSet::new(),
                 workers: HashMap::new(),
                 jobs: JoinSet::new(),
                 replies,
@@ -376,11 +379,20 @@ impl Hub {
         cfg: &Arc<Config>,
         net: &Arc<N>,
     ) -> bool {
-        let Some((flow, udp, _, n)) = endpoints(p) else {
+        let Some((flow, udp, h, n)) = endpoints(p) else {
             return false;
         };
-        if p[0] >> 4 == 6 && p[6] == 58 && p[40] != 128 {
-            return true;
+        let echo = crate::icmp::protocol(p);
+        if echo {
+            let expected_src: IpAddr = if flow.src.is_ipv4() {local.into()} else {LOCAL6.into()};
+            let dst = flow.dst.ip();
+            if flow.src.ip()!=expected_src || !matches!(p[h],8|128) || dst.is_multicast() || dst.is_unspecified()
+                || matches!(dst, IpAddr::V4(v) if v.is_broadcast() || u32::from(v)==(u32::from(local)|3))
+                || !crate::icmp::valid(&p[..n],h) { return true; }
+            if cfg.disable_icmp_forwarding || crate::icmp::local(dst,local) {
+                let _ = self.replies.try_send(crate::icmp::reply(&p[..n],h));
+                return true;
+            }
         }
         let target = match (flow.src, flow.dst) {
             (SocketAddr::V4(src), SocketAddr::V4(dst))
@@ -418,9 +430,19 @@ impl Hub {
             }
             _ => return false,
         };
-        let Target::Proxy(index) = target else {
-            return false;
-        };
+        if echo && !matches!(target, Target::Proxy(i) if matches!(cfg.proxies[i].kind,Kind::Wireguard|Kind::Tailscale)) {
+            while self.echoes.try_join_next().is_some() {}
+            if !matches!(target,Target::Reject) && self.echoes.len()<64 {
+                let (packet,net,replies)=(p[..n].to_vec(),net.clone(),self.replies.clone());
+                self.echoes.spawn(async move {
+                    if crate::icmp::forward(&packet[h..],flow.dst.ip(),net.as_ref()).await.is_ok() {
+                        let _=replies.send(crate::icmp::reply(&packet,h)).await;
+                    }
+                });
+            }
+            return true;
+        }
+        let Target::Proxy(index) = target else { return false; };
         let node = &cfg.proxies[index];
         if !matches!(node.kind, Kind::Wireguard | Kind::Tailscale) {
             return false;
@@ -456,7 +478,7 @@ pub(crate) async fn run_peer<N: Network>(
     let mut retry = Duration::from_millis(100);
     loop {
         let underlay = async {
-            let mut link = udp_link(node, net.as_ref()).await?;
+            let mut link = udp_link(&cfg, node, net.as_ref()).await?;
             if roaming {
                 // The application may already have sent and had its entire
                 // request acknowledged. The peer still needs our new endpoint
@@ -492,7 +514,7 @@ pub(crate) async fn run_peer<N: Network>(
     }
 }
 
-async fn udp_link(node: &crate::config::Proxy, net: &impl Network) -> io::Result<Link> {
+async fn udp_link(cfg: &Arc<Config>, node: &crate::config::Proxy, net: &impl Network) -> io::Result<Link> {
     let host = node.server.trim_start_matches('[').trim_end_matches(']');
     let ip = if let Ok(ip) = host.parse::<IpAddr>() {
         ip
@@ -513,6 +535,10 @@ async fn udp_link(node: &crate::config::Proxy, net: &impl Network) -> io::Result
                 .ok_or(invalid("no WireGuard endpoint"))?,
         )
     };
+    let parent = cfg.packet_parent(node)?;
+    if !matches!(parent,Target::Direct) {
+        return Ok(Link::Routed(crate::udp::packet_socket(cfg,parent,(ip,node.port).into(),net).await?, ip));
+    }
     let raw = unbound(ip)?;
     net.protect_to(crate::socket::handle(&raw), ip)?;
     let socket = UdpSocket::from_std(raw)?;
@@ -530,6 +556,15 @@ fn unbound(ip: IpAddr) -> io::Result<std::net::UdpSocket> {
     socket.set_nonblocking(true)?;
     Ok(socket)
 }
+pub(crate) struct PeerSocket {
+    udp: UdpSocket,
+    peer: SocketAddr,
+    _bridge: Option<Arc<crate::quic_path::Bridge>>,
+}
+impl std::ops::Deref for PeerSocket {
+    type Target = UdpSocket;
+    fn deref(&self) -> &Self::Target { &self.udp }
+}
 pub(crate) struct DirectPath {
     discovery: Option<meow_ts_control::disco::Disco>,
     last_ping: Option<Instant>,
@@ -538,7 +573,7 @@ pub(crate) struct DirectPath {
     first_handshake: Option<Instant>,
     fast_retries: u8,
     established: bool,
-    socket: Arc<UdpSocket>,
+    socket: Arc<PeerSocket>,
     last_authenticated: Option<Instant>,
     probe: Option<(Instant, Vec<u8>)>,
 }
@@ -552,7 +587,7 @@ impl DirectPath {
     }
     // This preparatory reader has no WireGuard state and cannot forward IP.
     pub(crate) async fn discover_until(&mut self, until: i64) {
-        let Ok(remote) = self.socket.peer_addr() else { return };
+        let remote = self.socket.peer;
         let Some(keys) = self.discovery.as_mut() else { return };
         let mut buf = [0; 256];
         while time::OffsetDateTime::now_utc().unix_timestamp() < until {
@@ -572,21 +607,31 @@ impl DirectPath {
     }
     pub async fn new(
         net: &impl Network,
+        underlay: Option<&crate::tailscale::Underlay>,
         addr: SocketAddr,
         discovery: Option<meow_ts_control::disco::Disco>,
     ) -> io::Result<Self> {
+        if let Some(via) = underlay {
+            let (cfg,target) = via.selected()?;
+            if !matches!(target, Target::Direct) {
+                let outer = crate::udp::packet_socket(&cfg,target,addr,net).await?;
+                let (raw,_,bridge) = crate::quic_path::bridge(outer).await?;
+                let socket = PeerSocket {udp:UdpSocket::from_std(raw)?,peer:addr,_bridge:Some(bridge)};
+                return Ok(Self::from_socket(Arc::new(socket),discovery));
+            }
+        }
         let raw = unbound(addr.ip())?;
         net.protect_to(crate::socket::handle(&raw), addr.ip())?;
-        let socket = UdpSocket::from_std(raw)?;
-        socket.connect(addr).await?;
-        Ok(Self::from_socket(Arc::new(socket), discovery))
+        let udp = UdpSocket::from_std(raw)?;
+        udp.connect(addr).await?;
+        Ok(Self::from_socket(Arc::new(PeerSocket{udp,peer:addr,_bridge:None}),discovery))
     }
     pub(crate) fn on_same_socket(&self, discovery: meow_ts_control::disco::Disco) -> Self {
         let mut next = Self::from_socket(self.socket.clone(), Some(discovery));
         next.observed = self.observed.clone();
         next
     }
-    fn from_socket(socket: Arc<UdpSocket>, discovery: Option<meow_ts_control::disco::Disco>) -> Self {
+    fn from_socket(socket: Arc<PeerSocket>, discovery: Option<meow_ts_control::disco::Disco>) -> Self {
         Self {
             socket,
             discovery,
@@ -629,13 +674,14 @@ impl PathState {
 }
 pub(crate) enum Link {
     Udp(UdpSocket, IpAddr),
+    Routed(crate::udp::PacketSocket, IpAddr),
     Mesh {
         to_relay: crate::tailscale::RelayQueue,
         from_relay: mpsc::Receiver<Vec<u8>>,
         handover: mpsc::Receiver<DirectPath>,
         key: x25519_dalek::PublicKey,
         direct: Option<DirectPath>,
-        previous: Option<(Arc<UdpSocket>, Instant)>,
+        previous: Option<(Arc<PeerSocket>, Instant)>,
         status: Arc<PathState>,
         region: u16,
     },
@@ -644,6 +690,7 @@ impl Link {
     async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, bool)> {
         match self {
             Self::Udp(s, _) => Ok((s.recv(buf).await?, false)),
+            Self::Routed(s, _) => Ok((s.recv(buf).await?, false)),
             Self::Mesh {
                 from_relay,
                 handover,
@@ -670,7 +717,8 @@ impl Link {
                         Ok(n)=>{
                             if meow_ts_control::disco::Disco::is_message(&buf[..n]) {
                                 if let Some(path)=direct.as_mut() {
-                                    if let (Some(keys),Ok(addr))=(&mut path.discovery,path.socket.peer_addr()) {
+                                    if let Some(keys)=&mut path.discovery {
+                                        let addr = path.socket.peer;
                                         match keys.receive(&buf[..n],addr){
                                             meow_ts_control::disco::Received::Reply(p)=>{let _=path.socket.send(&p).await;},
                                             meow_ts_control::disco::Received::Confirmed(observed) => {
@@ -711,7 +759,7 @@ impl Link {
         } = self
         {
             let addr = if received_direct {
-                direct.as_ref().and_then(|p| p.socket.peer_addr().ok())
+                direct.as_ref().map(|p| p.socket.peer)
             } else {
                 None
             };
@@ -784,6 +832,7 @@ impl Link {
     }
     async fn send(&mut self, data: &[u8]) -> io::Result<()> {
         match self {
+            Self::Routed(s, _) => { s.send(data).await?; Ok(()) },
             Self::Udp(s, _) => {
                 s.send(data).await?;
                 Ok(())
@@ -820,7 +869,7 @@ pub(crate) struct WireSession {
     tunnel: Tunn,
     flows: HashMap<(Ends, bool), Instant>,
     fragments6: crate::ipv6_packets::Decoder,
-    last_direct: Option<(Arc<UdpSocket>, Instant)>,
+    last_direct: Option<(Arc<PeerSocket>, Instant)>,
 }
 impl WireSession {
     pub(crate) fn new(peer: &Peer) -> io::Result<Self> {
@@ -858,7 +907,7 @@ pub(crate) async fn transfer_session(
         last_direct,
     } = state;
     let source = match &mut link {
-        Link::Udp(_, ip) => Some((*ip).into()),
+        Link::Udp(_, ip) | Link::Routed(_, ip) => Some((*ip).into()),
         Link::Mesh {
             previous, direct, ..
         } => {
@@ -866,7 +915,7 @@ pub(crate) async fn transfer_session(
                 if last_rx.elapsed() < Duration::from_secs(12)
                     && direct
                         .as_ref()
-                        .is_some_and(|p| p.socket.peer_addr().ok() == socket.peer_addr().ok())
+                        .is_some_and(|p| p.socket.peer == socket.peer)
                 {
                     if let Some(path) = direct.as_mut().filter(|p| Arc::ptr_eq(&socket, &p.socket)) {
                         path.last_authenticated = Some(last_rx);
@@ -1003,10 +1052,8 @@ pub(crate) async fn transfer_session(
                     } else {
                         bytes
                     };
-                    if bytes[0] >> 4 == 6 && bytes[6] == 58 && bytes.get(40) != Some(&129) {
-                        break;
-                    }
                     if let Some((reverse, udp, h, n)) = endpoints(bytes) {
+                        if crate::icmp::protocol(bytes) && !matches!(bytes[h],0|129) { break; }
                         let local_ip = if reverse.dst.is_ipv4() {
                             IpAddr::V4(local)
                         } else {
