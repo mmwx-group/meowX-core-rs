@@ -1,6 +1,6 @@
 # MeowX 跨平台 Rust 代理内核
 
-Android 通过系统 TCP 栈处理 IPv4 TCP，通过用户态 IP 栈处理 IPv6 流量。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
+Android 通过系统 TCP 栈处理 IPv4 和 IPv6 的 TCP（把包改写到本机监听端口，两族共用一张 NAT 表实现），IPv6 的 UDP、ICMP 及带扩展首部的包走用户态 IP 栈；TUN 没有 IPv6 地址时 IPv6 TCP 也退回用户态栈。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
 
 Android TUN 转发 IPv4 和 IPv6 的 TCP 与 UDP。IPv6 地址参与分流，支持 IPv6 分片重组及按 MTU 拆分 UDP 回包。UDP 支持入站 IPv4 分片重组，并按 TUN 的 MTU 对过大的回包分片。单个转发器最多保留 256 个 UDP 会话，每个会话可排队 128 个数据报，所有转发器共用 16 MiB 的排队负载预算。控制状态的 `udpQueueDrops` 记录队列或预算耗尽时的丢包数。支持多目标的协议按应用源端口、所选出站和当前配置复用会话。直连 Fake-IP 可在同一 UDP socket 上访问多个目标，回包还原到应用所见的地址。支持域名 UDP 的出站可把 Fake-IP 对应的域名交给节点解析。Trojan 默认先经本地 DNS 获得真实地址，再将 IP 写入 UDP 帧。节点配置显式设置 `udp-remote-dns: true` 时使用服务端解析。规则模式会跳过只支持 TCP 的普通代理节点，继续匹配后续规则。混合端口支持 SOCKS5 UDP ASSOCIATE。WireGuard 使用 BoringTun，支持 IPv4、IPv6 及双栈对端，支持 allowed-ips、PSK、reserved 与 keepalive。
 

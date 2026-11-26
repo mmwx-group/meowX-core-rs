@@ -89,6 +89,70 @@ pub async fn relay(
         .scope(relay_tun(client, flow, config, network))
         .await
 }
+/// IPv6 的 TCP 连接：53 端口就地按 DNS over TCP 应答，其余还原 Fake-IP、嗅探、分流后交给 forward。
+/// 系统协议栈（Android 的 NAT6）和用户态栈两个入口共用这一个函数。
+/// 协议编码沿用旧约定：端口放在一对未指定的 IPv4 地址上，IPv6 目标以字面量随连接传到线路边界。
+pub async fn relay6(
+    stream: impl crate::transport::Stream + 'static,
+    s: std::net::SocketAddrV6,
+    d: std::net::SocketAddrV6,
+    cfg: &std::sync::Arc<Config>,
+    net: &impl Network,
+) -> io::Result<()> {
+    let (src, dst): (std::net::SocketAddr, std::net::SocketAddr) = (s.into(), d.into());
+    if cfg.hijacks_dns(d.port()) {
+        // IPv6 的 TCP 53 也由内核 DNS 就地应答（DNS over TCP）
+        let (meter, _stop) = crate::observe::Traffic::addresses(src, dst, cfg, Target::Direct, "Tun", "", "tcp");
+        return crate::dns::tcp(crate::observe::Metered::tracked(stream, meter), cfg, net).await;
+    }
+    let fake = crate::fake_ip::resolve6(*d.ip())?;
+    let host = fake
+        .as_ref()
+        .map(|(name, _)| name.clone())
+        .or_else(|| crate::dns::remembered(dst.ip()))
+        .unwrap_or_default();
+    let mut stream = stream;
+    let preface = cfg.sniffer.inspect(&mut stream, src.ip(), dst, &host).await?;
+    let host = if preface.host.is_empty() { host } else { preface.host };
+    let http = preface.http.as_ref().map(|(a, b)| (a.as_str(), b.as_str()));
+    let (decision, remote) = if let Some((original, real)) = fake {
+        let first = cfg.decide_named6(s, d, false, &original, false);
+        if first.as_ref().is_some_and(|r| !matches!(r.target, Target::Direct)) {
+            (first.unwrap(), original)
+        } else {
+            let real = match real {
+                Some(v) => v,
+                None => crate::dns::direct6(cfg, &original, net).await?,
+            };
+            crate::fake_ip::remember6(*d.ip(), &original, real);
+            let endpoint = std::net::SocketAddrV6::new(real, d.port(), 0, 0);
+            (
+                first
+                    .or_else(|| cfg.decide_named6(s, endpoint, false, &original, true))
+                    .ok_or(invalid("unresolved IPv6 route"))?,
+                real.to_string(),
+            )
+        }
+    } else {
+        (
+            cfg.decide_v6_http(s, d, false, &host, http),
+            if preface.replace { host.clone() } else { d.ip().to_string() },
+        )
+    };
+    let target = decision.target;
+    let (meter, stop) = crate::observe::Traffic::addresses(src, dst, cfg, decision, "Tun", &host, "tcp");
+    let app = crate::observe::Metered::tracked(stream, meter).prefixed(preface.bytes);
+    let session = app.session();
+    tokio::select! {
+        result = forward(app, crate::ip_stack::ports(s, d), cfg, net, target, Command::Tcp(Some(&remote)), vec![]) => {
+            if let Some(s) = &session {
+                s.finish(&result);
+            }
+            result
+        },
+        _ = stop => Ok(()),
+    }
+}
 async fn relay_tun(
     mut client: impl crate::transport::Stream + 'static,
     flow: Flow,

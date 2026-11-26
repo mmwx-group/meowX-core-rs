@@ -1,6 +1,6 @@
 use crate::{
     config::{invalid, Config, Live},
-    nat::Nat,
+    nat::{Nat, Nat6},
     relay::{relay, Network},
 };
 use jni::{
@@ -312,7 +312,7 @@ async fn run(
         tokio::select! {
             biased;
             _ = changes.changed() => {}
-            result = run_network(&tun, listener, nat, local, mtu, &mut config, &platform, &mut wg, &mut wg_replies) => return result,
+            result = run_network(&tun, listener, nat, bind6().await, local, mtu, &mut config, &platform, &mut wg, &mut wg_replies) => return result,
         }
         // TCP proxies, DNS requests and ordinary UDP sockets bound to the old
         // transport have their original reset semantics. Mesh peers outlive them.
@@ -323,6 +323,15 @@ async fn run(
         let nat = Nat::new(local, listener.local_addr()?.port());
         bindings = (listener, nat);
     }
+}
+
+/// IPv6 的 TCP 也交给系统协议栈：在 TUN 的 IPv6 地址上监听。TUN 没有 IPv6 地址（IPv6 关闭）时绑定失败，
+/// 返回 None，IPv6 TCP 照旧走用户态栈。
+async fn bind6() -> Option<(TcpListener, Nat6)> {
+    let local = crate::wireguard::LOCAL6;
+    let listener = TcpListener::bind(std::net::SocketAddrV6::new(local, 0, 0, 0)).await.ok()?;
+    let port = listener.local_addr().ok()?.port();
+    Some((listener, Nat6::new(local, port)))
 }
 
 #[derive(Default)]
@@ -342,6 +351,7 @@ async fn run_network(
     tun: &AsyncFd<OwnedFd>,
     listener: TcpListener,
     mut nat: Nat,
+    v6: Option<(TcpListener, Nat6)>,
     local: Ipv4Addr,
     mtu: usize,
     live: &mut Live,
@@ -353,6 +363,10 @@ async fn run_network(
     let mut config = live.borrow_and_update().clone();
     let config_rx = live.clone();
     let config = &mut config;
+    let (listener6, mut nat6) = match v6 {
+        Some((listener, nat)) => (Some(listener), Some(nat)),
+        None => (None, None),
+    };
     let (mut udp, mut replies) = crate::udp::Hub::new(mtu);
     let mut fragments6 = crate::ipv6_packets::Decoder::default();
     let mut fragments = crate::ipv4_fragments::Reassembly::default();
@@ -373,7 +387,7 @@ async fn run_network(
             ready=tun.readable()=>{
                 let mut guard=ready?;
                 let now=Instant::now();
-                if now>=sweep{nat.sweep(now);fragments.sweep(now);sweep=now+Duration::from_secs(30);}
+                if now>=sweep{nat.sweep(now);if let Some(nat6)=nat6.as_mut(){nat6.sweep(now);}fragments.sweep(now);sweep=now+Duration::from_secs(30);}
                 for _ in 0..64{
                     let bytes=match guard.try_io(|io|syscall(||unsafe{libc::read(io.as_raw_fd(),buf.as_mut_ptr().cast(),buf.len())})){
                         Ok(r)=>r?,Err(_)=>break
@@ -386,6 +400,16 @@ async fn run_network(
                             let n = 40 + usize::from(u16::from_be_bytes([buf[4],buf[5]]));
                             if n > bytes { continue }
                             if wg.accept(&buf[..n],local,config,platform) { continue }
+                            // TCP：改写后交给系统协议栈，同 IPv4。改写不了的（没见过 SYN 的零散包等）仍给用户态栈
+                            if buf[6] == 6 {
+                                if let Some(nat6) = nat6.as_mut() {
+                                    crate::flow_context::observe_packet(&buf[..n]);
+                                    if let Some(n) = nat6.rewrite(&mut buf[..n], now) {
+                                        write_packet(tun, &buf[..n]).await?;
+                                        continue;
+                                    }
+                                }
+                            }
                         }
                         let next = if let Some(mut recycled) = spare.pop() {
                             recycled.resize(mtu,0);
@@ -441,13 +465,36 @@ async fn run_network(
                                 // 这条连接 panic 也要还回端口，否则 NAT 条目一直算在用
                                 use futures_util::FutureExt;
                                 let _=std::panic::AssertUnwindSafe(relay(client,flow,&cfg,p.as_ref())).catch_unwind().await;
-                                remote.port()
+                                (false,remote.port())
                             });
                         }
                     }
                 }
             },
-            Some(done)=tasks.join_next(), if !tasks.is_empty()=>{if let Ok(port)=done{nat.release(port);}}
+            accepted=async{match &listener6{Some(l)=>l.accept().await,None=>std::future::pending().await}}=>{
+                // IPv6 监听出错不拖垮整条隧道
+                let Ok((client,addr))=accepted else {continue};
+                if let (SocketAddr::V6(remote),Some(nat6))=(addr,nat6.as_mut()){
+                    if tasks.len()<crate::socket::flow_limit(){
+                        if let Some(flow)=nat6.accept(remote){
+                            let (cfg,p)=(config.clone(),platform.clone());
+                            let (src,dst):(SocketAddr,SocketAddr)=(flow.src.into(),flow.dst.into());
+                            tasks.spawn(crate::flow_context::Facts::new(src,dst,false,"Tun").scope(async move{
+                                let _=client.set_nodelay(true);
+                                use futures_util::FutureExt;
+                                let result=std::panic::AssertUnwindSafe(crate::relay::relay6(client,flow.src,flow.dst,&cfg,p.as_ref())).catch_unwind().await;
+                                if let Ok(Err(e))=result {crate::observe::log("warning",&format!("TCP {dst}: {e}"));}
+                                (true,remote.port())
+                            }));
+                        }
+                    }
+                }
+            },
+            Some(done)=tasks.join_next(), if !tasks.is_empty()=>match done {
+                Ok((false,port))=>nat.release(port),
+                Ok((true,port))=>if let Some(nat6)=nat6.as_mut(){nat6.release(port)},
+                Err(_)=>{}
+            },
             changed=live.changed()=>match changed {
                 Ok(())=>{*config=live.borrow_and_update().clone();wg.reset();},
                 // Session 持有发送端，发送端没了说明正在停止
