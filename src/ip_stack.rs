@@ -117,7 +117,7 @@ pub async fn run<N: Network>(
             Some(p)=packets.next()=>if output.send(p?).await.is_err(){return Ok(())},
             Some(p)=replies.recv()=>if output.send(p).await.is_err(){return Ok(())},
             Some((stream,src,dst))=tcp.next()=> {
-                if workers.len()>=192 {continue}
+                if workers.len()>=crate::socket::flow_limit() {continue}
                 let (cfg,net)=(cfg.clone(),net.clone());
                 workers.spawn(crate::flow_context::Facts::new(src,dst,false,"Tun").scope(async move {
                     let result = match (src,dst) {
@@ -163,7 +163,7 @@ pub async fn run<N: Network>(
             Some((body,src,dst))=datagrams.next()=>match(src,dst) {
                 (SocketAddr::V6(s),SocketAddr::V6(d))=>if cfg.hijacks_dns(d.port()) {
                     // IPv6 的 53 端口同样就地应答（同 iOS）
-                    if workers.len()<192 {
+                    if workers.len()<crate::socket::flow_limit() {
                         let (cfg,net,output)=(cfg.clone(),net.clone(),output.clone());
                         workers.spawn(async move {if let Ok(a)=crate::dns::tun_datagram(s.into(),d.into(),&cfg,&body,&*net).await {
                             for p in udp6_reply(d,s,&a,mtu) {let _=output.send(p).await;}
@@ -175,7 +175,7 @@ pub async fn run<N: Network>(
                 (SocketAddr::V4(s),SocketAddr::V4(d))=>{
                     let flow=Flow{src:s,dst:d};
                     if cfg.local_dns(d).is_some() || cfg.hijacks_dns(d.port()) {
-                        if workers.len()<192 {
+                        if workers.len()<crate::socket::flow_limit() {
                             let (cfg,net,output)=(cfg.clone(),net.clone(),output.clone());
                             workers.spawn(async move {if let Ok(a)=crate::dns::tun_lookup(flow,&cfg,&body,&*net).await {
                                 if let Some(p)=crate::udp::response(flow,&a,65535) {

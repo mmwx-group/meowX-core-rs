@@ -38,7 +38,10 @@ impl Nat {
             self.back.get_mut(&port)?.touched = now;
             return Some(port);
         }
-        if !syn || self.back.len() >= 16384 {
+        if !syn {
+            return None;
+        }
+        if self.back.len() >= 16384 && !self.evict_idle() {
             return None;
         }
         loop {
@@ -54,6 +57,23 @@ impl Nat {
                 return Some(port);
             }
         }
+    }
+    /// 表满时淘汰最久没动的非活跃条目（转发已结束、等 FIN 重传的，或 SYN 没被接受的），
+    /// 以前直接拒绝新连接。全都在转发时才拒绝。
+    fn evict_idle(&mut self) -> bool {
+        let Some(port) = self
+            .back
+            .iter()
+            .filter(|(_, e)| !e.active)
+            .min_by_key(|(_, e)| e.touched)
+            .map(|(port, _)| *port)
+        else {
+            return false;
+        };
+        if let Some(e) = self.back.remove(&port) {
+            self.forward.remove(&e.flow);
+        }
+        true
     }
     pub fn accept(&mut self, remote: SocketAddrV4) -> Option<Flow> {
         if *remote.ip() != self.peer {
@@ -148,4 +168,36 @@ pub(crate) fn checksum(mut sum: u32) -> u16 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
     !(sum as u16)
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use super::*;
+
+    #[test]
+    fn full_table_evicts_oldest_idle_entry_and_refuses_when_all_active() {
+        let local = Ipv4Addr::new(10, 0, 0, 1);
+        let peer = Ipv4Addr::new(10, 0, 0, 2);
+        let mut nat = Nat::new(local, 1);
+        let flow = |i: u32| Flow {
+            src: SocketAddrV4::new(local, 1024 + (i % 60000) as u16),
+            dst: SocketAddrV4::new(Ipv4Addr::from(0x0101_0000 + i), 443),
+        };
+        let t0 = Instant::now();
+        let mut ports = Vec::new();
+        for i in 0..16384 {
+            ports.push(nat.assign(flow(i), true, t0 + Duration::from_millis(i.into())).unwrap());
+        }
+        // 0 和 1 不活跃（0 最旧），其余都在转发
+        for port in &ports[2..] {
+            assert!(nat.accept(SocketAddrV4::new(peer, *port)).is_some());
+        }
+        assert!(nat.assign(flow(20000), true, t0 + Duration::from_secs(60)).is_some());
+        assert!(!nat.forward.contains_key(&flow(0)));
+        assert!(nat.forward.contains_key(&flow(1)));
+        assert!(nat.accept(SocketAddrV4::new(peer, ports[1])).is_some());
+        let newest = nat.forward[&flow(20000)];
+        assert!(nat.accept(SocketAddrV4::new(peer, newest)).is_some());
+        assert!(nat.assign(flow(20001), true, t0 + Duration::from_secs(61)).is_none());
+    }
 }
