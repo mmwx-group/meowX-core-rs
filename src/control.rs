@@ -444,7 +444,7 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
     s.checks.update(&cfg,&catalog,&view);
     if let Some(old) = &s.config {
-        cfg.groups.inherit(&old.groups);
+        cfg.groups.inherit(&old.groups, &cfg.renamed_from(old));
     }
     if let Some(old)=s.config.replace(cfg) {old.dns_cache.clear();}
     crate::dns_trace::clear();

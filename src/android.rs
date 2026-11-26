@@ -724,7 +724,8 @@ fn reload(env: &mut JNIEnv, s: &Session, yaml: JByteArray) -> io::Result<bool> {
     let same = Arc::ptr_eq(&cfg, &s.config.borrow());
     if !same {
         // 新旧配置里同名的代理组沿用延迟记录，免得自动组落回第一个成员
-        cfg.groups.inherit(&s.config.borrow().groups);
+        let previous = s.config.borrow().clone();
+        cfg.groups.inherit(&previous.groups, &cfg.renamed_from(&previous));
         s.config.send_replace(cfg);
     }
     Ok(true)
