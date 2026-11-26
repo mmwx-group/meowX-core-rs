@@ -1,5 +1,5 @@
 use crate::{
-    config::{invalid, Config, Proxy, Target},
+    config::{invalid, Config, Proxy},
     ruleset::{self, Set},
 };
 use serde_json::{json, Value as V};

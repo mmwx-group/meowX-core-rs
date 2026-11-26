@@ -807,83 +807,101 @@ struct Compiler<'a> {
     android_dns: bool,
     zones: Vec<crate::mesh_dns::Zone>,
     memo: HashMap<String, Arc<RuleTable>>,
+    /// 被跳过的规则：位置与原因
+    skipped: Vec<(String, &'static str)>,
     visiting: Vec<String>,
 }
 impl Compiler<'_> {
-    fn rules(&mut self, lines: &[String]) -> io::Result<Vec<RouteRule>> {
+    /// 逐条编译。写错的、内核不认的、指向不存在目标的规则跳过并记一条告警，不让整份配置失败
+    /// （同 meow-rs；mihomo 遇到一条不认的规则就拒绝整份配置）。`label` 说明这些规则来自哪张表。
+    fn rules(&mut self, lines: &[String], label: &str) -> io::Result<Vec<RouteRule>> {
         let mut out = Vec::with_capacity(lines.len());
-        for line in lines {
-            let mut parts = crate::ruleset::fields(line)?;
-            let no_resolve = parts
-                .last()
-                .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
-            if no_resolve {
-                parts.pop();
-            }
-            if parts.len() < 2 {
-                return Err(invalid("rule target missing"));
-            }
-            let dest = parts.pop().unwrap();
-            let op = parts[0].to_ascii_uppercase();
-            if op == "SUB-RULE" {
-                let pred = parts
-                    .get(1)
-                    .and_then(|s| s.strip_prefix('('))
-                    .and_then(|s| s.strip_suffix(')'))
-                    .ok_or(invalid("invalid SUB-RULE condition"))?;
-                let pred = Test::parse_with(pred, self.sets, 0)?;
-                let pred = if no_resolve {
-                    Test::NoResolve(Box::new(pred))
-                } else {
-                    pred
-                };
-                if self.visiting.len() >= 48 || self.visiting.iter().any(|s| s == dest) {
-                    crate::observe::log("warning", "循环引用子规则，已跳过");
-                    continue;
-                }
-                let child = if let Some(v) = self.memo.get(dest) {
-                    v.clone()
-                } else if let Some(lines) = self.tables.get(dest) {
-                    self.visiting.push(dest.to_owned());
-                    let compiled = Arc::new(RuleTable::new(self.rules(lines)?));
-                    self.visiting.pop();
-                    self.memo.insert(dest.to_owned(), compiled.clone());
-                    compiled
-                } else {
-                    continue;
-                };
-                out.push((Condition::Test(pred), Route::Sub(child)));
-                continue;
-            }
-            let target = *self
-                .targets
-                .get(dest)
-                .ok_or(invalid("unknown route target"))?;
-            let test = Test::parse_with(&parts.join(","), self.sets, 0)?;
-            let label = Arc::new((op.clone(), parts[1..].join(",")));
-            if self.android_dns && op == "DOMAIN-SUFFIX" {
-                if let (Target::Proxy(i), Test::Suffix(suffix)) = (target, &test) {
-                    if self.proxies[i].kind == Kind::Tailscale {
-                        self.zones.push(crate::mesh_dns::Zone {
-                            suffix: suffix.clone(),
-                            proxy: i,
-                        });
-                        out.push((
-                            Condition::MeshZone(self.zones.len() - 1),
-                            Route::Target(dest.to_owned(), label),
-                        ));
-                        continue;
+        for (index, line) in lines.iter().enumerate() {
+            match self.rule(line) {
+                Ok(Some(rule)) => out.push(rule),
+                Ok(None) => {}
+                Err(err) => {
+                    let reason = match err.get_ref().and_then(|e| e.downcast_ref::<Diagnostic>()) {
+                        Some(d) if d.0 == "unknown route target" => "指向的目标不存在",
+                        Some(d) if d.0 == "unsupported routing rule" => "规则类型不受支持",
+                        _ => "写法有误",
+                    };
+                    if self.skipped.len() < 64 {
+                        self.skipped.push((format!("{label} {}", index + 1), reason));
                     }
                 }
             }
-            let test = if no_resolve {
-                Test::NoResolve(Box::new(test))
-            } else {
-                test
-            };
-            out.push((Condition::Test(test), Route::Target(dest.to_owned(), label)))
         }
         Ok(out)
+    }
+    fn rule(&mut self, line: &str) -> io::Result<Option<RouteRule>> {
+        let mut parts = crate::ruleset::fields(line)?;
+        let no_resolve = parts
+            .last()
+            .is_some_and(|p| p.eq_ignore_ascii_case("no-resolve"));
+        if no_resolve {
+            parts.pop();
+        }
+        if parts.len() < 2 {
+            return Err(invalid("rule target missing"));
+        }
+        let dest = parts.pop().unwrap();
+        let op = parts[0].to_ascii_uppercase();
+        if op == "SUB-RULE" {
+            let pred = parts
+                .get(1)
+                .and_then(|s| s.strip_prefix('('))
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or(invalid("invalid SUB-RULE condition"))?;
+            let pred = Test::parse_with(pred, self.sets, 0)?;
+            let pred = if no_resolve {
+                Test::NoResolve(Box::new(pred))
+            } else {
+                pred
+            };
+            if self.visiting.len() >= 48 || self.visiting.iter().any(|s| s == dest) {
+                crate::observe::log("warning", "循环引用子规则，已跳过");
+                return Ok(None);
+            }
+            let child = if let Some(v) = self.memo.get(dest) {
+                v.clone()
+            } else if let Some(lines) = self.tables.get(dest) {
+                self.visiting.push(dest.to_owned());
+                let compiled = Arc::new(RuleTable::new(self.rules(lines, &format!("子规则 {dest}"))?));
+                self.visiting.pop();
+                self.memo.insert(dest.to_owned(), compiled.clone());
+                compiled
+            } else {
+                return Ok(None);
+            };
+            return Ok(Some((Condition::Test(pred), Route::Sub(child))));
+        }
+        let target = *self
+            .targets
+            .get(dest)
+            .ok_or(invalid("unknown route target"))?;
+        let test = Test::parse_with(&parts.join(","), self.sets, 0)?;
+        let label = Arc::new((op.clone(), parts[1..].join(",")));
+        if self.android_dns && op == "DOMAIN-SUFFIX" {
+            if let (Target::Proxy(i), Test::Suffix(suffix)) = (target, &test) {
+                if self.proxies[i].kind == Kind::Tailscale {
+                    self.zones.push(crate::mesh_dns::Zone {
+                        suffix: suffix.clone(),
+                        proxy: i,
+                    });
+                    return Ok(Some((
+                        Condition::MeshZone(self.zones.len() - 1),
+                        Route::Target(dest.to_owned(), label),
+                    )));
+                }
+            }
+        }
+        let test = if no_resolve {
+            Test::NoResolve(Box::new(test))
+        } else {
+            test
+        };
+        Ok(Some((Condition::Test(test), Route::Target(dest.to_owned(), label))))
     }
 }
 pub struct Config {
@@ -905,6 +923,8 @@ pub struct Config {
     rule_mode: bool,
     targets: HashMap<String, Target>,
     pub mesh_zones: Vec<crate::mesh_dns::Zone>,
+    /// 编译时跳过的规则（位置、原因），由控制面并入订阅告警
+    pub rule_warnings: Vec<(String, &'static str)>,
     dns_port: Option<u16>,
 }
 impl Config {
@@ -1049,12 +1069,14 @@ impl Config {
             android_dns: doc.dns_port.is_some(),
             zones: vec![],
             memo: HashMap::new(),
+            skipped: Vec::new(),
             visiting: vec![],
         };
-        let mut rules = compiler.rules(&doc.priority)?;
+        let mut rules = compiler.rules(&doc.priority, "优先规则")?;
         let priority_count = rules.len();
-        rules.extend(compiler.rules(&doc.rules)?);
+        rules.extend(compiler.rules(&doc.rules, "规则")?);
         let mesh_zones = compiler.zones;
+        let rule_warnings = compiler.skipped;
         match doc
             .mode
             .as_deref()
@@ -1100,6 +1122,7 @@ impl Config {
             dns_servers: crate::provider_dns::DnsServers::new(&doc.dns),
             targets,
             mesh_zones,
+            rule_warnings,
             dns_port: doc.dns_port,
             proxies,
             rules: RuleTable::new(rules),

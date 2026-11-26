@@ -37,6 +37,8 @@ pub enum Test {
     Contains(String),
     Regex(Regex),
     Net(IpNet, bool),
+    /// IP-SUFFIX：地址的低 n 位与给定地址相同（第三项为 true 时看源地址）
+    IpSuffix(IpAddr, u8, bool),
     Ports(Vec<(u16, u16)>, bool),
     Udp(bool),
     Private,
@@ -140,6 +142,15 @@ impl Test {
                 val.parse().map_err(|_| invalid("invalid rule CIDR"))?,
                 op == "SRC-IP-CIDR",
             ),
+            "IP-SUFFIX" | "SRC-IP-SUFFIX" => {
+                let (ip, bits) = val.split_once('/').ok_or(invalid("invalid rule IP suffix"))?;
+                let ip: IpAddr = ip.trim().parse().map_err(|_| invalid("invalid rule IP suffix"))?;
+                let bits: u8 = bits.trim().parse().map_err(|_| invalid("invalid rule IP suffix"))?;
+                if bits == 0 || bits > if ip.is_ipv4() { 32 } else { 128 } {
+                    return Err(invalid("invalid rule IP suffix"));
+                }
+                Self::IpSuffix(ip, bits, op == "SRC-IP-SUFFIX")
+            }
             "SRC-PORT" | "DST-PORT" => {
                 let ports = val
                     .split('/')
@@ -185,7 +196,9 @@ impl Test {
             ),
             "USER-AGENT" => Self::UserAgent(expression(&glob(val))?),
             "URL-REGEX" => Self::Url(expression(val)?),
-            "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" =>
+            // PROCESS-NAME / PROCESS-PATH 本来就按通配符匹配，-WILDCARD 是 mihomo 的显式写法
+            "PROCESS-NAME" | "PROCESS-PATH" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX"
+            | "PROCESS-NAME-WILDCARD" | "PROCESS-PATH-WILDCARD" =>
                 Self::Owner(if op.ends_with("REGEX") {expression(val)?} else {expression(&glob(val))?},op.starts_with("PROCESS-PATH")),
             "UID" => Self::Uid(val.split('/').map(|item| {
                 let (lo,hi)=item.split_once('-').unwrap_or((item,item));
@@ -203,7 +216,7 @@ impl Test {
     }
     pub fn needs_ip(&self) -> bool {
         match self {
-            Self::Asn(_) | Self::Net(_, false) | Self::Private | Self::Geo(..) => true,
+            Self::Asn(_) | Self::Net(_, false) | Self::IpSuffix(_, _, false) | Self::Private | Self::Geo(..) => true,
             Self::Provider(p) => p.needs_ip(),
             Self::Any(v) | Self::All(v) => v.iter().any(Test::needs_ip),
             Self::Not(t) => t.needs_ip(),
@@ -249,6 +262,13 @@ impl Test {
             Self::Regex(r) => !f.host.is_empty() && r.is_match(f.host),
             Self::Net(net, src) => {
                 net.contains(&if *src { f.src.ip() } else { f.dst.ip() })
+            }
+            Self::IpSuffix(want, bits, src) => {
+                match (*want, if *src { f.src.ip() } else { f.dst.ip() }) {
+                    (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)) << (32 - u32::from(*bits)) == 0,
+                    (IpAddr::V6(a), IpAddr::V6(b)) => (u128::from(a) ^ u128::from(b)) << (128 - u32::from(*bits)) == 0,
+                    _ => false,
+                }
             }
             Self::Ports(r, src) => {
                 let p = if *src { f.src.port() } else { f.dst.port() };

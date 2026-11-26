@@ -162,6 +162,12 @@ pub fn compile(raw: &V, selections: &V) -> io::Result<Config> {
     catalog.load(Load::Cached);
     compiled(raw, selections, &catalog).map(|(cfg, _)| cfg)
 }
+#[cfg(test)]
+pub(crate) fn compile_view(raw: &V) -> io::Result<V> {
+    let catalog = Catalog::new(raw, &crate::geodata::home())?;
+    catalog.load(Load::Cached);
+    compiled(raw, &json!({}), &catalog).map(|(_, view)| view)
+}
 fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V)> {
     ingress::Policy::parse(raw)?;
     let (view, proxies) = catalog.expand_selected(raw, selections)?;
@@ -198,7 +204,20 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         json!({})
     };
     doc["android-dns-port"] = json!(10053);
-    Ok((Config::from_document(&doc, catalog, proxies)?, view))
+    let cfg = Config::from_document(&doc, catalog, proxies)?;
+    let mut view = view;
+    if !cfg.rule_warnings.is_empty() {
+        // 被跳过的规则并入订阅告警，界面上和节点告警一起显示
+        let mut warnings = view["profile-warnings"].as_array().cloned().unwrap_or_default();
+        for (place, reason) in &cfg.rule_warnings {
+            if warnings.len() >= 128 {
+                break;
+            }
+            warnings.push(json!({"code":"rule-skipped","node":place,"message":format!("{reason}，本条已跳过")}));
+        }
+        view["profile-warnings"] = V::Array(warnings);
+    }
+    Ok((cfg, view))
 }
 fn proxies(raw: &V, sel: &V) -> V {
     if !raw.is_object() {
