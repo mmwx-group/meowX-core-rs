@@ -435,7 +435,7 @@ impl Hub {
             }
             _ => return false,
         };
-        if echo && !matches!(target, Target::Proxy(i) if matches!(cfg.proxies[i].kind,Kind::Wireguard|Kind::Tailscale)) {
+        if echo && !matches!(target, Target::Proxy(i) if cfg.proxies[i].kind.is_mesh()) {
             while self.echoes.try_join_next().is_some() {}
             if !matches!(target,Target::Reject) && self.echoes.len()<64 {
                 let (packet,net,replies)=(p[..n].to_vec(),net.clone(),self.replies.clone());
@@ -449,7 +449,7 @@ impl Hub {
         }
         let Target::Proxy(index) = target else { return false; };
         let node = &cfg.proxies[index];
-        if !matches!(node.kind, Kind::Wireguard | Kind::Tailscale) {
+        if !node.kind.is_mesh() {
             return false;
         }
         if udp && !node.udp {

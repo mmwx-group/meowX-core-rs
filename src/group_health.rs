@@ -208,12 +208,7 @@ impl Groups {
                     };
                     let original = &proxies[*i];
                     if original.dialer.is_some()
-                        || matches!(
-                            original.kind,
-                            crate::config::Kind::Hysteria2
-                                | crate::config::Kind::Wireguard
-                                | crate::config::Kind::Tailscale
-                        )
+                        || original.kind.owns_transport()
                         || original.mieru_udp()
                     {
                         return Err(invalid("relay exit cannot accept an additional TCP dialer"));

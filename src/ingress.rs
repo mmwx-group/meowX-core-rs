@@ -386,7 +386,7 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
         .is_none()
         .then(|| select(dst, literal.is_some()))
         .flatten();
-    let remote_name = |t: &Option<crate::config::Decision>| matches!(t.as_ref().map(|r|r.target), Some(Target::Proxy(i)) if matches!(cfg.proxies[i].kind, crate::config::Kind::Http | crate::config::Kind::Socks5 | crate::config::Kind::Ssh));
+    let remote_name = |t: &Option<crate::config::Decision>| matches!(t.as_ref().map(|r|r.target), Some(Target::Proxy(i)) if cfg.proxies[i].kind.resolves_names());
     if literal.is_none() && v6.is_none()
         && !matches!(target.as_ref().map(|r|r.target), Some(Target::Reject))
         && (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
@@ -431,7 +431,7 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
     if let Target::Proxy(index) = target {
         let proxy = &cfg.proxies[index];
         if req.connect && proxy.smux.is_none()
-            && matches!(proxy.kind, crate::config::Kind::Wireguard | crate::config::Kind::Tailscale)
+            && proxy.kind.is_mesh()
         {
             let flow = Flow { src, dst };
             let inbound = if req.socks { "Socks5" } else { "HTTP" };
