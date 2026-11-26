@@ -394,3 +394,31 @@ fn v6_decisions_normalize_host_like_v4() {
     }
     assert!(matches!(cfg.decide_v6(s6, d6, false, "other.org").target, Target::Direct));
 }
+
+/// REJECT-DROP 与 PASS 是内置目标：前者丢弃，后者让命中的规则当作没命中、接着往下匹配
+#[test]
+fn reject_drop_and_pass_are_builtin_targets() {
+    let cfg = Config::parse(
+        br#"{"proxies":[{"name":"p","type":"socks5","server":"127.0.0.1","port":1080}],
+            "proxy-groups":[{"name":"G","type":"select","proxies":["PASS","p"]},{"name":"Block","type":"select","proxies":["REJECT-DROP","REJECT"]}],
+            "rules":["DOMAIN,drop.test,REJECT-DROP","DOMAIN,pass.test,PASS","DOMAIN,pass.test,p","DOMAIN,group.test,G","DOMAIN,group.test,Block","MATCH,PASS"]}"#,
+    )
+    .unwrap();
+    let (src, dst) = ("10.0.0.1:40000".parse().unwrap(), "198.51.100.1:443".parse().unwrap());
+    let decide = |host: &str| cfg.decide_http(src, dst, false, host, None, false, true).unwrap();
+    assert!(matches!(decide("drop.test").target, Target::Drop));
+    // PASS 规则跳过，落到下一条同域名规则
+    let passed = decide("pass.test");
+    assert!(matches!(passed.target, Target::Proxy(0)));
+    assert_eq!(passed.rule.as_deref().unwrap().1, "pass.test");
+    // 组选中 PASS 时同样继续往下；下一条指向的组选中了 REJECT-DROP
+    assert!(matches!(decide("group.test").target, Target::Drop));
+    // 兜底规则也是 PASS：没有规则可继续，按直连
+    assert!(matches!(decide("other.test").target, Target::Direct));
+    assert!(Target::Drop.rejects() && Target::Reject.rejects() && !Target::Pass.rejects());
+    // 按名字直接取目标（dialer-proxy 等）时 PASS 当直连
+    assert!(matches!(cfg.target("PASS"), Some(Target::Direct)));
+    assert!(matches!(cfg.target("REJECT-DROP"), Some(Target::Drop)));
+    // 节点不能占用内置名字
+    assert!(Config::parse(br#"{"proxies":[{"name":"PASS","type":"socks5","server":"127.0.0.1","port":1080}]}"#).is_err());
+}

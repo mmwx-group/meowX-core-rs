@@ -821,8 +821,8 @@ fn outbound_target(
             })?
     };
     match target {
-        Target::Direct => Ok(None),
-        Target::Reject => Err(invalid("DNS outbound rejected")),
+        Target::Direct | Target::Pass => Ok(None),
+        Target::Reject | Target::Drop => Err(invalid("DNS outbound rejected")),
         Target::Proxy(_) => Ok(Some(target)),
     }
 }

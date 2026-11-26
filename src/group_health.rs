@@ -298,7 +298,7 @@ impl Groups {
                         name.clone_from(&step.via);
                         continue;
                     }
-                    Target::Reject => return Some((Target::Reject, groups)),
+                    target @ (Target::Reject | Target::Drop | Target::Pass) => return Some((target, groups)),
                 }
             }
             let Some(group) = self.groups.get(name) else {

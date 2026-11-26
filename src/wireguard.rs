@@ -439,7 +439,7 @@ impl Hub {
         };
         if echo && !matches!(target, Target::Proxy(i) if cfg.proxies[i].kind.is_mesh()) {
             while self.echoes.try_join_next().is_some() {}
-            if !matches!(target,Target::Reject) && self.echoes.len()<64 {
+            if !target.rejects() && self.echoes.len()<64 {
                 let (packet,net,replies)=(p[..n].to_vec(),net.clone(),self.replies.clone());
                 self.echoes.spawn(async move {
                     if crate::icmp::forward(&packet[h..],flow.dst.ip(),net.as_ref()).await.is_ok() {

@@ -645,7 +645,17 @@ struct Document {
 pub enum Target {
     Direct,
     Reject,
+    /// REJECT-DROP：不回任何东西，TCP 挂到超时再断（同 mihomo），UDP 直接丢
+    Drop,
+    /// PASS：命中的规则当作没命中，接着匹配后面的规则；没有规则可继续时按直连
+    Pass,
     Proxy(usize),
+}
+impl Target {
+    /// REJECT 或 REJECT-DROP
+    pub fn rejects(self) -> bool {
+        matches!(self, Target::Reject | Target::Drop)
+    }
 }
 enum Condition {
     Test(Test),
@@ -892,6 +902,8 @@ impl Config {
             (String::from("DIRECT"), Target::Direct),
             (String::from("COMPATIBLE"), Target::Direct),
             (String::from("REJECT"), Target::Reject),
+            (String::from("REJECT-DROP"), Target::Drop),
+            (String::from("PASS"), Target::Pass),
         ]);
         for disabled in &doc.disabled_nodes {
             if targets.insert(disabled.clone(), Target::Reject).is_some() {
@@ -1095,7 +1107,10 @@ impl Config {
         } else {
             name
         };
-        self.groups.resolve(actual.to_owned(), &self.targets, true)
+        // PASS 只在规则匹配里有意义（见 take）；按名字直接取目标时当直连
+        self.groups
+            .resolve(actual.to_owned(), &self.targets, true)
+            .map(|t| if matches!(t, Target::Pass) { Target::Direct } else { t })
     }
     fn route(&self, src: SocketAddrV4, dst: SocketAddrV4, udp: bool) -> Target {
         match crate::fake_ip::resolve(*dst.ip()) {
@@ -1359,6 +1374,9 @@ impl Config {
                 let name = if n == "GLOBAL" { self.global_member.as_ref().unwrap_or(n) } else { n };
                 let (target, groups) = self.groups.route(name.clone(), &self.targets, true, Some(flow))
                     .unwrap_or((Target::Reject, Vec::new()));
+                if matches!(target, Target::Pass) {
+                    return Next::Continue;
+                }
                 if self.rule_mode && flow.udp && require_udp_support {
                     if let Target::Proxy(i) = target {
                         if !crate::udp::supported(self, &self.proxies[i]) {

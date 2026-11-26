@@ -708,8 +708,8 @@ impl Hub {
         }
         let v6 = match inbound { Inbound::V6 {src, dst, ..} => Some((src, dst)), _ => None };
         let (index, relay) = match decision.target {
-            Target::Direct => (None, Relay::Direct),
-            Target::Reject => return,
+            Target::Direct | Target::Pass => (None, Relay::Direct),
+            Target::Reject | Target::Drop => return,
             Target::Proxy(i) => {
                 let node = &cfg.proxies[i];
                 let Some(relay) = Relay::for_node(cfg, node, endpoint.port()) else {
