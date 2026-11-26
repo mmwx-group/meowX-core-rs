@@ -1184,6 +1184,30 @@ impl Config {
             _ => Err(invalid("UDP dialer unavailable or exceeds one packet hop")),
         }
     }
+    /// 相对上一份配置只是改了名字的节点：新名 → 旧名。按（类型, 服务器, 端口）认同一个节点；
+    /// 任一侧有多个节点共用同一组（类型, 服务器, 端口）时不认，旧名在新配置里仍然存在时也不认。
+    pub fn renamed_from(&self, previous: &Config) -> HashMap<String, String> {
+        fn by_identity(cfg: &Config) -> HashMap<(u8, &str, u16), Option<&str>> {
+            let mut nodes = HashMap::new();
+            for p in cfg.proxies.iter().filter(|p| !p.server.is_empty()) {
+                nodes
+                    .entry((p.kind as u8, p.server.as_str(), p.port))
+                    .and_modify(|name| *name = None)
+                    .or_insert(Some(p.name.as_str()));
+            }
+            nodes
+        }
+        let (before, after) = (by_identity(previous), by_identity(self));
+        let mut renamed = HashMap::new();
+        for (identity, new) in after {
+            if let (Some(new), Some(Some(old))) = (new, before.get(&identity)) {
+                if new != *old && !self.targets.contains_key(*old) {
+                    renamed.insert(new.to_owned(), (*old).to_owned());
+                }
+            }
+        }
+        renamed
+    }
     pub fn target(&self, name: &str) -> Option<Target> {
         let actual = if name == "GLOBAL" {
             self.global_member.as_deref().unwrap_or(name)

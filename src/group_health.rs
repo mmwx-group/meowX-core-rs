@@ -253,8 +253,9 @@ impl Groups {
     /// 节点表或组的定义一变，各组就是全新的健康状态：所有成员都没有记录，自动组会落到第一个成员上——
     /// 订阅里新增的节点排在最前时，空闲的组全都变成它；而 lazy 的空闲组不会被定时检查，就一直停在那里
     /// （在用的组几秒后会被重测纠正，所以表现为「空闲的组会跳、在用的不跳」）。
-    /// 只按成员名对应，名字相同视为同一个节点；新成员没有记录，下一轮检查时测。已有记录不覆盖。
-    pub fn inherit(&self, previous: &Groups) {
+    /// 成员按名字对应；`renamed`（新名 → 旧名，见 Config::renamed_from）里的成员按旧名取记录——主控把外部节点的
+    /// 剩余流量拼在节点名后面，用量一变名字就变。新成员没有记录，下一轮检查时测。已有记录不覆盖。
+    pub fn inherit(&self, previous: &Groups, renamed: &HashMap<String, String>) {
         for (name, group) in &self.groups {
             let Some(old) = previous.groups.get(name) else { continue };
             if Arc::ptr_eq(&group.health, &old.health) {
@@ -263,12 +264,14 @@ impl Groups {
             let old = old.health.lock().unwrap_or_else(|e| e.into_inner());
             let mut new = group.health.lock().unwrap_or_else(|e| e.into_inner());
             for member in &group.members {
-                if let Some(ms) = old.ms.get(member) {
+                if let Some(ms) = old.ms.get(renamed.get(member).unwrap_or(member)) {
                     new.ms.entry(member.clone()).or_insert(*ms);
                 }
             }
-            if new.picked.is_empty() && group.members.contains(&old.picked) {
-                new.picked.clone_from(&old.picked);
+            if new.picked.is_empty() {
+                if let Some(picked) = group.members.iter().find(|m| *renamed.get(*m).unwrap_or(m) == old.picked) {
+                    new.picked.clone_from(picked);
+                }
             }
             if new.used.is_none() {
                 new.used = old.used;
@@ -877,15 +880,22 @@ mod balance_tests {
         assert!(!Arc::ptr_eq(&new.groups["AUTO"].health, &old.groups["AUTO"].health));
         // 不沿用的话：没有任何记录，url-test 落在第一个成员上
         assert_eq!(new.groups["AUTO"].pick(false, None).unwrap(), "N");
-        new.inherit(&old);
+        new.inherit(&old, &HashMap::new());
         for name in ["AUTO", "SMART"] {
             assert_eq!(new.groups[name].pick(false, None).unwrap(), "B", "{name}");
             let h = new.groups[name].health.lock().unwrap();
             assert_eq!((h.ms.get("A"), h.ms.get("B"), h.ms.get("N")), (Some(&Some(120)), Some(&Some(40)), None));
         }
+        // 节点只是改了名（名字里带的剩余流量变了）：按旧名取记录，仍然选它
+        let renamed = Groups::new(&profile(&["N", "A", "B 79G"])).unwrap();
+        renamed.inherit(&old, &HashMap::from([("B 79G".to_owned(), "B".to_owned())]));
+        for name in ["AUTO", "SMART"] {
+            assert_eq!(renamed.groups[name].pick(false, None).unwrap(), "B 79G", "{name}");
+            assert_eq!(renamed.groups[name].health.lock().unwrap().picked, "B 79G");
+        }
         // 已有的记录不被旧值覆盖；手选组不受影响（没选过就是第一个成员，这是 select 的本意）
         new.groups["AUTO"].health.lock().unwrap().ms.insert("A".into(), Some(10));
-        new.inherit(&old);
+        new.inherit(&old, &HashMap::new());
         assert_eq!(new.groups["AUTO"].health.lock().unwrap().ms["A"], Some(10));
         assert_eq!(new.groups["PICK"].pick(false, None).unwrap(), "N");
     }

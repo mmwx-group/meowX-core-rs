@@ -472,3 +472,22 @@ fn broken_rules_are_skipped_with_warnings_and_new_rule_types_match() {
     assert_eq!(skipped[1]["node"], "规则 2");
     assert!(skipped[1]["message"].as_str().unwrap().contains("目标不存在"));
 }
+
+/// 换配置后按（类型, 服务器, 端口）认出只是改了名字的节点
+#[test]
+fn renamed_nodes_are_recognised_by_type_server_and_port() {
+    let profile = |nodes: &[(&str, &str, u16)]| {
+        let proxies: Vec<_> = nodes
+            .iter()
+            .map(|(name, server, port)| serde_json::json!({"name":name,"type":"socks5","server":server,"port":port}))
+            .collect();
+        Config::parse(&serde_json::to_vec(&serde_json::json!({"proxies":proxies,"rules":["MATCH,DIRECT"]})).unwrap()).unwrap()
+    };
+    let old = profile(&[("香港 398G", "hk.test", 443), ("东京", "jp.test", 443), ("甲", "dup.test", 1), ("乙", "dup.test", 1), ("下线", "gone.test", 9)]);
+    let new = profile(&[("新节点", "new.test", 443), ("香港 397G", "hk.test", 443), ("东京", "jp.test", 443), ("丙", "dup.test", 1), ("丁", "dup.test", 1)]);
+    assert_eq!(new.renamed_from(&old), std::collections::HashMap::from([("香港 397G".to_owned(), "香港 398G".to_owned())]));
+    // 旧名在新配置里还在（换给了别的节点）：不认
+    let swapped = profile(&[("东京", "hk.test", 443), ("香港 398G", "jp.test", 443)]);
+    assert!(swapped.renamed_from(&old).is_empty());
+    assert!(old.renamed_from(&old).is_empty());
+}
