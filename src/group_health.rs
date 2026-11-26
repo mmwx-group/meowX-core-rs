@@ -24,7 +24,6 @@ struct Health {
     failures: HashMap<String, (usize, Instant)>,
     sites: HashMap<String, (String, Instant)>,
     evidence: crate::smart_sites::Evidence,
-    dropped: String,
     checked: Option<Instant>,
     recovery: Option<(Instant, Duration)>,
     used: Option<Instant>,
@@ -536,19 +535,23 @@ impl Group {
             health.recovery = None;
             return self.members.iter().collect();
         }
-        if self.kind != "fallback" {
-            return vec![];
-        }
+        // 两轮定时检查之间按退避提前复测的成员：fallback 里排在前面却不可用的，以及任何自动组里
+        // 用户手选却不可用的（它一恢复就要选回去，不能干等一整轮）。
         // A live pinned node wins even if an earlier node comes back.
-        let pinned = self.fixed.as_ref().is_some_and(|n| {
-            self.members.contains(n) && health.dropped != *n && health.ms.get(n) != Some(&None)
-        });
-        let dead: Vec<_> = self
-            .members
-            .iter()
-            .take_while(|n| health.ms.get(*n) == Some(&None))
-            .collect();
-        if pinned || dead.is_empty() {
+        let pinned = self.members.iter().find(|m| self.fixed.as_ref() == Some(*m));
+        let pinned_alive = pinned.is_some_and(|n| health.ms.get(n) != Some(&None));
+        let mut dead: Vec<_> = if self.kind == "fallback" && !pinned_alive {
+            self.members
+                .iter()
+                .take_while(|n| health.ms.get(*n) == Some(&None))
+                .collect()
+        } else {
+            vec![]
+        };
+        if let Some(n) = pinned.filter(|n| !pinned_alive && !dead.contains(n)) {
+            dead.push(n);
+        }
+        if dead.is_empty() {
             health.recovery = None;
             return vec![];
         }
@@ -582,13 +585,13 @@ impl Group {
         if mark {
             h.used = Some(Instant::now())
         }
+        // 手选的成员可用就用它；不可用时只是这会儿跳过、按自动的办法选，它恢复后自动选回来
+        // （同 mihomo 的 url-test；mihomo 的 fallback 要等重载配置才恢复，这里两种组一致）。
+        // 以前一旦判为不可用就永久搁置，直到用户重新选一次。
         if let Some(n) = fixed {
-            if h.dropped != *n && h.ms.get(n) != Some(&None) {
+            if h.ms.get(n) != Some(&None) {
                 return Some(n.clone());
             }
-            h.dropped = n.clone();
-        } else {
-            h.dropped.clear()
         }
         let available = |n: &&String| h.ms.get(*n) != Some(&None);
         if self.kind == "smart" {
@@ -828,6 +831,36 @@ mod balance_tests {
         g.health.lock().unwrap().ms.extend([("A".into(), Some(100)), ("B".into(), Some(150))]);
         assert_eq!(g.pick(true, Some(&flow("third.test", false))).unwrap(), "B");
     }
+    /// 自动组里用户手选的成员：不可用时临时跳过，恢复后自动选回；失效期间按退避提前复测它
+    #[test]
+    fn pinned_member_is_skipped_while_dead_and_comes_back_when_alive() {
+        for kind in ["url-test", "fallback"] {
+            let groups = Groups::new(&serde_json::json!({
+                "proxy-groups":[{"name":"G","type":kind,"proxies":["A","B","C"],"lazy":false}],
+                "selected-map":{"G":"C"}})).unwrap();
+            let g = &groups.groups["G"];
+            let now = Instant::now();
+            {
+                let mut h = g.health.lock().unwrap();
+                h.ms.extend([("A".into(), Some(50)), ("B".into(), Some(80)), ("C".into(), Some(200))]);
+                h.checked = Some(now);
+            }
+            let pick = || g.pick(true, None).unwrap();
+            // 手选的 C 可用：哪怕它最慢、排最后，也用它
+            assert_eq!(pick(), "C", "{kind}");
+            // C 不可用：这会儿按自动的办法选
+            g.health.lock().unwrap().ms.insert("C".into(), None);
+            assert_eq!(pick(), "A", "{kind}");
+            // 失效期间不等下一轮定时检查，按退避提前复测 C（fallback 另含排在前面的不可用成员，这里没有）
+            assert!(g.due_probes(now + Duration::from_secs(1)).is_empty(), "{kind}");
+            assert_eq!(g.due_probes(now + Duration::from_secs(4)), vec!["C"], "{kind}");
+            // C 恢复：自动选回手选，不需要用户再点一次
+            g.health.lock().unwrap().ms.insert("C".into(), Some(200));
+            assert_eq!(pick(), "C", "{kind}");
+            assert!(g.due_probes(now + Duration::from_secs(30)).is_empty(), "{kind}");
+        }
+    }
+
     /// url-test / fallback 按真实连接的连续失败摘除成员并提前复测；中间有一次成功就清零
     #[test]
     fn auto_groups_evict_a_member_after_consecutive_real_failures() {
