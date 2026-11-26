@@ -1,5 +1,6 @@
 #[cfg(test)]
 use std::net::SocketAddrV4;
+use std::sync::Arc;
 mod stream;
 mod quic;
 #[cfg(test)]
@@ -190,24 +191,43 @@ struct Cached {
     ttls: Vec<(usize, u32)>,
     stored: Instant,
     life: Duration,
+    /// 过期后上一次发起后台刷新的时间
+    refreshing: Option<Instant>,
+}
+/// 过期的应答还能当旧值用多久。换网时整张缓存会清掉，旧值不会带到另一个网络上
+const STALE_MAX: Duration = Duration::from_secs(3600);
+/// 同一条过期应答两次后台刷新之间至少隔多久（上游一直不通时不要每个查询都去刷）
+const REFRESH_RETRY: Duration = Duration::from_secs(10);
+enum Hit {
+    Fresh(Vec<u8>, String),
+    /// 已过期但还在可用期内：TTL 全写成 1。最后一项为 true 表示该发起一次后台刷新
+    Stale(Vec<u8>, String, bool),
 }
 impl Cache {
-    fn get(&self, upstreams: &[String], q: &[u8]) -> Option<(Vec<u8>, String)> {
+    fn get(&self, upstreams: &[String], q: &[u8]) -> Option<Hit> {
         let mut entries = self.entries.lock().unwrap();
         let key = (upstreams.to_vec(), q[2..].to_vec());
-        let entry = entries.get(&key)?;
+        let entry = entries.get_mut(&key)?;
         let age = entry.stored.elapsed();
-        if age >= entry.life {
+        if age >= entry.life + STALE_MAX {
             entries.remove(&key);
             return None;
         }
         let mut wire = entry.wire.clone();
         wire[..2].copy_from_slice(&q[..2]);
+        let stale = age >= entry.life;
         for &(offset, ttl) in &entry.ttls {
-            wire[offset..offset + 4]
-                .copy_from_slice(&ttl.saturating_sub(age.as_secs() as u32).to_be_bytes());
+            let left = if stale { 1 } else { ttl.saturating_sub(age.as_secs() as u32) };
+            wire[offset..offset + 4].copy_from_slice(&left.to_be_bytes());
         }
-        Some((wire, entry.source.clone()))
+        if !stale {
+            return Some(Hit::Fresh(wire, entry.source.clone()));
+        }
+        let due = entry.refreshing.is_none_or(|at| at.elapsed() >= REFRESH_RETRY);
+        if due {
+            entry.refreshing = Some(Instant::now());
+        }
+        Some(Hit::Stale(wire, entry.source.clone(), due))
     }
     fn put(&self, upstreams: &[String], q: &[u8], wire: &[u8], end: usize, source: &str) {
         if wire.len() < 12 || wire.len() > 4096 || q.len() > 512
@@ -248,7 +268,7 @@ impl Cache {
         if ttl == 0 || pos != wire.len() { return }
         let mut entries = self.entries.lock().unwrap();
         if entries.len() >= 512 {
-            entries.retain(|_, v| v.stored.elapsed() < v.life);
+            entries.retain(|_, v| v.stored.elapsed() < v.life + STALE_MAX);
             if entries.len() >= 512 {
                 if let Some(oldest) = entries
                     .iter()
@@ -267,6 +287,7 @@ impl Cache {
                 ttls,
                 stored: Instant::now(),
                 life: Duration::from_secs(ttl.into()),
+                refreshing: None,
             },
         );
     }
@@ -1146,7 +1167,7 @@ async fn exchange_transport(
 /// Meter the application's query to the virtual DNS server, including cache hits.
 pub async fn tun_lookup(
     flow: crate::nat::Flow,
-    cfg: &Config,
+    cfg: &Arc<Config>,
     query: &[u8],
     net: &impl Network,
 ) -> io::Result<Vec<u8>> {
@@ -1155,7 +1176,7 @@ pub async fn tun_lookup(
 pub async fn tun_datagram(
     src: std::net::SocketAddr,
     dst: std::net::SocketAddr,
-    cfg: &Config,
+    cfg: &Arc<Config>,
     query: &[u8],
     net: &impl Network,
 ) -> io::Result<Vec<u8>> {
@@ -1165,7 +1186,7 @@ pub async fn tun_datagram(
             let (traffic, stop) = dns_record(src, dst, cfg, query);
             let start = Instant::now();
             let reply = tokio::select! {
-                result = lookup_answer(cfg, query, net) => result?,
+                result = lookup_answer(cfg, Some(cfg), query, net) => result?,
                 _ = stop => return Err(io::ErrorKind::Interrupted.into()),
             };
             traffic.note(
@@ -1226,9 +1247,19 @@ pub fn busy(
 }
 
 pub async fn lookup(cfg: &Config, query: &[u8], net: &impl Network) -> io::Result<Vec<u8>> {
-    Ok(lookup_answer(cfg, query, net).await?.wire)
+    Ok(lookup_answer(cfg, None, query, net).await?.wire)
 }
-async fn lookup_answer(cfg: &Config, query: &[u8], net: &impl Network) -> io::Result<Answer> {
+/// 缓存里的应答过期后在后台重查一次并写回缓存（装箱是为了断开 lookup_answer 与自身的类型递归）
+fn refresh<N: Network>(cfg: Arc<Config>, query: Vec<u8>, net: N) {
+    let job: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> = Box::pin(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(10), lookup_answer(&cfg, None, &query, &net)).await;
+    });
+    tokio::spawn(job);
+}
+/// `owner` 是持有这份配置的共享引用（隧道入口有）：有它时，过期不久的缓存应答先用旧值回给 App（TTL 写成 1），
+/// 同时在后台刷新；以前过期即删、每次都同步等上游，弱网下一次解析要卡几秒甚至超时（同 concord 的做法）。
+/// 没有它（内核自己的一次性查询）时过期按未命中处理。
+async fn lookup_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8], net: &impl Network) -> io::Result<Answer> {
     let local = |wire, source: &str| {
         Ok(Answer {
             wire,
@@ -1273,7 +1304,7 @@ async fn lookup_answer(cfg: &Config, query: &[u8], net: &impl Network) -> io::Re
         let name = Name::from_ascii(alias).map_err(io::Error::other)?;
         let original = std::mem::replace(&mut question.name, name.clone());
         let redirected = request.to_vec().map_err(io::Error::other)?;
-        let mut upstream = Box::pin(lookup_answer(cfg, &redirected, net)).await?;
+        let mut upstream = Box::pin(lookup_answer(cfg, owner, &redirected, net)).await?;
         let mut response = Message::from_vec(&upstream.wire).map_err(io::Error::other)?;
         response.queries.first_mut().ok_or(invalid("alias reply missing DNS question"))?.name = original.clone();
         response.metadata.authentic_data = false;
@@ -1322,9 +1353,19 @@ async fn lookup_answer(cfg: &Config, query: &[u8], net: &impl Network) -> io::Re
     let generation = *epoch.borrow();
     let cacheable = kind!=0 && kind<249 && query.len()<=512;
     if cacheable {
-        if let Some((mut wire,source)) = cfg.dns_cache.get(&servers,query) {
-            answers(&mut wire,query,&host,end)?;
-            return local(wire,&format!("缓存 · {source}"));
+        match (cfg.dns_cache.get(&servers,query), owner) {
+            (Some(Hit::Fresh(mut wire,source)), _) => {
+                answers(&mut wire,query,&host,end)?;
+                return local(wire,&format!("缓存 · {source}"));
+            }
+            (Some(Hit::Stale(mut wire,source,due)), Some(owner)) => {
+                if due {
+                    refresh(owner.clone(), query.to_vec(), net.clone());
+                }
+                answers(&mut wire,query,&host,end)?;
+                return local(wire,&format!("缓存（已过期，后台刷新）· {source}"));
+            }
+            _ => {}
         }
     }
     let key = query[2..].to_vec();
@@ -1612,7 +1653,7 @@ async fn system_answer(
 }
 pub async fn tcp(
     mut client: crate::observe::Metered,
-    cfg: &Config,
+    cfg: &Arc<Config>,
     net: &impl Network,
 ) -> io::Result<()> {
     loop {
@@ -1625,7 +1666,7 @@ pub async fn tcp(
         client.read_exact(&mut q).await?;
         let start = Instant::now();
         let id=crate::dns_trace::start("应用 TCP");
-        let answer = lookup_answer(cfg, &q, net).await?;
+        let answer = lookup_answer(cfg, Some(cfg), &q, net).await?;
         if let Some((host,end,_))=crate::mesh_dns::question(&q) {
             crate::dns_trace::record(&id,&host,answer_records(&answer.wire,end));
         }
@@ -1821,6 +1862,44 @@ mod parity_tests {
             let a = lookup(&cfg, &query(host, 1), &NoNet).await.unwrap();
             assert_eq!(&a[a.len() - 4..], &last);
         }
+    }
+    /// 隧道入口的查询：缓存过期后立刻回旧值（TTL 1），后台刷新完成后缓存恢复新鲜
+    #[tokio::test]
+    async fn expired_cache_answers_stale_at_once_and_refreshes_in_background() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::fake_ip::configure(&serde_json::Value::Null).unwrap();
+        let primary = fake_dns("192.0.2.10".parse().unwrap()).await;
+        let profile = serde_json::json!({"dns":{"nameserver":[primary]},"rules":["MATCH,DIRECT"]});
+        let cfg = Arc::new(Config::parse(&serde_json::to_vec(&profile).unwrap()).unwrap());
+        let (src, dst) = ("10.0.0.1:5000".parse().unwrap(), "10.0.0.2:53".parse().unwrap());
+        let q = query("stale.test", 1);
+        let ask = || tun_datagram(src, dst, &cfg, &q, &NoNet);
+        let first = ask().await.unwrap();
+        assert_eq!(&first[first.len() - 4..], &[192, 0, 2, 10]);
+        let stored = |cfg: &Config| cfg.dns_cache.entries.lock().unwrap().values().next().map(|e| (e.stored, e.life));
+        let (_, life) = stored(&cfg).expect("answer cached");
+        // 把这条缓存拨到「过期 5 秒」
+        cfg.dns_cache.entries.lock().unwrap().values_mut().next().unwrap().stored = Instant::now() - life - Duration::from_secs(5);
+        let stale = ask().await.unwrap();
+        assert_eq!(&stale[stale.len() - 4..], &[192, 0, 2, 10]);
+        let end = crate::mesh_dns::question(&q).unwrap().1;
+        assert_eq!(u32::from_be_bytes(stale[end + 6..end + 10].try_into().unwrap()), 1);
+        // 后台刷新写回后，缓存条目是新的
+        let mut refreshed = false;
+        for _ in 0..100 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if stored(&cfg).is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(2)) {
+                refreshed = true;
+                break;
+            }
+        }
+        assert!(refreshed, "background refresh did not replace the stale entry");
+        // 没有共享引用的一次性查询（内核自己用的）过期按未命中处理，同步拿新值
+        cfg.dns_cache.entries.lock().unwrap().values_mut().next().unwrap().stored = Instant::now() - life - Duration::from_secs(5);
+        let fresh = lookup(&cfg, &q, &NoNet).await.unwrap();
+        assert!(u32::from_be_bytes(fresh[end + 6..end + 10].try_into().unwrap()) > 1);
     }
     /// rcode:// 上游不发查询，直接回指定的应答码；策略没点名的域名照常问上游
     #[tokio::test]
