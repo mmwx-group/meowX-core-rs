@@ -1,3 +1,4 @@
+use std::io;
 /// 同时转发的连接上限。每条连接约占两个文件描述符（App 侧和出站），按软上限的 3/4 留余量；
 /// 先尽量把软上限抬到硬上限（同 mihomo / concord），以前写死 192。
 pub fn flow_limit() -> usize {
@@ -25,6 +26,20 @@ pub fn flow_limit() -> usize {
             4096
         }
     })
+}
+
+/// 本机资源耗尽造成的错误：文件描述符、内核缓冲区或内存不够。这类失败和节点好坏无关，
+/// 不计入节点的失败次数（同 concord 的 exhaustion 判断）。
+pub fn local_exhaustion(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        matches!(err.raw_os_error(), Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM))
+    }
+    #[cfg(windows)]
+    {
+        // WSAEMFILE、WSAENOBUFS
+        matches!(err.raw_os_error(), Some(10024 | 10055)) || err.kind() == io::ErrorKind::OutOfMemory
+    }
 }
 
 /// 同步的平台调用（JNI 的 protect、查连接归属）可能卡在 binder 上。多线程运行时里先把本 worker
@@ -99,5 +114,20 @@ mod keepalive_tests {
         assert!(!enabled(json!({"keep-alive-interval":30,"disable-keep-alive":true})));
         assert!(!enabled(json!({"keep-alive-interval":0})));
         super::configure_keepalive(&json!({}));
+    }
+}
+
+#[cfg(test)]
+mod exhaustion_tests {
+    #[test]
+    fn only_local_resource_errors_count_as_exhaustion() {
+        use std::io::Error;
+        for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+            assert!(super::local_exhaustion(&Error::from_raw_os_error(code)));
+        }
+        for code in [libc::ECONNREFUSED, libc::ETIMEDOUT, libc::ECONNRESET] {
+            assert!(!super::local_exhaustion(&Error::from_raw_os_error(code)));
+        }
+        assert!(!super::local_exhaustion(&Error::other("handshake failed")));
     }
 }

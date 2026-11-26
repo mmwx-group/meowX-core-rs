@@ -244,6 +244,17 @@ impl Groups {
     pub fn active(&self) -> bool {
         self.groups.values().any(Group::dynamic)
     }
+    /// 换了网络：旧网络上量出的延迟和记下的失败都不作数了（断网那一刻所有节点都会「失败」），
+    /// 清掉并让下一轮健康检查全量重测。手动选择、站点粘性不动。
+    pub fn network_changed(&self) {
+        for group in self.groups.values() {
+            let mut health = group.health.lock().unwrap_or_else(|e| e.into_inner());
+            health.failures.clear();
+            health.ms.clear();
+            health.checked = None;
+            health.recovery = None;
+        }
+    }
     pub fn selected(&self, name: &str, mark: bool) -> Option<String> {
         let g = self.groups.get(name)?;
         if g.kind == "relay" {
@@ -733,6 +744,17 @@ mod balance_tests {
         assert_eq!(pick(), "B");
         groups.feedback(&["SMART".into()], "B", false);
         assert_eq!(pick(), "A");
+        // 换网后失败记录和旧延迟清零；重新量出延迟后，没有粘性的新站点又选回优先级更高的 B
+        let other = || g.pick(true, Some(&flow("other.test", false))).unwrap();
+        g.health.lock().unwrap().ms.extend([("A".into(), Some(100)), ("B".into(), Some(150))]);
+        assert_eq!(other(), "A");
+        groups.network_changed();
+        {
+            let health = g.health.lock().unwrap();
+            assert!(health.failures.is_empty() && health.ms.is_empty() && health.checked.is_none());
+        }
+        g.health.lock().unwrap().ms.extend([("A".into(), Some(100)), ("B".into(), Some(150))]);
+        assert_eq!(g.pick(true, Some(&flow("third.test", false))).unwrap(), "B");
     }
     #[test]
     fn consistent_hash_uses_registrable_sites_and_separates_private_suffixes() {

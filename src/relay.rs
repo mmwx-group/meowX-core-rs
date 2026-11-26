@@ -738,7 +738,8 @@ impl WireSource {
                 Command::Tcp(host.as_deref()),
                 path,
             ).await;
-            if (result.is_err() || activity[0].load(std::sync::atomic::Ordering::Relaxed)) && !activity[1].load(std::sync::atomic::Ordering::Relaxed){if let Some(exit)=exit{config.groups.failed_path(via,exit);}}
+            let exhausted=result.as_ref().is_err_and(crate::socket::local_exhaustion);
+            if !exhausted && (result.is_err() || activity[0].load(std::sync::atomic::Ordering::Relaxed)) && !activity[1].load(std::sync::atomic::Ordering::Relaxed){if let Some(exit)=exit{config.groups.failed_path(via,exit);}}
             result
         })))
     }

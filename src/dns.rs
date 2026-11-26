@@ -178,6 +178,7 @@ pub fn network_changed(config: &Config) {
     crate::flow_context::clear();
     crate::dns_trace::clear();
     config.dns_cache.clear();
+    config.groups.network_changed();
     crate::fake_ip::clear_real();
     clear_bootstrap();
     clear();
