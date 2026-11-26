@@ -76,7 +76,7 @@ pub(crate) fn flow_owner(key: crate::flow_context::Key) -> crate::flow_context::
             path: values.next().unwrap_or_default().to_owned(),
         })
     }
-    lookup(key).unwrap_or_default()
+    crate::socket::blocking(|| lookup(key)).unwrap_or_default()
 }
 struct OverlayRegistration(Arc<Platform>, crate::nat::Flow);
 impl Drop for OverlayRegistration {
@@ -221,6 +221,11 @@ impl Network for Platform {
     }
 
     fn protect(&self, fd: RawFd) -> io::Result<()> {
+        crate::socket::blocking(|| self.protect_now(fd))
+    }
+}
+impl Platform {
+    fn protect_now(&self, fd: RawFd) -> io::Result<()> {
         let mut env = self
             .vm
             .attach_current_thread_as_daemon()
@@ -427,7 +432,7 @@ async fn run_network(
             accepted=listener.accept()=>{
                 let (client,addr)=accepted?;
                 if let SocketAddr::V4(remote)=addr{
-                    if tasks.len()<192{
+                    if tasks.len()<crate::socket::flow_limit(){
                         if let Some(flow)=nat.accept(remote){
                             let (cfg,p)=(config.clone(),platform.clone());
                             tasks.spawn(async move{
@@ -527,7 +532,12 @@ fn start(
     let listener = std::net::TcpListener::bind((ip, 0))?;
     listener.set_nonblocking(true)?;
     let nat = Nat::new(ip, listener.local_addr()?.port());
-    let runtime = tokio::runtime::Builder::new_current_thread()
+    // 收发包的主循环跑在 meow-rust-tun 线程（block_on），每条连接的转发、TLS、AEAD 分到 worker 上。
+    // 以前整个数据面挤在一个线程，JNI 一卡所有流一起卡
+    let workers = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .thread_name("meow-rust-tun-worker")
         .enable_all()
         .build()?;
     let guard = runtime.enter();
