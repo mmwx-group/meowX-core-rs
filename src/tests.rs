@@ -112,7 +112,9 @@ fn rule_precedence_and_unknown_fields_fail_closed() {
         cfg.select(src, "127.0.0.1:80".parse().unwrap()),
         Target::Direct
     ));
-    assert!(Config::parse(b"rules: ['MATCH,missing']").is_err());
+    // 指向不存在目标的规则跳过并告警，不再让整份配置失败
+    let skipped = Config::parse(b"rules: ['MATCH,missing']").unwrap();
+    assert_eq!(skipped.rule_warnings, vec![("规则 1".to_owned(), "指向的目标不存在")]);
     assert!(Config::parse(b"unknown-setting: {}\nrules: ['MATCH,DIRECT']").is_err());
 }
 #[tokio::test]
@@ -423,4 +425,50 @@ fn reject_drop_and_pass_are_builtin_targets() {
     assert!(matches!(cfg.target("REJECT-DROP"), Some(Target::Drop)));
     // 节点不能占用内置名字
     assert!(Config::parse(br#"{"proxies":[{"name":"PASS","type":"socks5","server":"127.0.0.1","port":1080}]}"#).is_err());
+}
+
+/// 写错的、不认识的、指向不存在目标的规则跳过并告警，其余规则照常生效；新增的四种规则可用
+#[test]
+fn broken_rules_are_skipped_with_warnings_and_new_rule_types_match() {
+    let raw = serde_json::json!({
+        "rules":[
+            "SCRIPT,quic,REJECT",
+            "DOMAIN,missing.test,no-such-group",
+            "DOMAIN-SUFFIX",
+            "IP-SUFFIX,8.8.8.8/24,REJECT",
+            "SRC-IP-SUFFIX,0.0.0.9/8,REJECT-DROP",
+            "IP-SUFFIX,::1/16,REJECT",
+            "PROCESS-NAME-WILDCARD,*.exe,REJECT",
+            "SUB-RULE,(NETWORK,TCP),sub",
+            "MATCH,DIRECT"],
+        "sub-rules":{"sub":["BOGUS-TYPE,x,REJECT","DOMAIN,sub.test,REJECT"]}});
+    let cfg = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    assert_eq!(
+        cfg.rule_warnings,
+        vec![
+            ("规则 1".to_owned(), "规则类型不受支持"),
+            ("规则 2".to_owned(), "指向的目标不存在"),
+            ("规则 3".to_owned(), "写法有误"),
+            ("子规则 sub 1".to_owned(), "规则类型不受支持"),
+        ]
+    );
+    let decide = |src: &str, dst: &str, host: &str| {
+        cfg.decide_http(src.parse().unwrap(), dst.parse().unwrap(), false, host, None, true, true).unwrap().target
+    };
+    // IP-SUFFIX 看地址的低位（/24 即后三个字节）：x.8.8.8 命中，x.8.8.9 不命中
+    assert!(matches!(decide("10.0.0.1:1", "1.8.8.8:443", ""), Target::Reject));
+    assert!(matches!(decide("10.0.0.1:1", "1.8.8.9:443", ""), Target::Direct));
+    assert!(matches!(decide("10.0.0.9:1", "1.2.3.4:443", ""), Target::Drop));
+    // 子规则里坏的那条跳过，后面那条照常
+    assert!(matches!(decide("10.0.0.1:1", "1.2.3.4:443", "sub.test"), Target::Reject));
+    assert!(matches!(decide("10.0.0.1:1", "1.2.3.4:443", "missing.test"), Target::Direct));
+    // 位数越界仍算写法有误
+    let cfg = Config::parse(b"rules: ['IP-SUFFIX,8.8.8.8/33,REJECT','MATCH,DIRECT']").unwrap();
+    assert_eq!(cfg.rule_warnings.len(), 1);
+    // 控制面把跳过的规则并入订阅告警
+    let view = crate::control::compile_view(&raw).unwrap();
+    let skipped: Vec<_> = view["profile-warnings"].as_array().unwrap().iter().filter(|w| w["code"] == "rule-skipped").collect();
+    assert_eq!(skipped.len(), 4);
+    assert_eq!(skipped[1]["node"], "规则 2");
+    assert!(skipped[1]["message"].as_str().unwrap().contains("目标不存在"));
 }
