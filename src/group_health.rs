@@ -249,6 +249,32 @@ impl Groups {
     pub fn active(&self) -> bool {
         self.groups.values().any(Group::dynamic)
     }
+    /// 换配置（订阅更新、改设置）后，把上一份配置里同名组的延迟记录和当前选中的成员带过来。
+    /// 节点表或组的定义一变，各组就是全新的健康状态：所有成员都没有记录，自动组会落到第一个成员上——
+    /// 订阅里新增的节点排在最前时，空闲的组全都变成它；而 lazy 的空闲组不会被定时检查，就一直停在那里
+    /// （在用的组几秒后会被重测纠正，所以表现为「空闲的组会跳、在用的不跳」）。
+    /// 只按成员名对应，名字相同视为同一个节点；新成员没有记录，下一轮检查时测。已有记录不覆盖。
+    pub fn inherit(&self, previous: &Groups) {
+        for (name, group) in &self.groups {
+            let Some(old) = previous.groups.get(name) else { continue };
+            if Arc::ptr_eq(&group.health, &old.health) {
+                continue;
+            }
+            let old = old.health.lock().unwrap_or_else(|e| e.into_inner());
+            let mut new = group.health.lock().unwrap_or_else(|e| e.into_inner());
+            for member in &group.members {
+                if let Some(ms) = old.ms.get(member) {
+                    new.ms.entry(member.clone()).or_insert(*ms);
+                }
+            }
+            if new.picked.is_empty() && group.members.contains(&old.picked) {
+                new.picked.clone_from(&old.picked);
+            }
+            if new.used.is_none() {
+                new.used = old.used;
+            }
+        }
+    }
     /// 换了网络：旧网络上量出的延迟和记下的失败都不作数了（断网那一刻所有节点都会「失败」），
     /// 清掉并让下一轮健康检查全量重测。手动选择、站点粘性不动。
     pub fn network_changed(&self) {
@@ -831,6 +857,39 @@ mod balance_tests {
         g.health.lock().unwrap().ms.extend([("A".into(), Some(100)), ("B".into(), Some(150))]);
         assert_eq!(g.pick(true, Some(&flow("third.test", false))).unwrap(), "B");
     }
+    /// 订阅更新后新增的节点排在组首：同名成员沿用原来的延迟，自动组不落到新节点上
+    #[test]
+    fn reloaded_groups_inherit_latency_so_idle_auto_groups_do_not_jump_to_a_new_first_member() {
+        let profile = |members: &[&str]| serde_json::json!({
+            "proxies": members.iter().map(|n| serde_json::json!({"name":n})).collect::<Vec<_>>(),
+            "proxy-groups":[
+                {"name":"AUTO","type":"url-test","proxies":members,"tolerance":50},
+                {"name":"SMART","type":"smart","proxies":members},
+                {"name":"PICK","type":"select","proxies":members}]});
+        let old = Groups::new(&profile(&["A", "B"])).unwrap();
+        for name in ["AUTO", "SMART"] {
+            let mut h = old.groups[name].health.lock().unwrap();
+            h.ms.extend([("A".into(), Some(120)), ("B".into(), Some(40))]);
+            h.picked = "B".into();
+        }
+        // 新订阅在最前面加了一个节点 N
+        let new = Groups::new(&profile(&["N", "A", "B"])).unwrap();
+        assert!(!Arc::ptr_eq(&new.groups["AUTO"].health, &old.groups["AUTO"].health));
+        // 不沿用的话：没有任何记录，url-test 落在第一个成员上
+        assert_eq!(new.groups["AUTO"].pick(false, None).unwrap(), "N");
+        new.inherit(&old);
+        for name in ["AUTO", "SMART"] {
+            assert_eq!(new.groups[name].pick(false, None).unwrap(), "B", "{name}");
+            let h = new.groups[name].health.lock().unwrap();
+            assert_eq!((h.ms.get("A"), h.ms.get("B"), h.ms.get("N")), (Some(&Some(120)), Some(&Some(40)), None));
+        }
+        // 已有的记录不被旧值覆盖；手选组不受影响（没选过就是第一个成员，这是 select 的本意）
+        new.groups["AUTO"].health.lock().unwrap().ms.insert("A".into(), Some(10));
+        new.inherit(&old);
+        assert_eq!(new.groups["AUTO"].health.lock().unwrap().ms["A"], Some(10));
+        assert_eq!(new.groups["PICK"].pick(false, None).unwrap(), "N");
+    }
+
     /// 自动组里用户手选的成员：不可用时临时跳过，恢复后自动选回；失效期间按退避提前复测它
     #[test]
     fn pinned_member_is_skipped_while_dead_and_comes_back_when_alive() {
