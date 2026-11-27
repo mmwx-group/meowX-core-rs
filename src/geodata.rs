@@ -282,3 +282,61 @@ pub fn asn(ip: IpAddr) -> Option<u32> {
         .ok()?
         .autonomous_system_number
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bundled(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../assets/data")
+            .join(name)
+    }
+
+    /// 随包的地理库（assets/data，首次启动拷进数据目录）要有应用内置规则、测速、连接页用到的集合和查询结果；
+    /// 换数据来源（现在是 MetaCubeX/meta-rules-dat）时这里先拦住缺集合、格式不认的情况
+    #[test]
+    fn bundled_geodata_covers_what_the_app_uses() {
+        let raw = std::fs::read(bundled("GeoSite.dat")).unwrap();
+        let file = File::decode(&raw[..]).unwrap();
+        let names: HashSet<String> = file
+            .groups
+            .iter()
+            .map(|g| g.name.to_ascii_lowercase())
+            .collect();
+        for tag in [
+            "cn",
+            "private",
+            "geolocation-cn",
+            "geolocation-!cn",
+            "apple",
+            "google",
+            "youtube",
+            "connectivity-check",
+            "category-ntp",
+            "gfw",
+        ] {
+            assert!(names.contains(tag), "GeoSite.dat 缺 {tag}");
+        }
+
+        let db = maxminddb::Reader::open_readfile(bundled("geoip.metadb")).unwrap();
+        assert_eq!(
+            country(&db, "114.114.114.114".parse().unwrap(), Some("cn")),
+            "cn"
+        );
+        assert_eq!(
+            country(&db, "192.168.1.1".parse().unwrap(), Some("private")),
+            "private"
+        );
+        assert_ne!(country(&db, "8.8.8.8".parse().unwrap(), Some("cn")), "cn");
+
+        let asn = maxminddb::Reader::open_readfile(bundled("ASN.mmdb")).unwrap();
+        let lookup = |ip: &str| {
+            asn.lookup::<maxminddb::geoip2::Asn>(ip.parse().unwrap())
+                .ok()
+                .and_then(|a| a.autonomous_system_number)
+        };
+        assert_eq!(lookup("8.8.8.8"), Some(15169));
+        assert_eq!(lookup("1.1.1.1"), Some(13335));
+    }
+}
