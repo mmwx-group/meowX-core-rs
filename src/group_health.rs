@@ -96,15 +96,18 @@ impl Groups {
                 .as_str()
                 .ok_or(invalid("group name missing"))?
                 .to_owned();
-            let members = g["proxies"]
+            let members: Vec<String> = g["proxies"]
                 .as_array()
                 .ok_or(invalid("group has no members"))?
                 .iter()
                 .filter_map(|p| p.as_str().map(str::to_owned))
                 .collect();
+            // 保存的选择不是组里的成员（订阅更新后节点改了名、被去掉）时按没手选算。pick 本来就只认成员，
+            // 但别处看的是「有没有手选」：残留的旧名会让这个组跳过链路探测（probe_spec）、不按路径换节点（dialer），
+            // load-balance / smart 也不沿用自己挑好的（selected）
             let fixed = raw["selected-map"][&name]
                 .as_str()
-                .filter(|n| !n.is_empty())
+                .filter(|n| !n.is_empty() && members.iter().any(|m| m == n))
                 .map(str::to_string);
             let key = format!(
                 "{}:{}:{}",
@@ -898,6 +901,23 @@ mod balance_tests {
         new.inherit(&old, &HashMap::new());
         assert_eq!(new.groups["AUTO"].health.lock().unwrap().ms["A"], Some(10));
         assert_eq!(new.groups["PICK"].pick(false, None).unwrap(), "N");
+    }
+
+    /// 保存的选择不是组里的成员（订阅更新后节点改了名）：按没手选算，组照常参与链路探测；是成员的仍算手选
+    #[test]
+    fn a_saved_pick_that_is_not_a_member_does_not_pin_the_group() {
+        let groups = |pick: &str| {
+            Groups::new(&serde_json::json!({
+                "proxy-groups":[{"name":"G","type":"url-test","proxies":["A 79G","B"],"lazy":false}],
+                "selected-map":{"G":pick}})).unwrap()
+        };
+        let stale = groups("A 80G");
+        assert!(stale.groups["G"].fixed.is_none());
+        assert!(stale.probe_spec("G").is_some());
+        let pinned = groups("B");
+        assert_eq!(pinned.groups["G"].fixed.as_deref(), Some("B"));
+        assert!(pinned.probe_spec("G").is_none());
+        assert_eq!(pinned.groups["G"].pick(false, None).unwrap(), "B");
     }
 
     /// 自动组里用户手选的成员：不可用时临时跳过，恢复后自动选回；失效期间按退避提前复测它
