@@ -923,6 +923,9 @@ pub struct Config {
     pub dns_policy: crate::dns::Policy,
     pub dns_servers: crate::provider_dns::DnsServers,
     pub proxies: Vec<Proxy>,
+    /// 订阅里声明的节点（proxies 的前这么多个；relay 组生成的变体排在后面、与原节点同名，不算）各自的指纹，
+    /// 见 node_fingerprints / renamed_from
+    fingerprints: Vec<Option<[u8; 32]>>,
     rules: RuleTable,
     rule_mode: bool,
     targets: HashMap<String, Target>,
@@ -1063,6 +1066,7 @@ impl Config {
                 }
             }
         }
+        let fingerprints = node_fingerprints(raw, &proxies);
         let mut groups = crate::group_health::Groups::new(raw)?;
         groups.build_relays(raw, &targets, &mut proxies, &doc.tls.roots)?;
         let mut compiler = Compiler {
@@ -1130,6 +1134,7 @@ impl Config {
             rule_warnings,
             dns_port: doc.dns_port,
             proxies,
+            fingerprints,
             rules: RuleTable::new(rules),
         })
     }
@@ -1184,29 +1189,87 @@ impl Config {
             _ => Err(invalid("UDP dialer unavailable or exceeds one packet hop")),
         }
     }
-    /// 相对上一份配置只是改了名字的节点：新名 → 旧名。按（类型, 服务器, 端口）认同一个节点；
-    /// 任一侧有多个节点共用同一组（类型, 服务器, 端口）时不认，旧名在新配置里仍然存在时也不认。
+    /// 相对上一份配置只是改了名字的节点：新名 → 旧名。主控开了「节点名称追加流量与有效期」时节点名形如
+    /// 「香港 01 75.9GB📊 12天⏳」，用量一变名字就变，延迟记录与 smart / load-balance 挑好的成员按名字记，不认回来就丢。
+    /// 规则与 Flutter 侧的 renamedNodes（lib/meowx/state/selection_sync.dart）同一套：只看新配置里已经没有的旧名，依次试
+    /// ① 整份只差名字（节点数相同、逐个位置的指纹都相同）→ 按位置对应；② 指纹两边各只有一个；
+    /// ③（类型, 服务器, 端口）两边各只有一个；④ 同一（类型, 服务器, 端口）里，去掉流量 / 有效期尾缀后的名字
+    /// （base_node_name）两边各只有一个。每一步都要两边唯一，还不唯一就不认；几个旧名对到同一个新名时全部丢掉。
+    /// 只看订阅里声明的节点（relay 组生成的变体与原节点同名，不算）。
     pub fn renamed_from(&self, previous: &Config) -> HashMap<String, String> {
-        fn by_identity(cfg: &Config) -> HashMap<(u8, &str, u16), Option<&str>> {
-            let mut nodes = HashMap::new();
-            for p in cfg.proxies.iter().filter(|p| !p.server.is_empty()) {
-                nodes
-                    .entry((p.kind as u8, p.server.as_str(), p.port))
-                    .and_modify(|name| *name = None)
-                    .or_insert(Some(p.name.as_str()));
-            }
-            nodes
+        type Key = (u8, String, u16);
+        fn key(p: &Proxy) -> Option<Key> {
+            (!p.server.is_empty()).then(|| (p.kind as u8, p.server.to_ascii_lowercase(), p.port))
         }
-        let (before, after) = (by_identity(previous), by_identity(self));
-        let mut renamed = HashMap::new();
-        for (identity, new) in after {
-            if let (Some(new), Some(Some(old))) = (new, before.get(&identity)) {
-                if new != *old && !self.targets.contains_key(*old) {
-                    renamed.insert(new.to_owned(), (*old).to_owned());
+        struct Side<'a> {
+            nodes: &'a [Proxy],
+            prints: &'a [Option<[u8; 32]>],
+            by_print: HashMap<[u8; 32], Vec<usize>>,
+            by_key: HashMap<Key, Vec<usize>>,
+            by_base: HashMap<(Key, String), Vec<usize>>,
+        }
+        fn side(cfg: &Config) -> Side<'_> {
+            let declared = cfg.fingerprints.len().min(cfg.proxies.len());
+            let mut side = Side {
+                nodes: &cfg.proxies[..declared],
+                prints: &cfg.fingerprints[..declared],
+                by_print: HashMap::new(),
+                by_key: HashMap::new(),
+                by_base: HashMap::new(),
+            };
+            for (i, p) in side.nodes.iter().enumerate() {
+                if let Some(print) = side.prints[i] {
+                    side.by_print.entry(print).or_default().push(i);
+                }
+                if let Some(k) = key(p) {
+                    side.by_base.entry((k.clone(), base_node_name(&p.name))).or_default().push(i);
+                    side.by_key.entry(k).or_default().push(i);
                 }
             }
+            side
         }
-        renamed
+        /// 两边都恰好只有一个时，返回新配置里那个节点的下标
+        fn sole(before: Option<&Vec<usize>>, after: Option<&Vec<usize>>) -> Option<usize> {
+            match (before.map(Vec::as_slice), after.map(Vec::as_slice)) {
+                (Some([_]), Some([j])) => Some(*j),
+                _ => None,
+            }
+        }
+        let (before, after) = (side(previous), side(self));
+        let only_names_differ = before.nodes.len() == after.nodes.len()
+            && before.prints.iter().zip(after.prints).all(|(a, b)| a.is_some() && a == b);
+        let mut candidates = Vec::new();
+        for (i, old) in before.nodes.iter().enumerate() {
+            if self.targets.contains_key(&old.name) {
+                continue;
+            }
+            let found = if only_names_differ {
+                Some(i)
+            } else {
+                before.prints[i]
+                    .and_then(|print| sole(before.by_print.get(&print), after.by_print.get(&print)))
+                    .or_else(|| {
+                        let k = key(old)?;
+                        sole(before.by_key.get(&k), after.by_key.get(&k)).or_else(|| {
+                            let base = (k, base_node_name(&old.name));
+                            sole(before.by_base.get(&base), after.by_base.get(&base))
+                        })
+                    })
+            };
+            if let Some(j) = found {
+                candidates.push((after.nodes[j].name.as_str(), old.name.as_str()));
+            }
+        }
+        // 单射：几个旧名对到同一个新名时分不清谁才是它，全部丢掉
+        let mut claims: HashMap<&str, usize> = HashMap::new();
+        for (new, _) in &candidates {
+            *claims.entry(*new).or_default() += 1;
+        }
+        candidates
+            .into_iter()
+            .filter(|(new, _)| claims[new] == 1)
+            .map(|(new, old)| (new.to_owned(), old.to_owned()))
+            .collect()
     }
     pub fn target(&self, name: &str) -> Option<Target> {
         let actual = if name == "GLOBAL" {
@@ -1518,4 +1581,52 @@ pub(crate) fn valid_server(s: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
+}
+
+/// 各节点的指纹：订阅里这个节点去掉 name、键排序后的 JSON 的哈希；dialer-proxy 指向本配置里的节点时换成 `#下标`
+/// （被指向的节点改了名也不受影响）。与 Flutter 侧 renamedNodes 的指纹同一个意思，见 Config::renamed_from
+fn node_fingerprints(raw: &Value, proxies: &[Proxy]) -> Vec<Option<[u8; 32]>> {
+    fn canonical(value: &Value) -> Value {
+        match value {
+            Value::Object(fields) => {
+                let mut keys: Vec<_> = fields.keys().collect();
+                keys.sort();
+                Value::Object(keys.into_iter().map(|k| (k.clone(), canonical(&fields[k]))).collect())
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+            other => other.clone(),
+        }
+    }
+    let declared: HashMap<&str, &serde_json::Map<String, Value>> = raw["proxies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| Some((n["name"].as_str()?, n.as_object()?)))
+        .collect();
+    let position: HashMap<&str, usize> = proxies.iter().enumerate().map(|(i, p)| (p.name.as_str(), i)).collect();
+    proxies
+        .iter()
+        .map(|p| {
+            let mut node = (*declared.get(p.name.as_str())?).clone();
+            node.remove("name");
+            if let Some(at) = node.get("dialer-proxy").and_then(Value::as_str).and_then(|d| position.get(d)) {
+                node.insert("dialer-proxy".into(), Value::String(format!("#{at}")));
+            }
+            let bytes = serde_json::to_vec(&canonical(&Value::Object(node))).ok()?;
+            Some(*blake3::hash(&bytes).as_bytes())
+        })
+        .collect()
+}
+
+/// 节点名去掉主控追加的流量（「 75.9GB📊」「 72.5%📊」）与有效期（「 12天⏳」「 26Days⏳」「 20261028⏳」）尾缀，
+/// 重名时追加的「 (2)」留着：「香港 01 75.9GB📊 12天⏳ (2)」→「香港 01 (2)」。与 Flutter 侧 baseNodeName 同一套
+pub(crate) fn base_node_name(name: &str) -> String {
+    static SUFFIXES: std::sync::LazyLock<(regex::Regex, regex::Regex)> = std::sync::LazyLock::new(|| {
+        (
+            regex::Regex::new(r"\s+[0-9]+(?:\.[0-9]+)?(?:MB|GB|TB|%)📊").unwrap(),
+            regex::Regex::new(r"\s+(?:[0-9]+(?:天|Days)|[0-9]{8})⏳").unwrap(),
+        )
+    });
+    let (traffic, expiry) = &*SUFFIXES;
+    expiry.replace_all(&traffic.replace_all(name, ""), "").into_owned()
 }
