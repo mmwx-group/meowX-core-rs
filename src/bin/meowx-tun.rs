@@ -6,6 +6,9 @@ mod desktop_plan;
 #[cfg(windows)]
 #[path = "../desktop_windows_dns.rs"]
 mod strict_dns;
+#[cfg(windows)]
+#[path = "../desktop_windows_route.rs"]
+mod route;
 #[cfg(any(target_os = "linux", windows))]
 mod broker {
     use super::desktop_plan::{Plan, LOCAL, LOCAL6, NAME};
@@ -47,73 +50,60 @@ mod broker {
             )))
         }
     }
+    /// 0：撤销用的命令（Linux 的 ip route del、Windows 的 netsh 删 DNS）；Windows 上 1 是严格路由的 DNS 过滤，
+    /// 2 是经 IP Helper 加上的路由（只记我们加的，系统自带的同前缀路由不记、不删）
     #[derive(Default)]
-    struct Routes(Vec<Vec<String>>, #[cfg(windows)] Option<super::strict_dns::DnsFilters>);
+    struct Routes(
+        Vec<Vec<String>>,
+        #[cfg(windows)] Option<super::strict_dns::DnsFilters>,
+        #[cfg(windows)] Vec<(super::route::Luid, ipnet::IpNet)>,
+    );
     impl Drop for Routes {
         fn drop(&mut self) {
+            #[cfg(windows)]
+            for (luid, net) in self.2.iter().rev() {
+                let _ = super::route::delete_route(*luid, *net);
+            }
             for undo in self.0.iter().rev() {
                 let _ = command(undo);
             }
         }
     }
     impl Routes {
+        /// Windows：经 IP Helper 直接加（同 sing-tun），几十条路由几毫秒；已有的同前缀路由（如系统自带的组播）跳过
+        #[cfg(windows)]
+        fn install(&mut self, plan: &Plan, index: u32) -> io::Result<()> {
+            let luid = super::route::luid_of_index(index)?;
+            for net in &plan.routes {
+                // Two /1 routes preserve the physical default, which protected
+                // sockets select using its interface index.
+                for prefix in net.subnets(net.prefix_len().max(1)).map_err(io::Error::other)? {
+                    if super::route::add_route(luid, prefix, 3)
+                        .map_err(|e| io::Error::other(format!("TUN route {prefix}: {e}")))?
+                    {
+                        self.2.push((luid, prefix));
+                    }
+                }
+            }
+            Ok(())
+        }
+        /// Linux：一条路由一个 ip 进程，每批 8 条并发。成功的都记下撤销，有失败就返回第一个错误（已加上的由 Drop 撤掉）
+        #[cfg(target_os = "linux")]
         fn install(&mut self, plan: &Plan) -> io::Result<()> {
             let mut jobs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
             for net in &plan.routes {
                 // Two /1 routes preserve the physical default, which protected
                 // sockets select using its interface index.
-                for prefix in net
-                    .subnets(net.prefix_len().max(1))
-                    .map_err(io::Error::other)?
-                {
-                    #[cfg(target_os = "linux")]
-                    let (mut args, i) = (
-                        vec![
-                            if prefix.addr().is_ipv4() { "-4" } else { "-6" }.to_string(),
-                            "route".into(),
-                            "add".into(),
-                            prefix.to_string(),
-                            "dev".into(),
-                            NAME.into(),
-                            "metric".into(),
-                            "3".into(),
-                        ],
-                        2,
-                    );
-                    #[cfg(windows)]
-                    let (mut args, i) = (
-                        vec![
-                            "interface".into(),
-                            if prefix.addr().is_ipv4() {
-                                "ipv4"
-                            } else {
-                                "ipv6"
-                            }
-                            .into(),
-                            "add".into(),
-                            "route".into(),
-                            format!("prefix={prefix}"),
-                            format!("interface={NAME}"),
-                            "store=active".into(),
-                            "metric=3".into(),
-                        ],
-                        2,
-                    );
-                    let add = args.clone();
-                    #[cfg(target_os = "linux")]
-                    {
-                        args[i] = "del".into();
-                    }
-                    #[cfg(windows)]
-                    {
-                        args[i] = "delete".into();
-                        args.pop();
-                    }
-                    jobs.push((add, args));
+                for prefix in net.subnets(net.prefix_len().max(1)).map_err(io::Error::other)? {
+                    let family = if prefix.addr().is_ipv4() { "-4" } else { "-6" };
+                    let add: Vec<String> = [family, "route", "add", &prefix.to_string(), "dev", NAME, "metric", "3"]
+                        .map(str::to_owned)
+                        .to_vec();
+                    let mut undo = add.clone();
+                    undo[2] = "del".into();
+                    jobs.push((add, undo));
                 }
             }
-            // 一条路由起一个 netsh / ip 进程，逐条等要几百毫秒一条；8 条并发。成功的都记下撤销，有失败就返回第一个错误
-            // （已加上的由 Drop 撤掉）
             let mut first = None;
             for chunk in jobs.chunks(8) {
                 let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
@@ -153,7 +143,10 @@ mod broker {
         }
         let dev = b.build_async()?;
         let mut routes = Routes::default();
+        #[cfg(target_os = "linux")]
         routes.install(p)?;
+        #[cfg(windows)]
+        routes.install(p, dev.if_index()?)?;
         #[cfg(windows)]
         if p.strict_route {
             let set=["interface","ipv4","set","dnsservers","name=MeowX-Tun","source=static","address=192.0.0.53","register=none","validate=no"];

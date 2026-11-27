@@ -61,21 +61,14 @@ fn hidden(cmd: &mut Command) -> &mut Command {
 }
 #[cfg(windows)]
 fn indexes() -> io::Result<Interfaces> {
-    let result=hidden(&mut Command::new("powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",
-        "foreach($p in '0.0.0.0/0','::/0'){ $r=Get-NetRoute -DestinationPrefix $p -ErrorAction SilentlyContinue | Where-Object InterfaceAlias -ne 'MeowX-Tun' | Sort-Object { $_.RouteMetric + $_.InterfaceMetric } | Select-Object -First 1; [int]$r.InterfaceIndex }"]).output()?;
-    if !result.status.success() {
-        return Err(invalid("cannot determine physical network interface"));
-    }
-    let values: Vec<_> = String::from_utf8_lossy(&result.stdout)
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    // 默认路由所在的物理网卡：直接查路由表（IP Helper），不再起 PowerShell（以前约 1 秒）
+    let (v4, v6) = crate::desktop_windows_route::default_interfaces(NAME);
     Ok(Interfaces {
-        v4: values.first().copied().unwrap_or(0),
-        v6: values.get(1).copied().unwrap_or(0),
+        v4,
+        v6,
         tun: 0,
         generation: 0,
-        strict_dns:false,
+        strict_dns: false,
     })
 }
 #[cfg(windows)]
@@ -328,17 +321,8 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
     }
     #[cfg(windows)]
     {
-        let r = hidden(&mut Command::new("powershell.exe"))
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-NetAdapter -Name 'MeowX-Tun').ifIndex",
-            ])
-            .output()?;
-        idx.tun = String::from_utf8_lossy(&r.stdout)
-            .trim()
-            .parse()
-            .map_err(io::Error::other)?;
+        // 按网卡名取序号（IP Helper），不再起 PowerShell（以前约 1 秒）
+        idx.tun = crate::desktop_windows_route::index_of(NAME)?;
     }
     conn.set_read_timeout(None)?;
     conn.set_nonblocking(true)?;

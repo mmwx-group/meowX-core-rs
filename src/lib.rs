@@ -12,6 +12,8 @@ mod datagram;
 mod desktop;
 #[cfg(any(target_os = "linux", windows))]
 mod desktop_plan;
+#[cfg(windows)]
+mod desktop_windows_route;
 mod direct_fetch;
 mod dns;
 mod browser_tls;
