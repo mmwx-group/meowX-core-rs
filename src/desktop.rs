@@ -7,10 +7,12 @@ use crate::{
 use std::{
     io::{self, Read, Write},
     net::{Ipv4Addr, TcpListener},
-    process::{Command, Stdio},
+    process::Command,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::process::Stdio;
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
@@ -160,6 +162,76 @@ pub fn protect(fd: Handle) -> io::Result<()> {
     }
 }
 type BrokerExit = std::sync::mpsc::Receiver<()>;
+/// 以管理员身份拉起 TUN 组件。以前经 PowerShell 的 Start-Process -Verb RunAs：浏览器下载的便携版解压出来的文件带
+/// 「来自网络」标记，ShellExecute 打开没签名的程序前会弹「打开文件 - 安全警告」，窗口又是隐藏的，内核就一直等着
+/// （实测卡 30 多秒，这期间控制面的锁一直被占着，停止、测延迟都没反应）。现在直接 ShellExecuteExW，带
+/// SEE_MASK_NOZONECHECKS 不做下载来源检查（组件是随主程序一起的，主程序已经被允许运行），UAC 照旧
+#[cfg(windows)]
+mod elevated {
+    use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        System::{
+            Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+            Threading::{WaitForSingleObject, INFINITE},
+        },
+        UI::{
+            Shell::{
+                ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SEE_MASK_NOZONECHECKS,
+                SHELLEXECUTEINFOW,
+            },
+            WindowsAndMessaging::SW_HIDE,
+        },
+    };
+    pub struct Child(HANDLE);
+    // 进程句柄可以在线程之间传
+    unsafe impl Send for Child {}
+    impl Drop for Child {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+    impl Child {
+        pub fn try_wait(&mut self) -> io::Result<Option<()>> {
+            match unsafe { WaitForSingleObject(self.0, 0) } {
+                WAIT_OBJECT_0 => Ok(Some(())),
+                WAIT_TIMEOUT => Ok(None),
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        pub fn wait(&mut self) -> io::Result<()> {
+            unsafe { WaitForSingleObject(self.0, INFINITE) };
+            Ok(())
+        }
+    }
+    fn wide(s: &OsStr) -> Vec<u16> {
+        s.encode_wide().chain(Some(0)).collect()
+    }
+    pub fn spawn(exe: &Path, args: &str) -> io::Result<Child> {
+        let (verb, file, params) = (wide("runas".as_ref()), wide(exe.as_os_str()), wide(args.as_ref()));
+        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOZONECHECKS | SEE_MASK_FLAG_NO_UI;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_HIDE as _;
+        // ShellExecuteEx 要求调用线程初始化过 COM（单线程套间）；已经初始化过的线程照常用
+        let com = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as _) };
+        let ok = unsafe { ShellExecuteExW(&mut info) };
+        let err = io::Error::last_os_error();
+        if com >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        if ok == 0 {
+            return Err(err);
+        }
+        if info.hProcess.is_null() {
+            return Err(io::Error::other("未能取得虚拟网卡组件的进程"));
+        }
+        Ok(Child(info.hProcess))
+    }
+}
 fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExit)> {
     use ring::rand::{SecureRandom, SystemRandom};
     let mut idx = indexes()?;
@@ -190,25 +262,22 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
         return Err(invalid("找不到 MeowX 虚拟网卡组件"));
     }
     #[cfg(target_os = "linux")]
-    let mut cmd = if unsafe { libc::geteuid() } == 0 {
-        Command::new(&helper)
-    } else {
-        let mut c = Command::new("/usr/bin/pkexec");
-        c.arg(&helper);
-        c
+    let mut child = {
+        let mut cmd = if unsafe { libc::geteuid() } == 0 {
+            Command::new(&helper)
+        } else {
+            let mut c = Command::new("/usr/bin/pkexec");
+            c.arg(&helper);
+            c
+        };
+        cmd.args([&port, &token]);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?
     };
-    #[cfg(target_os = "linux")]
-    cmd.args([&port, &token]);
     #[cfg(windows)]
-    let mut cmd = {
-        let mut c = Command::new("powershell.exe");
-        hidden(&mut c);
-        c.env("MEOWX_TUN_BROKER",&helper).env("MEOWX_TUN_PORT",&port).env("MEOWX_TUN_TOKEN",&token)
-            .args(["-NoProfile","-NonInteractive","-Command","$ErrorActionPreference='Stop'; $p=Start-Process -FilePath $env:MEOWX_TUN_BROKER -ArgumentList $env:MEOWX_TUN_PORT,$env:MEOWX_TUN_TOKEN -Verb RunAs -WindowStyle Hidden -PassThru; $p.WaitForExit(); exit $p.ExitCode"]);
-        c
-    };
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut child = elevated::spawn(&helper, &format!("{port} {token}"))?;
+    // 等组件连回来（含用户点 UAC）最多 50 秒：要比界面等「开始监听」的 60 秒短，界面才拿得到真实结果，
+    // 不会把还在等的启动当成已经成功（那样会显示已连接、设上系统代理，实际没有在监听）
+    let deadline = Instant::now() + Duration::from_secs(50);
     let mut conn = loop {
         if Instant::now() > deadline {
             return Err(io::ErrorKind::TimedOut.into());
