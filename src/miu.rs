@@ -44,11 +44,12 @@ pub async fn relay(
     address: Vec<u8>,
     psk: &str,
     switch: &Switch,
+    raw_ok: bool,
 ) -> io::Result<()> {
     let half_close = app.session();
     let mut header = Sha256::digest(psk.trim().as_bytes()).to_vec();
     header.extend_from_slice(&0u16.to_be_bytes());
-    frame(&mut header, 1, b"v=2\nraw=1");
+    frame(&mut header, 1, if raw_ok { b"v=2\nraw=1" } else { b"v=2\nraw=0" });
     frame(&mut header, 4, &address);
     wire.write_all(&header).await?;
     wire.flush().await?;
@@ -98,7 +99,7 @@ pub async fn relay(
                 end += len;
             }
             if end != 0 {
-                if peer_raw.load(Relaxed) && end >= 4096 {
+                if raw_ok && peer_raw.load(Relaxed) && end >= 4096 {
                     raw(&mut write, switch, &pending[..end]).await?
                 } else {
                     framed(&mut write, &pending[..end]).await?
@@ -135,7 +136,7 @@ pub async fn relay(
                     }
                     output.write_all(&bytes[..n]).await?;
                 }
-                6 if n == 4 => {
+                6 if n == 4 && raw_ok => {
                     let len = u32::from_be_bytes(bytes[..4].try_into().unwrap());
                     if len == 0 || len > 1 << 20 {
                         return Err(invalid("invalid Miu raw segment length"));
