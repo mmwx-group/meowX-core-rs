@@ -43,6 +43,8 @@ pub struct Provider {
     pub(crate) activity: Arc<crate::providers_health::Activity>,
     pub(crate) health: RwLock<BTreeMap<String,Option<u64>>>,
     path: Option<PathBuf>,
+    /// 以前版本的缓存文件（文件名是整份定义的哈希）：新位置还没有文件时挪过来用，升级后不用重新下载
+    legacy: Option<PathBuf>,
     root: PathBuf,
     loaded: RwLock<Option<Loaded>>,
     update: Mutex<Option<SystemTime>>,
@@ -100,14 +102,16 @@ pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
             continue;
         }
         let vehicle = cfg["type"].as_str().unwrap_or("");
+        let remote = vehicle == "http" && !home.as_os_str().is_empty();
         let path = match vehicle {
             "inline" => None,
-            "http" if !home.as_os_str().is_empty() => {
-                Some(home.join("provider-cache").join(format!("{key}.dat")))
-            }
+            "http" if remote => Some(remote_cache(home, field, cfg)),
             "file" => cfg["path"].as_str().map(|s| home.join(s)),
             _ => None,
         };
+        let legacy = remote
+            .then(|| home.join("provider-cache").join(format!("{key}.dat")))
+            .filter(|old| Some(old) != path.as_ref());
         let p = Arc::new(Provider {
             name: name.clone(),
             kind,
@@ -117,6 +121,7 @@ pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
             health: Default::default(),
             root: home.to_owned(),
             path,
+            legacy,
             loaded: Default::default(),
             update: Default::default(),
             failures: Default::default(),
@@ -125,6 +130,25 @@ pub fn definitions(raw: &V, home: &Path, kind: Kind) -> io::Result<List> {
         pool.insert(pool_key, Arc::downgrade(&p));
     }
     Ok(list)
+}
+/// 远程提供者的缓存文件。配置里写了 `path`（App 按订阅与网址给的固定路径，同 mihomo）且在数据目录里就用它；
+/// 没写的按「字段 + 网址」放进 provider-cache。以前文件名是整份定义（连同键的顺序）的哈希：订阅更新、覆写脚本、
+/// 节点过滤补的 exclude-filter 改了定义里任何一项，上次下载的缓存就认不出来、要重新下载，下不来时规则集一直是空的
+fn remote_cache(home: &Path, field: &str, cfg: &V) -> PathBuf {
+    let given = cfg["path"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| home.join(s))
+        .filter(|p| {
+            p.starts_with(home)
+                && !p.components().any(|c| c == std::path::Component::ParentDir)
+        });
+    given.unwrap_or_else(|| {
+        let url = cfg["url"].as_str().unwrap_or("");
+        let key = blake3::hash(format!("{field}\n{url}").as_bytes()).to_hex();
+        home.join("provider-cache").join(format!("{key}.dat"))
+    })
 }
 impl Provider {
     fn decode(&self, data: Option<&[u8]>) -> io::Result<(Contents, usize)> {
@@ -146,7 +170,13 @@ impl Provider {
             .ok_or(invalid("provider file unavailable"))
     }
     fn read_disk(&self) -> io::Result<bool> {
-        let path = self.file()?.canonicalize()?;
+        let file = self.file()?;
+        if let Some(old) = self.legacy.as_deref().filter(|old| !file.exists() && old.is_file()) {
+            if let Some(dir) = file.parent() {
+                let _ = fs::create_dir_all(dir).and_then(|_| fs::rename(old, file));
+            }
+        }
+        let path = file.canonicalize()?;
         if self.root.as_os_str().is_empty() || !path.starts_with(self.root.canonicalize()?) {
             return Err(invalid("provider file outside application directory"));
         }
