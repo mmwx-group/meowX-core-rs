@@ -595,3 +595,82 @@ async fn udp_idle_expires_only_after_a_quiet_period() {
     assert_eq!(packets, 30);
     assert!(elapsed >= Duration::from_secs(300 + 60) && elapsed <= Duration::from_secs(300 + 120), "{elapsed:?}");
 }
+
+/// Miu 经 RAW 直通转 HTTPS 大流量（测速、Twitter 图片视频的情形）：对着 meowx-core 的 Go 服务端跑。
+/// MIU_SERVER=127.0.0.1:端口（外层 TLS 上的 Miu 服务端），MIU_HTTPS=127.0.0.1:端口（TLS 1.3 源，/big?n=字节数，
+/// 第 i 字节是 (i*31+7)%251），MIU_PSK 缺省 meowx-interop-psk-0123456789。测试服务端见提交说明
+#[tokio::test]
+#[ignore = "requires a local Miu server and an HTTPS origin"]
+async fn miu_inner_tls_download() -> io::Result<()> {
+    use std::sync::Arc;
+    let server: std::net::SocketAddrV4 = std::env::var("MIU_SERVER").map_err(io::Error::other)?.parse().map_err(io::Error::other)?;
+    let origin: SocketAddrV4 = std::env::var("MIU_HTTPS").map_err(io::Error::other)?.parse().map_err(io::Error::other)?;
+    let psk = std::env::var("MIU_PSK").unwrap_or_else(|_| "meowx-interop-psk-0123456789".into());
+    // MIU_EXTRA：原样拼进节点定义的额外键，如 REALITY 外层：", reality-opts: {public-key: 公钥, short-id: ''}, client-fingerprint: chrome"
+    let extra = std::env::var("MIU_EXTRA").unwrap_or_default();
+    let yaml = format!(
+        "proxies:\n  - {{name: m, type: miu, server: {}, port: {}, psk: {psk}, sni: localhost, skip-cert-verify: true{extra}}}\nrules:\n  - MATCH,m\n",
+        server.ip(),
+        server.port()
+    );
+    let cfg = Arc::new(Config::parse(yaml.as_bytes())?);
+    let tls = tokio_rustls::TlsConnector::from(Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+            tokio_rustls::rustls::crypto::ring::default_provider(),
+        ))
+        .with_protocol_versions(&[&tokio_rustls::rustls::version::TLS13])
+        .map_err(io::Error::other)?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(crate::cert::Verify(None)))
+        .with_no_client_auth(),
+    ));
+    for (up, n) in [(false, 64usize << 10), (false, 4 << 20), (false, 32 << 20), (true, 64 << 10), (true, 4 << 20), (true, 32 << 20)] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let app = TcpStream::connect(listener.local_addr()?).await?;
+        let incoming = listener.accept().await?.0;
+        let flow = Flow { src: "198.51.100.1:51235".parse().unwrap(), dst: origin };
+        let tls = tls.clone();
+        let fetch = async move {
+            let name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap();
+            let mut s = tls.connect(name, app).await?;
+            if up {
+                s.write_all(format!("POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: {n}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+                let body: Vec<u8> = (0..n).map(|i| ((i * 31 + 7) % 251) as u8).collect();
+                let sum = body.iter().fold(0u64, |a, b| (a + u64::from(*b)) % 1_000_000_007);
+                for chunk in body.chunks(65536) {
+                    s.write_all(chunk).await?;
+                }
+                // 不 flush 的话 rustls 在套接字写满时留在自己缓冲区里的最后几条记录不会发出
+                s.flush().await?;
+                let mut all = Vec::new();
+                let got = s.read_to_end(&mut all).await;
+                let text = String::from_utf8_lossy(&all);
+                let tail = text.rsplit("\r\n\r\n").next().unwrap_or("");
+                if tail != format!("{n} {sum} 0") {
+                    return Err(io::Error::other(format!("upload n={n}: server saw [{tail}] (want len sum 0), read result {got:?}")));
+                }
+                return Ok(());
+            }
+            s.write_all(format!("GET /big?n={n} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+            s.flush().await?;
+            let mut all = Vec::with_capacity(n + 512);
+            let got = s.read_to_end(&mut all).await;
+            let head = all.windows(4).position(|w| w == b"\r\n\r\n").ok_or(io::Error::other("no HTTP head"))? + 4;
+            let body = &all[head..];
+            let bad = body.iter().enumerate().position(|(i, b)| *b != ((i * 31 + 7) % 251) as u8);
+            if body.len() != n || bad.is_some() {
+                return Err(io::Error::other(format!("n={n}: got {} bytes, first mismatch at {bad:?}, read result {got:?}", body.len())));
+            }
+            Ok::<_, io::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let (relayed, fetched) = tokio::join!(relay(incoming, flow, &cfg, &Loopback), fetch);
+            fetched?;
+            relayed.or_else(|e| if e.kind() == io::ErrorKind::ConnectionReset { Ok(()) } else { Err(e) })
+        })
+        .await
+        .map_err(|_| io::Error::other(format!("n={n} timeout")))??;
+        println!("PASS miu inner TLS {} {n} bytes", if up { "upload" } else { "download" });
+    }
+    Ok(())
+}
