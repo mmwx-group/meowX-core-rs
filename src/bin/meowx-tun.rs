@@ -58,6 +58,7 @@ mod broker {
     }
     impl Routes {
         fn install(&mut self, plan: &Plan) -> io::Result<()> {
+            let mut jobs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
             for net in &plan.routes {
                 // Two /1 routes preserve the physical default, which protected
                 // sockets select using its interface index.
@@ -98,7 +99,7 @@ mod broker {
                         ],
                         2,
                     );
-                    command(&args)?;
+                    let add = args.clone();
                     #[cfg(target_os = "linux")]
                     {
                         args[i] = "del".into();
@@ -108,10 +109,30 @@ mod broker {
                         args[i] = "delete".into();
                         args.pop();
                     }
-                    self.0.push(args);
+                    jobs.push((add, args));
                 }
             }
-            Ok(())
+            // 一条路由起一个 netsh / ip 进程，逐条等要几百毫秒一条；8 条并发。成功的都记下撤销，有失败就返回第一个错误
+            // （已加上的由 Drop 撤掉）
+            let mut first = None;
+            for chunk in jobs.chunks(8) {
+                let results: Vec<io::Result<()>> = std::thread::scope(|scope| {
+                    let running: Vec<_> = chunk.iter().map(|(add, _)| scope.spawn(move || command(add))).collect();
+                    running.into_iter().map(|t| t.join().unwrap_or_else(|_| Err(io::Error::other("route worker panicked")))).collect()
+                });
+                for ((_, undo), result) in chunk.iter().zip(results) {
+                    match result {
+                        Ok(()) => self.0.push(undo.clone()),
+                        Err(e) => {
+                            first.get_or_insert(e);
+                        }
+                    }
+                }
+                if first.is_some() {
+                    break;
+                }
+            }
+            first.map_or(Ok(()), Err)
         }
     }
     fn create(p: &Plan) -> io::Result<(AsyncDevice, Routes)> {
