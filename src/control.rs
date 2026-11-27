@@ -393,6 +393,10 @@ fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
 fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Result<Listener> {
     let sock=socket2::Socket::new(socket2::Domain::for_address(address),socket2::Type::STREAM,Some(socket2::Protocol::TCP))?;
     if address.is_ipv6() {sock.set_only_v6(!address.ip().is_unspecified())?;}
+    // 同标准库 / tokio 的 bind：Unix 上设 SO_REUSEADDR，停止时关掉的连接留下的 TIME_WAIT 不挡重新监听同一端口。
+    // Windows 上这个选项意味着允许别的程序抢同一端口，不设（那里 TIME_WAIT 本来就不挡 bind）
+    #[cfg(not(windows))]
+    sock.set_reuse_address(true)?;
     sock.bind(&address.into())?;
     sock.listen(128)?;
     let tcp=std::net::TcpListener::from(sock);
@@ -1073,6 +1077,26 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
     };
+
+    /// 停止代理时内核先关掉手上的连接，这些连接在本机留 TIME_WAIT（Linux / 安卓约 60 秒）。没设 SO_REUSEADDR 时
+    /// 这段时间里再绑同一端口会报「地址已被占用」，用户看到的是停了再开起不来、端口一直被占用（概率出现）
+    #[test]
+    fn listener_reopens_on_same_port_right_after_stop_with_closed_connections() {
+        let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let policy = Arc::new(ingress::Policy::parse(&json!({})).unwrap());
+        let first = open_listener(address, policy.clone()).unwrap();
+        let mut client = TcpStream::connect(address).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        first.task.abort();
+        let _ = RT.block_on(first.task);
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let _ = client.read(&mut [0u8; 1]);
+        drop(client);
+        std::thread::sleep(Duration::from_millis(200));
+        let again = open_listener(address, policy).expect("停止后同一端口要能马上重开");
+        again.task.abort();
+    }
 
     fn response(socket: TcpStream) -> (String, BufReader<TcpStream>) {
         socket
