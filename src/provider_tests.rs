@@ -617,3 +617,86 @@ fn wireguard_private_key_is_decoded_by_wireguard() {
         "port":51820,"ip":"10.0.0.2/32","public-key":key,"private-key":key,"udp":true});
     assert!(crate::config::Proxy::decode(&node,&[]).unwrap().wg.is_some());
 }
+
+/// 规则集缓存文件按 App 给的 path 存（同 mihomo），不随定义里别的项变：以前文件名是整份定义的哈希，
+/// 订阅更新、覆写脚本、节点过滤补字段后上次下载的内容认不出来，规则集要重新下载、下不来就是空的
+fn remote_rules(provider: Value) -> Value {
+    json!({"rule-providers":{"list":provider},"rules":["RULE-SET,list,REJECT","MATCH,DIRECT"]})
+}
+
+#[test]
+fn remote_provider_cache_uses_the_given_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = remote_rules(json!({"type":"http","behavior":"domain","format":"text",
+        "url":"http://127.0.0.1:1/given","path":"providers/p1/rules/abc"}));
+    let c = Catalog::new(&raw, dir.path()).unwrap();
+    assert!(c.get("list").unwrap().sideload(b"given.test\n").unwrap());
+    assert_eq!(std::fs::read(dir.path().join("providers/p1/rules/abc")).unwrap(), b"given.test\n");
+    assert!(!dir.path().join("provider-cache").exists());
+}
+
+#[test]
+fn remote_provider_cache_survives_definition_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = "http://127.0.0.1:1/stable";
+    for (first, second) in [
+        // 没写 path：按字段 + 网址命名，interval / exclude-filter / 键顺序变了还是同一个文件
+        (
+            json!({"type":"http","behavior":"domain","format":"text","url":url,"interval":3600}),
+            json!({"interval":7200,"exclude-filter":"x","url":url,"format":"text","behavior":"domain","type":"http"}),
+        ),
+        // 写了 path：就用它
+        (
+            json!({"type":"http","behavior":"domain","format":"text","url":url,"path":"rules/s"}),
+            json!({"path":"rules/s","url":url,"format":"text","behavior":"domain","type":"http","proxy":"PROXY"}),
+        ),
+    ] {
+        let c = Catalog::new(&remote_rules(first), dir.path()).unwrap();
+        assert!(c.get("list").unwrap().sideload(b"kept.test\n").unwrap());
+        drop(c);
+        let c = Catalog::new(&remote_rules(second), dir.path()).unwrap();
+        let p = c.get("list").unwrap();
+        assert!(p.load(Load::Cached).unwrap(), "改过定义后读不到上次的缓存");
+        assert!(p.matches(&flow("kept.test", "127.0.0.1:443")));
+    }
+}
+
+#[test]
+fn legacy_provider_cache_is_moved_to_the_new_location() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let url = "http://127.0.0.1:1/legacy";
+    let cfg = json!({"type":"http","behavior":"domain","format":"text","url":url});
+    // 旧版本的文件名：整份定义 + 名字 + 数据目录的哈希
+    let old_key = blake3::hash(
+        serde_json::to_string(&("rule-providers", "list", &cfg, home)).unwrap().as_bytes(),
+    )
+    .to_hex();
+    let old = home.join("provider-cache").join(format!("{old_key}.dat"));
+    std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+    std::fs::write(&old, b"legacy.test\n").unwrap();
+    let c = Catalog::new(&remote_rules(cfg), home).unwrap();
+    let p = c.get("list").unwrap();
+    assert!(p.load(Load::Cached).unwrap(), "升级后没认出旧缓存");
+    assert!(p.matches(&flow("legacy.test", "127.0.0.1:443")));
+    assert!(!old.exists(), "旧缓存应挪到新位置");
+    let new = format!("{}.dat", blake3::hash(format!("rule-providers\n{url}").as_bytes()).to_hex());
+    assert_eq!(std::fs::read(home.join("provider-cache").join(new)).unwrap(), b"legacy.test\n");
+}
+
+#[test]
+fn provider_path_outside_the_data_directory_falls_back_to_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let elsewhere = dir.path().join("elsewhere");
+    for path in ["../outside/list".to_owned(), elsewhere.join("list").display().to_string()] {
+        let raw = remote_rules(json!({"type":"http","behavior":"domain","format":"text",
+            "url":format!("http://127.0.0.1:1/{path}"),"path":path}));
+        let c = Catalog::new(&raw, &home).unwrap();
+        assert!(c.get("list").unwrap().sideload(b"inside.test\n").unwrap());
+    }
+    assert!(!dir.path().join("outside").exists());
+    assert!(!elsewhere.exists());
+    assert_eq!(std::fs::read_dir(home.join("provider-cache")).unwrap().count(), 2);
+}
