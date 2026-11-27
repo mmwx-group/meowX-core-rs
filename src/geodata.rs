@@ -283,14 +283,21 @@ pub fn asn(ip: IpAddr) -> Option<u32> {
         .autonomous_system_number
 }
 
+/// 测试用的地理库目录（GeoSite.dat、geoip.metadb、ASN.mmdb）：环境变量 MEOWX_GEODATA_DIR，
+/// 缺省是作为子模块放在界面仓库 core/ 下时的 ../assets/data（应用随包的那一份）
+#[cfg(test)]
+pub(crate) fn test_data_dir() -> PathBuf {
+    std::env::var_os("MEOWX_GEODATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/data"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn bundled(name: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../assets/data")
-            .join(name)
+        test_data_dir().join(name)
     }
 
     /// 随包的地理库（assets/data，首次启动拷进数据目录）要有应用内置规则、测速、连接页用到的集合和查询结果；

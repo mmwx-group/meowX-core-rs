@@ -1,0 +1,80 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    # 与本地开发机一致；Linux 下还会编进桌面端代码，那条路径由界面仓库的桌面构建覆盖
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      # 地理库相关的测试要用应用随包的同一来源（MetaCubeX/meta-rules-dat）；作为子模块时直接用界面仓库的 assets/data
+      - name: 下载测试用的地理库
+        run: |
+          mkdir -p "$RUNNER_TEMP/geodata"
+          base=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
+          curl -fsSL "$base/geosite.dat" -o "$RUNNER_TEMP/geodata/GeoSite.dat"
+          curl -fsSL "$base/geoip.metadb" -o "$RUNNER_TEMP/geodata/geoip.metadb"
+          curl -fsSL "$base/GeoLite2-ASN.mmdb" -o "$RUNNER_TEMP/geodata/ASN.mmdb"
+          echo "MEOWX_GEODATA_DIR=$RUNNER_TEMP/geodata" >> "$GITHUB_ENV"
+      - name: 单元测试
+        run: cargo test --locked
+      - name: 非测试代码不得跨 await 持有同步锁（数据面是多线程运行时）
+        run: cargo clippy --locked -- -D clippy::await_holding_lock
+
+  android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+      # 和界面仓库的打包用同一版 NDK。不能用构建机自带的最新版：NDK 30 的头文件拒绝不带 API 级别的目标三元组，
+      # boring-sys 用 bindgen 生成绑定时按 aarch64-linux-android 解析头文件，直接报错
+      - name: Setup NDK
+        run: |
+          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
+          echo "ANDROID_NDK_PINNED=${ANDROID_SDK_ROOT}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Android 目标编译检查
+        run: |
+          nd=$(ls -d "$ANDROID_NDK_PINNED"/toolchains/llvm/prebuilt/* | head -1)
+          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$nd/bin/aarch64-linux-android28-clang"
+          export CC_aarch64_linux_android="$nd/bin/clang" CXX_aarch64_linux_android="$nd/bin/clang++"
+          export AR_aarch64_linux_android="$nd/bin/llvm-ar"
+          export CFLAGS_aarch64_linux_android="--target=aarch64-linux-android28"
+          export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android28"
+          export ANDROID_NDK_HOME="$ANDROID_NDK_PINNED"
+          cargo check --locked --target aarch64-linux-android
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - run: cargo install cargo-fuzz --locked
+      - name: 每个目标跑 60 秒
+        working-directory: fuzz
+        run: |
+          for target in rule_line share_links config; do
+            cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+          done

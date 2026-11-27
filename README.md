@@ -1,4 +1,10 @@
-# MeowX 跨平台 Rust 代理内核
+# meowX-rust-core
+
+> MeowX 的 Rust 代理内核，[安卓电视版](https://github.com/mmwx-group/meowX-tv) 用的就是它（分支 `feat/android-tv`）。
+> 代码在内部仓库开发，带提交历史导出到这里。问题和建议请提 Issue；PR 我们会看，合并在内部仓库进行。
+
+MeowX 的跨平台 Rust 代理内核（Android / Windows / Linux）。界面在 meowX-android，以子模块方式把本仓库放在它的 `core/` 目录下：Android 打包先跑本仓库的 `build.sh` 出 aar，桌面由界面仓库的 CMake 编译本仓库的动态库、TUN 组件（`meowx-tun`）与 Windows 辅助服务（`meowx-helper`）。以 GPL-3.0 发布，第三方声明见 `NOTICE.md`。
+
 
 Android 通过系统 TCP 栈处理 IPv4 和 IPv6 的 TCP（把包改写到本机监听端口，两族共用一张 NAT 表实现），IPv6 的 UDP、ICMP 及带扩展首部的包走用户态 IP 栈；TUN 没有 IPv6 地址时 IPv6 TCP 也退回用户态栈。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
 
@@ -20,7 +26,7 @@ VLESS 在 TCP 上支持明文、TLS 和 REALITY。`flow: xtls-rprx-vision` 可�
 
 ### Android VPN 和 Tailscale
 
-Android 由项目的 Gradle 配置选择 Rust VPN 后端，使用根目录的 scripts/build-android.sh 构建。桌面由 CMake 编译和安装同一 crate。
+Android 由界面仓库的 Gradle 配置选择 Rust VPN 后端，使用界面仓库的 scripts/build-android.sh 构建。桌面由界面仓库的 CMake（cmake/RustCore.cmake）编译和安装同一 crate。
 
 Tailscale 节点通过 TS2021 注册，持续读取控制端网络图，匹配设备地址、获准的子网以及显式指定的退出节点。机器、节点和发现私钥通过 Android Keystore 加密落盘。已注册设备可使用同一 control-url 和 state-dir 恢复。TCP、UDP 与 IPv6 Echo 可经 WireGuard 直连或 DERP 转发。DISCO 使用对端在控制面公布的密钥验证 UDP 路径。浏览器登录链接和本机双栈地址显示在组网页。MagicDNS 按查询类型返回 A 或 AAAA。
 
@@ -38,11 +44,13 @@ Windows 和 Linux 的 TUN 由授权辅助进程管理网卡与路由，代理协
 
 Android 订阅默认使用 `mihomo/1.19.0 MeowX/<版本> (Android)`。启用统一延迟时，「HTTPS 延迟」复用已建连接，显示第二次 HEAD 的耗时。「真连接延迟」包含冷连接握手。
 
-Flutter 的 GeoSite、MMDB、ASN 更新接口会校验下载内容，再原子替换并重新加载规则。主控实时通道、po0／GGY／Akile 白名单、云测速的开始、状态、取消及榜单控制动作均已接入 Rust。白名单和云测速目前使用本地服务验证。[协议与 UDP 验收](../../dist/验收/协议与UDP/验收.md) 记录了各次验证的平台、版本和结果。
+Flutter 的 GeoSite、MMDB、ASN 更新接口会校验下载内容，再原子替换并重新加载规则。主控实时通道、po0／GGY／Akile 白名单、云测速的开始、状态、取消及榜单控制动作均已接入 Rust。白名单和云测速目前使用本地服务验证。
 
 ```sh
+# 地理库相关的测试读 MEOWX_GEODATA_DIR（GeoSite.dat、geoip.metadb、ASN.mmdb），缺省是 ../assets/data（作为子模块时界面仓库随包的那一份）
 cargo test --locked
 rustup target add aarch64-linux-android
+# 订阅等请求的 User-Agent 里的应用版本由 MEOWX_APP_VERSION 传入（界面仓库打包时自动设置）
 # 先设置 JAVA_HOME、ANDROID_HOME、ANDROID_NDK_HOME。使用 Android SDK 35、NDK r28 和 JDK 17。
 bash build.sh
 ```
@@ -56,4 +64,4 @@ cargo deny check
 cd fuzz && cargo +nightly fuzz run config -- -max_total_time=60
 ```
 
-产物为 `build/MeowRustTunnel-arm64.aar`，最低 API 28。Android 实际服务入口为 android/app/src/rustTun/ 下的 RustTunBackend，桌面实际入口为 lib/clash/service.dart。
+产物为 `build/MeowRustTunnel-arm64.aar`，最低 API 28。Android 实际服务入口为界面仓库 android/app/src/rustTun/ 下的 RustTunBackend，桌面实际入口为界面仓库的 lib/clash/service.dart。
