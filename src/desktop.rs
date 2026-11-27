@@ -159,6 +159,138 @@ type BrokerExit = std::sync::mpsc::Receiver<()>;
 /// 「来自网络」标记，ShellExecute 打开没签名的程序前会弹「打开文件 - 安全警告」，窗口又是隐藏的，内核就一直等着
 /// （实测卡 30 多秒，这期间控制面的锁一直被占着，停止、测延迟都没反应）。现在直接 ShellExecuteExW，带
 /// SEE_MASK_NOZONECHECKS 不做下载来源检查（组件是随主程序一起的，主程序已经被允许运行），UAC 照旧
+/// 拉起 TUN 组件：先请常驻的辅助服务（不弹 UAC，见 desktop_helper.rs）；服务不可用时退回本次提权启动
+#[cfg(windows)]
+enum Launched {
+    Service(helper_service::Child),
+    Elevated(elevated::Child),
+}
+#[cfg(windows)]
+impl Launched {
+    fn try_wait(&mut self) -> io::Result<Option<()>> {
+        match self {
+            Self::Service(c) => c.try_wait(),
+            Self::Elevated(c) => c.try_wait(),
+        }
+    }
+    fn wait(&mut self) -> io::Result<()> {
+        match self {
+            Self::Service(c) => c.wait(),
+            Self::Elevated(c) => c.wait(),
+        }
+    }
+}
+#[cfg(windows)]
+fn launch(helper: &std::path::Path, port: &str, token: &str) -> io::Result<Launched> {
+    match helper_service::launch(helper, port, token) {
+        Ok(child) => return Ok(Launched::Service(child)),
+        // 用户在 UAC 里点了「否」：不再弹第二次
+        Err(e) if e.raw_os_error() == Some(1223) => return Err(invalid("已取消管理员授权，虚拟网卡没有开启")),
+        Err(e) => crate::observe::log("warning", &format!("TUN 辅助服务不可用，本次改为提权启动：{e}")),
+    }
+    elevated::spawn(helper, &format!("{port} {token}")).map(Launched::Elevated)
+}
+
+/// 请辅助服务拉起 TUN 组件。服务没装、或装的不是这一版（应用升级后）：以管理员运行一次 meowx-helper install
+#[cfg(windows)]
+mod helper_service {
+    use crate::desktop_helper as shared;
+    use std::{
+        io::{self, BufRead, BufReader, Write},
+        path::Path,
+        sync::mpsc,
+        time::Duration,
+    };
+    pub struct Child(mpsc::Receiver<()>);
+    impl Child {
+        pub fn try_wait(&mut self) -> io::Result<Option<()>> {
+            match self.0.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => Ok(None),
+                _ => Ok(Some(())),
+            }
+        }
+        pub fn wait(&mut self) -> io::Result<()> {
+            let _ = self.0.recv();
+            Ok(())
+        }
+    }
+    fn other(e: impl std::fmt::Display) -> io::Error {
+        io::Error::other(e.to_string())
+    }
+    pub fn launch(component: &Path, port: &str, token: &str) -> io::Result<Child> {
+        let app_dir = component.parent().ok_or_else(|| other("找不到程序目录"))?;
+        let fresh = shared::installed_matches(app_dir);
+        if !fresh {
+            install(app_dir)?;
+        }
+        match request(port, token) {
+            Ok(child) => Ok(child),
+            // 文件都对、服务却连不上（被停掉、被禁用）：重装一次会重新启动它
+            Err(_) if fresh => {
+                install(app_dir)?;
+                request(port, token)
+            }
+            Err(e) => Err(e),
+        }
+    }
+    fn install(app_dir: &Path) -> io::Result<()> {
+        let exe = app_dir.join(shared::HELPER_EXE);
+        if !exe.is_file() {
+            return Err(other("找不到 TUN 辅助服务程序"));
+        }
+        super::elevated::spawn(&exe, "install")?.wait()?;
+        if shared::installed_matches(app_dir) {
+            Ok(())
+        } else {
+            Err(other("TUN 辅助服务没有装好"))
+        }
+    }
+    fn open_pipe() -> io::Result<std::fs::File> {
+        let mut last = None;
+        // 刚装好的服务要一会儿才建出管道；管道忙（ERROR_PIPE_BUSY）也稍等
+        for _ in 0..30 {
+            match std::fs::OpenOptions::new().read(true).write(true).open(shared::PIPE) {
+                Ok(f) => return Ok(f),
+                Err(e) if e.kind() == io::ErrorKind::NotFound || e.raw_os_error() == Some(231) => last = Some(e),
+                Err(e) => return Err(e),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        Err(last.unwrap_or_else(|| other("连不上 TUN 辅助服务")))
+    }
+    fn request(port: &str, token: &str) -> io::Result<Child> {
+        let port: u16 = port.parse().map_err(other)?;
+        let key = shared::read_key(&shared::install_dir())?;
+        let ts = shared::now();
+        let mut pipe = open_pipe()?;
+        writeln!(pipe, "tun {ts} {port} {token} {}", shared::sign(&key, ts, port, token))?;
+        pipe.flush()?;
+        // 第一行回「ok 进程号」或「error 原因」；组件退出后再回「exit 退出码」（或管道断开）
+        let (first_tx, first_rx) = mpsc::channel();
+        let (exit_tx, exit_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(pipe);
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let ok = line.starts_with("ok ");
+            let _ = first_tx.send(line);
+            if ok {
+                let mut rest = String::new();
+                let _ = reader.read_line(&mut rest);
+            }
+            let _ = exit_tx.send(());
+        });
+        let first = first_rx
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| other("TUN 辅助服务没有回应"))?;
+        if first.starts_with("ok ") {
+            Ok(Child(exit_rx))
+        } else {
+            Err(other(format!("TUN 辅助服务：{}", first.trim())))
+        }
+    }
+}
+
 #[cfg(windows)]
 mod elevated {
     use std::{ffi::OsStr, io, os::windows::ffi::OsStrExt, path::Path};
@@ -267,7 +399,7 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
         cmd.stdin(Stdio::null()).stdout(Stdio::null()).spawn()?
     };
     #[cfg(windows)]
-    let mut child = elevated::spawn(&helper, &format!("{port} {token}"))?;
+    let mut child = launch(&helper, &port, &token)?;
     // 等组件连回来（含用户点 UAC）最多 50 秒：要比界面等「开始监听」的 60 秒短，界面才拿得到真实结果，
     // 不会把还在等的启动当成已经成功（那样会显示已连接、设上系统代理，实际没有在监听）
     let deadline = Instant::now() + Duration::from_secs(50);
