@@ -91,34 +91,35 @@ impl Tls {
             name: ServerName::try_from(name).map_err(io::Error::other)?,
         })
     }
-    pub fn set_profile(&mut self, profile: Option<&str>, roots: &[String]) -> io::Result<()> {
+    /// 节点设了 `client-fingerprint`：改用自己的 TLS 1.3 发 Chrome 指纹（`chrome_tls`）。证书校验与 rustls 这条路相同：
+    /// 同一份根证书（含节点额外信任的），证书固定 / 跳过校验用同一个校验器。在设好 `reality` 之后调用
+    pub fn set_profile(&mut self, profile: Option<&str>) -> io::Result<()> {
         let Some(name) = profile
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         else {
             return Ok(());
         };
-        let name = name.to_ascii_lowercase();
-        if !meow_transport::tls::is_supported_fingerprint(&name) {
+        if !crate::browser_tls::is_known(&name.to_ascii_lowercase()) {
             return Err(crate::config::invalid("unsupported TLS client fingerprint"));
         }
-        let mut c = meow_transport::tls::TlsConfig::new(self.server_name());
-        c.fingerprint = Some(name);
-        c.skip_cert_verify = self.verify_override.is_some();
-        c.cert_pin = self.verify_override.as_ref().and_then(|v| v.0);
-        c.alpn = self
-            .config()
-            .alpn_protocols
-            .iter()
-            .map(|v| String::from_utf8_lossy(v).into_owned())
-            .collect();
-        c.reality = self.reality.as_ref().map(|v| v.browser_config());
-        for pem in roots {
-            for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {
-                c.additional_roots.push(cert.map_err(io::Error::other)?.to_vec());
-            }
-        }
-        self.browser = Some(crate::browser_tls::Browser::new(c)?);
+        let peer = match &self.reality {
+            Some(reality) => crate::chrome_tls::Peer::Reality(reality.clone()),
+            None => crate::chrome_tls::Peer::Standard(match &self.verify_override {
+                Some(v) => v.clone(),
+                None => rustls::client::WebPkiServerVerifier::builder_with_provider(
+                    self.roots.clone(),
+                    Self::default_provider(),
+                )
+                .build()
+                .map_err(io::Error::other)?,
+            }),
+        };
+        self.browser = Some(crate::browser_tls::Browser::new(crate::chrome_tls::Config {
+            server_name: self.server_name(),
+            alpn: self.config().alpn_protocols.clone(),
+            peer,
+        }));
         Ok(())
     }
     pub(crate) fn encrypted(&self, mode: crate::ech::Selected) -> io::Result<Self> {
@@ -133,17 +134,9 @@ impl Tls {
             cfg.dangerous().set_certificate_verifier(v.clone());
         }
         cfg.alpn_protocols = self.config().alpn_protocols.clone();
-        let browser = self
-            .browser
-            .as_ref()
-            .map(|b| {
-                let mut config = b.config.clone();
-                config.ech = Some(meow_transport::tls::EchOpts::Config(mode.bytes));
-                crate::browser_tls::Browser::new(config)
-            })
-            .transpose()?;
+        // 自己的 TLS 还没做 ECH：带 ECH 的握手走 rustls（不带浏览器指纹）
         Ok(Self {
-            browser,
+            browser: None,
             roots: self.roots.clone(),
             verify_override: self.verify_override.clone(),
             ech: None,

@@ -581,7 +581,7 @@ impl Proxy {
                     return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
                 }
             }
-            transport.set_profile(p.client_fingerprint.as_deref(),roots)?;
+            transport.set_profile(p.client_fingerprint.as_deref())?;
             p.transport = Some(transport);
         }
         if (p.reality.is_some()

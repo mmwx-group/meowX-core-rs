@@ -19,6 +19,8 @@ mod desktop_helper;
 mod direct_fetch;
 mod dns;
 mod browser_tls;
+mod chrome_hello;
+mod chrome_tls;
 mod dns_trace;
 mod failure_log;
 mod event_log;

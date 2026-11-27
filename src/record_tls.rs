@@ -134,6 +134,10 @@ impl AsyncWrite for Layer {
     }
 }
 pub async fn connect(tls: &Tls, raw: BoxStream, switch: Arc<Switch>) -> io::Result<BoxStream> {
+    // 自己的 TLS 本来就按记录边界读、自己看直通开关，不用再套 RecordIo
+    if let Some(browser) = &tls.browser {
+        return browser.connect(raw, Some(switch)).await;
+    }
     let record = RecordIo {
         raw,
         header: [0; 5],
@@ -141,7 +145,6 @@ pub async fn connect(tls: &Tls, raw: BoxStream, switch: Arc<Switch>) -> io::Resu
         left: 0,
         switch: switch.clone(),
     };
-    if let Some(browser)=&tls.browser {return browser.connect(Box::new(record),Some(switch)).await;}
     let tls = tls.handshake(Box::new(record)).await?;
     Ok(Box::new(Layer { tls, switch }))
 }

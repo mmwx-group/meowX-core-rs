@@ -419,7 +419,7 @@ impl Endpoint {
                     .map_err(|_| invalid("invalid ECH options"))?;
                 tls.ech = opts.plan(sni)?;
             }
-            tls.set_profile(cfg("client-fingerprint").as_str(), roots)?;
+            tls.set_profile(cfg("client-fingerprint").as_str())?;
             Some(tls)
         } else {
             None

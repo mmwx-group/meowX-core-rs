@@ -102,14 +102,8 @@ impl Outbound for Miu {
     where
         W: Future<Output = io::Result<BoxStream>>,
     {
-        // RAW 段要在外层 TLS 和 TCP 之间来回切。浏览器指纹 + REALITY 的外层（meow_transport）只能切进直通、切不回来，
-        // 这种节点不用 RAW（握手里声明 raw=0，服务端也就不发），全程走 DATA 帧
-        let raw = !s
-            .node
-            .transport
-            .as_ref()
-            .and_then(|t| t.browser.as_ref())
-            .is_some_and(|b| b.config.reality.is_some());
+        // RAW 段要在外层 TLS 和 TCP 之间来回切：rustls（record_tls）与自己的 TLS（chrome_tls，浏览器指纹）都按记录边界切
+        let raw = true;
         crate::miu::relay(
             client,
             timeout(HANDSHAKE, wire).await??,
