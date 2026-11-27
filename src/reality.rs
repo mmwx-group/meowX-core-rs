@@ -202,45 +202,68 @@ impl rustls::reality::ClientHooks for Hooks {
         }
     }
     fn session_id(&mut self, hello: &[u8]) -> Result<[u8; 32], Error> {
-        if hello.len() < 71 || hello[38] != 32 {
-            return Err(authentication_error());
-        }
         let shared = self.shared.take().ok_or_else(authentication_error)?;
-        let random = &hello[6..38];
-        let mut key = [0; 32];
-        hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
-            .extract(shared.as_bytes())
-            .expand(&[b"REALITY"], &aead::AES_256_GCM)
-            .and_then(|k| k.fill(&mut key))
-            .map_err(|_| authentication_error())?;
-        *self.proof.lock().unwrap() = Some(hmac::Key::new(hmac::HMAC_SHA512, &key));
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| authentication_error())?
-            .as_secs() as u32;
-        let mut id = [0; 32];
-        id[..3].copy_from_slice(&[1, 8, 4]);
-        id[4..8].copy_from_slice(&now.to_be_bytes());
-        id[8..16].copy_from_slice(&self.peer.id);
-        let mut aad = hello.to_vec();
-        aad[39..71].fill(0);
-        let cipher = aead::LessSafeKey::new(
-            aead::UnboundKey::new(&aead::AES_256_GCM, &key).map_err(|_| authentication_error())?,
-        );
-        let tag = cipher
-            .seal_in_place_separate_tag(
-                aead::Nonce::assume_unique_for_key(random[20..].try_into().unwrap()),
-                aead::Aad::from(&aad),
-                &mut id[..16],
-            )
-            .map_err(|_| authentication_error())?;
-        id[16..].copy_from_slice(tag.as_ref());
+        let (id, proof) = seal_id(&self.peer, shared.as_bytes(), hello)?;
+        *self.proof.lock().unwrap() = Some(proof);
         Ok(id)
     }
     fn server_hello(&mut self, _: &[u8], _: &[u8]) -> Result<(), Error> {
         Ok(())
     }
 }
+/// 加密的 session_id（按 Xray-core REALITY UClient）：明文 `1.8.4 ‖ 0 ‖ unix 时间(4B) ‖ short-id(8B)`，
+/// 用 HKDF-SHA256(ECDH 结果, salt = random[0..20], info = "REALITY") 派生的密钥做 AES-256-GCM，nonce = random[20..32]，
+/// aad = session_id 置 0 的整个 ClientHello。同时返回核对服务端证书用的 HMAC 密钥
+fn seal_id(peer: &Reality, shared: &[u8], hello: &[u8]) -> Result<([u8; 32], hmac::Key), Error> {
+    if hello.len() < 71 || hello[38] != 32 {
+        return Err(authentication_error());
+    }
+    let random = &hello[6..38];
+    let mut key = [0; 32];
+    hkdf::Salt::new(hkdf::HKDF_SHA256, &random[..20])
+        .extract(shared)
+        .expand(&[b"REALITY"], &aead::AES_256_GCM)
+        .and_then(|k| k.fill(&mut key))
+        .map_err(|_| authentication_error())?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| authentication_error())?
+        .as_secs() as u32;
+    let mut id = [0; 32];
+    id[..3].copy_from_slice(&[1, 8, 4]);
+    id[4..8].copy_from_slice(&now.to_be_bytes());
+    id[8..16].copy_from_slice(&peer.id);
+    let mut aad = hello.to_vec();
+    aad[39..71].fill(0);
+    let cipher = aead::LessSafeKey::new(
+        aead::UnboundKey::new(&aead::AES_256_GCM, &key).map_err(|_| authentication_error())?,
+    );
+    let tag = cipher
+        .seal_in_place_separate_tag(
+            aead::Nonce::assume_unique_for_key(random[20..].try_into().unwrap()),
+            aead::Aad::from(&aad),
+            &mut id[..16],
+        )
+        .map_err(|_| authentication_error())?;
+    id[16..].copy_from_slice(tag.as_ref());
+    Ok((id, hmac::Key::new(hmac::HMAC_SHA512, &key)))
+}
+
+/// REALITY 服务端的叶证书：ed25519 自签，签名字段 = HMAC-SHA512(认证密钥, 证书公钥)
+pub fn verify_leaf(proof: &hmac::Key, leaf: &CertificateDer<'_>) -> bool {
+    let Ok((rest, cert)) = X509Certificate::from_der(leaf.as_ref()) else {
+        return false;
+    };
+    let spki = cert.public_key();
+    let key = &spki.subject_public_key;
+    rest.is_empty()
+        && spki.algorithm.algorithm.to_id_string() == "1.3.101.112"
+        && key.unused_bits == 0
+        && key.data.len() == 32
+        && cert.signature_value.unused_bits == 0
+        && hmac::verify(proof, &key.data, &cert.signature_value.data).is_ok()
+}
+
 impl ServerCertVerifier for Verify {
     fn verify_server_cert(
         &self,
@@ -250,25 +273,10 @@ impl ServerCertVerifier for Verify {
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
-        let (rest, cert) =
-            X509Certificate::from_der(leaf.as_ref()).map_err(|_| authentication_error())?;
-        let spki = cert.public_key();
-        let key = &spki.subject_public_key;
-        if !rest.is_empty()
-            || spki.algorithm.algorithm.to_id_string() != "1.3.101.112"
-            || key.unused_bits != 0
-            || key.data.len() != 32
-            || cert.signature_value.unused_bits != 0
-        {
+        let guard = self.0.lock().unwrap();
+        if !verify_leaf(guard.as_ref().ok_or_else(authentication_error)?, leaf) {
             return Err(authentication_error());
         }
-        let guard = self.0.lock().unwrap();
-        hmac::verify(
-            guard.as_ref().ok_or_else(authentication_error)?,
-            &key.data,
-            &cert.signature_value.data,
-        )
-        .map_err(|_| authentication_error())?;
         Ok(ServerCertVerified::assertion())
     }
     fn verify_tls12_signature(
@@ -301,8 +309,16 @@ impl ServerCertVerifier for Verify {
     }
 }
 impl Reality {
-    pub fn browser_config(&self)->meow_transport::tls::RealityConfig{
-        meow_transport::tls::RealityConfig{public_key:self.server,short_id:self.id,support_x25519_mlkem768:self.hybrid}
+    /// 自己的 TLS（`chrome_tls`）用：`hello` 是 session_id 置 0 的 ClientHello，用 key share 里单独那份 X25519 的私钥算出
+    /// 加密的 session_id 写回去，返回核对服务端证书用的 HMAC 密钥
+    pub fn seal(&self, x25519: &StaticSecret, hello: &mut [u8]) -> io::Result<hmac::Key> {
+        let shared = x25519.diffie_hellman(&PublicKey::from(self.server));
+        if !shared.was_contributory() {
+            return Err(io::Error::other(authentication_error()));
+        }
+        let (id, proof) = seal_id(self, shared.as_bytes(), hello).map_err(io::Error::other)?;
+        hello[39..71].copy_from_slice(&id);
+        Ok(proof)
     }
     pub async fn connect(
         &self,

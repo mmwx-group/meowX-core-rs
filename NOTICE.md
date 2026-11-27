@@ -4,17 +4,9 @@ meowX-core-rs（MeowX 的跨平台 Rust 代理内核）以 GNU General Public Li
 
 Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The Hickory DNS Developers，© 2017 Google LLC），使用 chrono 0.4.45 记录本地日期（Copyright © 2014–2026 Kang Seonghoon and contributors）。两者均以 MIT 或 Apache-2.0 发布，MIT 许可正文见本文件。
 
-## meow-transport 0.29.0
+## 内核随附的第三方许可正文
 
-TLS 浏览器指纹与 REALITY 使用 meow-transport 的传输层。
-
-Copyright (c) 2026 Max Lv
-
-Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the “Software”), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:
-
-The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
-
-THE SOFTWARE IS PROVIDED “AS IS”, WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+AEAD 加解密（VMess、记录层）使用 BoringSSL（boring / boring-sys），Android 包随附 NDK 的 libc++ 共享运行库。
 
 ### boring-5.6.0/LICENSE
 

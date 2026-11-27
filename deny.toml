@@ -33,7 +33,7 @@ multiple-versions = "allow"
 wildcards = "deny"
 allow-wildcard-paths = true
 deny = [
-    # 加密库只留 ring（rustls / quinn / russh）和 boring（浏览器 TLS 指纹、AEAD）。
+    # 加密库只留 ring（rustls / quinn / russh、自己的浏览器指纹 TLS）和 boring（AEAD）。
     # aws-lc 是 BoringSSL 的同源分支，别再经某个 feature 链回来
     { crate = "aws-lc-rs" },
     { crate = "aws-lc-sys" },

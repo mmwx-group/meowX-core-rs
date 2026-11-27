@@ -597,22 +597,30 @@ async fn udp_idle_expires_only_after_a_quiet_period() {
 }
 
 /// Miu 经 RAW 直通转 HTTPS 大流量（测速、Twitter 图片视频的情形）：对着 meowx-core 的 Go 服务端跑。
-/// MIU_SERVER=127.0.0.1:端口（外层 TLS 上的 Miu 服务端），MIU_HTTPS=127.0.0.1:端口（TLS 1.3 源，/big?n=字节数，
+/// MIU_SERVER=127.0.0.1:端口（外层 TLS 上的 Miu 服务端；或用 INTEROP_NODE 给整个节点定义），MIU_HTTPS=127.0.0.1:端口（TLS 1.3 源，/big?n=字节数，
 /// 第 i 字节是 (i*31+7)%251），MIU_PSK 缺省 meowx-interop-psk-0123456789。测试服务端见提交说明
 #[tokio::test]
 #[ignore = "requires a local Miu server and an HTTPS origin"]
 async fn miu_inner_tls_download() -> io::Result<()> {
     use std::sync::Arc;
-    let server: std::net::SocketAddrV4 = std::env::var("MIU_SERVER").map_err(io::Error::other)?.parse().map_err(io::Error::other)?;
     let origin: SocketAddrV4 = std::env::var("MIU_HTTPS").map_err(io::Error::other)?.parse().map_err(io::Error::other)?;
     let psk = std::env::var("MIU_PSK").unwrap_or_else(|_| "meowx-interop-psk-0123456789".into());
     // MIU_EXTRA：原样拼进节点定义的额外键，如 REALITY 外层：", reality-opts: {public-key: 公钥, short-id: ''}, client-fingerprint: chrome"
     let extra = std::env::var("MIU_EXTRA").unwrap_or_default();
-    let yaml = format!(
-        "proxies:\n  - {{name: m, type: miu, server: {}, port: {}, psk: {psk}, sni: localhost, skip-cert-verify: true{extra}}}\nrules:\n  - MATCH,m\n",
-        server.ip(),
-        server.port()
-    );
+    // INTEROP_NODE：把节点定义整个换掉（同样的大流量用例跑别的协议，如 VLESS + Vision + REALITY），节点名要叫 m
+    let node = match std::env::var("INTEROP_NODE") {
+        Ok(node) => node,
+        Err(_) => {
+            let server: std::net::SocketAddrV4 =
+                std::env::var("MIU_SERVER").map_err(io::Error::other)?.parse().map_err(io::Error::other)?;
+            format!(
+                "{{name: m, type: miu, server: {}, port: {}, psk: {psk}, sni: localhost, skip-cert-verify: true{extra}}}",
+                server.ip(),
+                server.port()
+            )
+        }
+    };
+    let yaml = format!("proxies:\n  - {node}\nrules:\n  - MATCH,m\n");
     let cfg = Arc::new(Config::parse(yaml.as_bytes())?);
     let tls = tokio_rustls::TlsConnector::from(Arc::new(
         tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
