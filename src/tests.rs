@@ -491,3 +491,112 @@ fn renamed_nodes_are_recognised_by_type_server_and_port() {
     assert!(swapped.renamed_from(&old).is_empty());
     assert!(old.renamed_from(&old).is_empty());
 }
+
+/// 主控开「节点名称追加流量与有效期」后的改名：规则与 Flutter 侧 renamedNodes 同一套（selection_sync_test.dart 里同样几种情形）
+#[test]
+fn renamed_nodes_follow_the_flutter_rules() {
+    use serde_json::json;
+    use std::collections::HashMap;
+    let cfg = |proxies: serde_json::Value| {
+        Config::parse(&serde_json::to_vec(&json!({"proxies":proxies,"rules":["MATCH,DIRECT"]})).unwrap()).unwrap()
+    };
+    let map = |pairs: &[(&str, &str)]| -> HashMap<String, String> {
+        pairs.iter().map(|(new, old)| (new.to_string(), old.to_string())).collect()
+    };
+    let trojan = |name: &str, server: &str, sni: &str| {
+        json!({"name":name,"type":"trojan","server":server,"port":443,"password":"p","sni":sni})
+    };
+    let ss = |name: &str, server: &str, password: &str| {
+        json!({"name":name,"type":"ss","server":server,"port":1,"cipher":"aes-128-gcm","password":password})
+    };
+
+    // 去掉流量 / 有效期尾缀，重名的 (n) 留着
+    for (name, base) in [
+        ("香港 01 75.9GB📊 12天⏳", "香港 01"),
+        ("香港 01 72.5%📊 20261028⏳", "香港 01"),
+        ("美国 398.22GB📊 26Days⏳", "美国"),
+        ("香港 01 75.9GB📊 12天⏳ (2)", "香港 01 (2)"),
+        ("香港 01 512.0MB📊", "香港 01"),
+        ("香港 01 12天⏳", "香港 01"),
+        ("香港 01 75.9GB", "香港 01 75.9GB"),
+    ] {
+        assert_eq!(crate::config::base_node_name(name), base, "{name}");
+    }
+
+    // 同一个 443 按 SNI 分流、订阅多了节点：按内容认回每一个
+    let old = cfg(json!([
+        trojan("香港 01 75.9GB📊 12天⏳", "hk.test", "a.test"),
+        trojan("香港 02 75.9GB📊 12天⏳", "hk.test", "b.test"),
+        trojan("日本 72.5%📊 20261028⏳", "jp.test", "jp.test"),
+        trojan("香港 01 75.9GB📊 12天⏳ (2)", "hk2.test", "hk2.test"),
+    ]));
+    let new = cfg(json!([
+        ss("新节点", "new.test", "p"),
+        trojan("香港 01 75.8GB📊 11天⏳", "hk.test", "a.test"),
+        trojan("香港 02 75.8GB📊 11天⏳", "hk.test", "b.test"),
+        trojan("日本 71.0%📊 20261028⏳", "jp.test", "jp.test"),
+        trojan("香港 01 75.8GB📊 11天⏳ (2)", "hk2.test", "hk2.test"),
+    ]));
+    assert_eq!(
+        new.renamed_from(&old),
+        map(&[
+            ("香港 01 75.8GB📊 11天⏳", "香港 01 75.9GB📊 12天⏳"),
+            ("香港 02 75.8GB📊 11天⏳", "香港 02 75.9GB📊 12天⏳"),
+            ("日本 71.0%📊 20261028⏳", "日本 72.5%📊 20261028⏳"),
+            ("香港 01 75.8GB📊 11天⏳ (2)", "香港 01 75.9GB📊 12天⏳ (2)"),
+        ])
+    );
+
+    // 同一个 443 的节点内容也变了：按去掉尾缀的名字认
+    let mut changed = trojan("香港 01 75.8GB📊 11天⏳", "hk.test", "a.test");
+    changed["udp"] = json!(true);
+    let mut changed2 = trojan("香港 02 75.8GB📊 11天⏳", "hk.test", "b.test");
+    changed2["udp"] = json!(true);
+    let two = cfg(json!([trojan("香港 01 75.9GB📊 12天⏳", "hk.test", "a.test"), trojan("香港 02 75.9GB📊 12天⏳", "hk.test", "b.test")]));
+    assert_eq!(
+        cfg(json!([changed, changed2])).renamed_from(&two),
+        map(&[("香港 01 75.8GB📊 11天⏳", "香港 01 75.9GB📊 12天⏳"), ("香港 02 75.8GB📊 11天⏳", "香港 02 75.9GB📊 12天⏳")])
+    );
+
+    // 内容完全一样的几个：整份只差名字时按位置认，名单一变就不认
+    let same = cfg(json!([trojan("香港 75.9GB📊", "hk.test", "a.test"), trojan("香港 12.0GB📊", "hk.test", "a.test")]));
+    let renamed_only = cfg(json!([trojan("香港 75.8GB📊", "hk.test", "a.test"), trojan("香港 11.9GB📊", "hk.test", "a.test")]));
+    assert_eq!(renamed_only.renamed_from(&same), map(&[("香港 75.8GB📊", "香港 75.9GB📊"), ("香港 11.9GB📊", "香港 12.0GB📊")]));
+    let grown = cfg(json!([
+        ss("新节点", "new.test", "p"),
+        trojan("香港 75.8GB📊", "hk.test", "a.test"),
+        trojan("香港 11.9GB📊", "hk.test", "a.test"),
+    ]));
+    assert!(grown.renamed_from(&same).is_empty());
+
+    // 增删节点错位：去掉了 01、末尾加了 03，不按位置把 01 迁到 02 上
+    let shifted = cfg(json!([trojan("香港 02 75.8GB📊", "hk.test", "b.test"), trojan("香港 03 75.8GB📊", "hk.test", "c.test")]));
+    let before_shift = cfg(json!([trojan("香港 01 75.9GB📊", "hk.test", "a.test"), trojan("香港 02 75.9GB📊", "hk.test", "b.test")]));
+    assert_eq!(shifted.renamed_from(&before_shift), map(&[("香港 02 75.8GB📊", "香港 02 75.9GB📊")]));
+
+    // dialer-proxy 指向改了名的节点：按位置比
+    let mut via_old = trojan("落地 75.9GB📊 12天⏳", "land.test", "land.test");
+    via_old["dialer-proxy"] = json!("入口 75.9GB📊");
+    let mut via_new = trojan("落地 75.8GB📊 11天⏳", "land.test", "land.test");
+    via_new["dialer-proxy"] = json!("入口 75.8GB📊");
+    let old = cfg(json!([ss("入口 75.9GB📊", "entry.test", "p"), via_old, trojan("落地 12.0GB📊 3天⏳", "land.test", "land.test")]));
+    let new = cfg(json!([
+        ss("入口 75.8GB📊", "entry.test", "p"),
+        via_new,
+        trojan("落地 11.9GB📊 2天⏳", "land.test", "land.test"),
+        ss("新节点", "new.test", "p"),
+    ]));
+    assert_eq!(
+        new.renamed_from(&old),
+        map(&[
+            ("入口 75.8GB📊", "入口 75.9GB📊"),
+            ("落地 75.8GB📊 11天⏳", "落地 75.9GB📊 12天⏳"),
+            ("落地 11.9GB📊 2天⏳", "落地 12.0GB📊 3天⏳"),
+        ])
+    );
+
+    // 单射：「日本」按内容像「香港 75.8」，「香港 75.9」按名字像它，分不清就都不认
+    let old = cfg(json!([ss("日本 75.9GB📊", "jp.test", "a"), ss("香港 75.9GB📊", "jp.test", "b")]));
+    let new = cfg(json!([ss("香港 75.8GB📊", "jp.test", "a"), ss("其它", "jp.test", "c")]));
+    assert!(new.renamed_from(&old).is_empty());
+}
