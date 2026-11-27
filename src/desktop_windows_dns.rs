@@ -43,13 +43,19 @@ fn cond(field: GUID, kind: FWP_DATA_TYPE, value: FWP_CONDITION_VALUE0_0) -> FWPM
         },
     }
 }
+/// 主程序（内核在它的进程里发 DNS）：和本组件在同一目录。Rust 内核版的主程序叫 MeowXRust.exe（和 Go 内核版的
+/// MeowX.exe 共存时区分开）；以前这里写死 MeowX.exe，改名后放行规则建不出来（系统找不到指定的文件），开了严格路由的 TUN 起不来
+fn main_executable() -> io::Result<std::path::PathBuf> {
+    let me = std::env::current_exe()?;
+    ["MeowXRust.exe", "MeowX.exe"]
+        .iter()
+        .map(|name| me.with_file_name(name))
+        .find(|path| path.is_file())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到 MeowX 主程序"))
+}
 impl DnsFilters {
     pub fn install(index: u32) -> io::Result<Self> {
-        Self::stage(
-            index,
-            &std::env::current_exe()?.with_file_name("MeowX.exe"),
-            true,
-        )
+        Self::stage(index, &main_executable()?, true)
     }
     fn stage(index: u32, application: &std::path::Path, activate: bool) -> io::Result<Self> {
         let mut luid = NET_LUID_LH::default();
