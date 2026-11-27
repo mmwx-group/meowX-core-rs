@@ -14,6 +14,8 @@ mod desktop;
 mod desktop_plan;
 #[cfg(windows)]
 mod desktop_windows_route;
+#[cfg(any(windows, test))]
+mod desktop_helper;
 mod direct_fetch;
 mod dns;
 mod browser_tls;
