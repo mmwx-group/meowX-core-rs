@@ -1136,7 +1136,7 @@ mod tests {
         let group = "Acceptance";
         let raw = json!({"mode":"rule","mixed-port":proxy.port(),"proxy-groups":[{"name":group,"type":"select","proxies":["DIRECT","REJECT"]}],"rules":["MATCH,Acceptance"]});
         fs::write(tmp.join("config.yaml"), serde_json::to_vec(&raw).unwrap()).unwrap();
-        let assets = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../assets/data");
+        let assets = crate::geodata::test_data_dir();
         for filename in ["GeoSite.dat", "geoip.metadb"] {
             fs::copy(assets.join(filename), tmp.join(filename)).unwrap();
         }

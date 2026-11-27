@@ -18,10 +18,8 @@ use std::{
 use url::{Host, Url};
 
 pub fn user_agent() -> String {
-    let version = include_str!("../../../pubspec.yaml")
-        .lines()
-        .find_map(|s| s.strip_prefix("version:"))
-        .map(str::trim)
+    // 应用版本号由打包时的环境变量 MEOWX_APP_VERSION 传入（界面仓库 pubspec.yaml 的 version，如 0.6.4+56）
+    let version = option_env!("MEOWX_APP_VERSION")
         .unwrap_or("0")
         .split('+')
         .next()
