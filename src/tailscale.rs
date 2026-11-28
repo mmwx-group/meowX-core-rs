@@ -52,17 +52,25 @@ pub fn status(node: &Node) -> Value {
                 let Some(path) = peer["id"].as_u64().and_then(|id| v.paths.get(&id)) else {
                     continue;
                 };
-                if let Some((direct, region)) = path.recent() {
+                let recent = path.recent();
+                if let Some((direct, region)) = recent {
                     peer["active"] = true.into();
                     peer["online"] = true.into();
-                    if let Some((addr, vni)) = path.recent_relay() {
-                        // 同官方 tailscaled 的 PeerRelay：ip:port:vni:N（IPv6 为 [ip]:port:vni:N）
-                        peer["peerRelay"] = format!("{addr}:vni:{vni}").into();
-                    }
                     if let Some(addr) = direct {
                         peer["curAddr"] = addr.to_string().into();
                     } else {
                         peer["relay"] = region_code(&v.region_codes, region).into();
+                    }
+                }
+                // 直连优先；不直连时经设备中继的路闲下来 5 分钟内照报（同官方 PeerRelay：报当前最佳路径）
+                if let Some(r) = path.peer_relay().filter(|_| recent.is_none_or(|(direct, _)| direct.is_none())) {
+                    // 同官方 tailscaled 的 PeerRelay：ip:port:vni:N（IPv6 为 [ip]:port:vni:N）
+                    peer["peerRelay"] = format!("{}:vni:{}", r.addr, r.vni).into();
+                    if let Some(via) = r.via {
+                        peer["peerRelayVia"] = via.into();
+                    }
+                    if let Some(rtt) = r.rtt {
+                        peer["peerRelayLatencyMs"] = (rtt.as_millis().max(1) as u64).into();
                     }
                 }
                 if let Some(t) = path.traffic() {
@@ -517,6 +525,11 @@ struct PeerRelays {
     /// 正在握手的端点：（ServerDisco, VNI）→（LamportID, 开始时刻）；同一端点只握一次，LamportID 更大的才替换
     binding: HashMap<([u8; 32], u32), (u64, Instant)>,
     generation: u32,
+    /// 认中继设备的名字用：每个对端的短名（MagicDNS 名去掉后缀，没有就用主机名）、网络映射里各对端公网端点的 IP、
+    /// 本机分配到的端点「ServerDisco → 中继设备节点」（中继服务自己的 disco 公钥认不出是哪台，只能记下来）
+    names: HashMap<Key, String>,
+    endpoint_ips: Vec<(IpAddr, Key)>,
+    server_nodes: HashMap<[u8; 32], Key>,
 }
 /// 包过滤里 SrcIPs / Dsts 的一项：`*`、单个地址、网段，或 `a-b` 地址区间
 fn ip_spec_matches(spec: &str, ip: IpAddr) -> bool {
@@ -557,6 +570,15 @@ impl PeerRelays {
         }
         let mut out = Self::default();
         for p in map["Peers"].as_array().into_iter().flatten() {
+            if let Ok(node) = key(&p["Key"], "nodekey:") {
+                let dns = p["Name"].as_str().and_then(|n| n.split('.').next()).filter(|n| !n.is_empty());
+                if let Some(name) = dns.or_else(|| p["Hostinfo"]["Hostname"].as_str().filter(|n| !n.is_empty())) {
+                    out.names.insert(node.to_bytes(), name.to_owned());
+                }
+                for ip in p["Endpoints"].as_array().into_iter().flatten().filter_map(|e| e.as_str()?.parse::<SocketAddr>().ok()) {
+                    out.endpoint_ips.push((ip.ip(), node.to_bytes()));
+                }
+            }
             if p["UnsignedPeerAPIOnly"] == true || p["Cap"].as_u64().unwrap_or(0) < RELAY_CAPABLE_VERSION {
                 continue;
             }
@@ -574,6 +596,26 @@ impl PeerRelays {
     fn next_generation(&mut self) -> u32 {
         self.generation = self.generation.wrapping_add(1).max(1);
         self.generation
+    }
+    /// 这个端点是哪台中继设备（显示「经 X 中继」用，不影响能不能用）：本机向它申请到的（[server_node]，或以前记下的
+    /// ServerDisco）最准；对端经 CallMeMaybeVia 给的，按中继地址的 IP 对网络映射里各设备的公网端点——几台都对上时
+    /// 先挑授权给本机当中继的，还分不出就不认（同一个家里的设备公网 IP 相同）
+    fn relay_name(&self, server_node: Option<Key>, endpoint: &meow_ts_control::disco::RelayEndpoint) -> Option<String> {
+        let node = server_node.or_else(|| self.server_nodes.get(&endpoint.server).copied()).or_else(|| {
+            let mut hits: Vec<Key> = self
+                .endpoint_ips
+                .iter()
+                .filter(|(ip, _)| endpoint.addrs.iter().any(|a| a.ip() == *ip))
+                .map(|(_, k)| *k)
+                .collect();
+            hits.sort();
+            hits.dedup();
+            hits.iter()
+                .find(|k| self.servers.iter().any(|s| &s.node == *k))
+                .copied()
+                .or_else(|| (hits.len() == 1).then(|| hits[0]))
+        })?;
+        self.names.get(&node).cloned()
     }
 }
 /// 端点的两个客户端正好是本机与这个对端（顺序不论）
@@ -975,6 +1017,8 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
                 if !relay_pair(&endpoint, &PublicKey::from(&self.node.identity.disco), &peer_disco) {
                     return true;
                 }
+                self.peer_relays.server_nodes.insert(endpoint.server, from);
+                let via = self.peer_relays.relay_name(Some(from), &endpoint);
                 // 告诉对端经这个端点找本机，再自己去握手
                 if let Ok(packet) = Disco::new(&self.node.identity, peer_disco)
                     .and_then(|d| d.seal_message(&Message::CallMeMaybeVia(endpoint.clone())))
@@ -982,7 +1026,7 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
                     let region = self.peer_region(&peer);
                     self.send_disco(peer, region, home, packet).await;
                 }
-                self.bind_relay(peer, peer_disco, endpoint);
+                self.bind_relay(peer, peer_disco, endpoint, via);
                 true
             }
             Some(Message::CallMeMaybeVia(endpoint)) if peer.is_some() => {
@@ -991,14 +1035,15 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
                 if self.workers.contains_key(&from)
                     && relay_pair(&endpoint, &PublicKey::from(&self.node.identity.disco), &peer_disco)
                 {
-                    self.bind_relay(from, peer_disco, endpoint);
+                    let via = self.peer_relays.relay_name(None, &endpoint);
+                    self.bind_relay(from, peer_disco, endpoint, via);
                 }
                 true
             }
             _ => false,
         }
     }
-    fn bind_relay(&mut self, peer: Key, peer_disco: PublicKey, endpoint: meow_ts_control::disco::RelayEndpoint) {
+    fn bind_relay(&mut self, peer: Key, peer_disco: PublicKey, endpoint: meow_ts_control::disco::RelayEndpoint, via: Option<String>) {
         let Some((_, status)) = self.paths.get(&peer) else { return };
         if status.relay_alive() {
             return;
@@ -1021,11 +1066,13 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         let network = self.network.clone();
         let underlay = self.node.underlay.get().cloned();
         self.jobs.spawn(async move {
-            match wireguard::bind_relay(network.as_ref(), underlay.as_ref(), server, remote, &endpoint, generation).await {
+            let name = via.clone();
+            match wireguard::bind_relay(network.as_ref(), underlay.as_ref(), server, remote, &endpoint, generation, via).await {
                 Ok(path) => {
                     let (addr, vni) = path.label();
                     if status.install_relay(path) {
-                        crate::observe::log("info", &format!("喵窝：经设备中继 {addr} 连上对端（vni {vni}）"));
+                        let name = name.map(|n| format!("{n}（{addr}）")).unwrap_or_else(|| addr.to_string());
+                        crate::observe::log("info", &format!("喵窝：经设备中继 {name} 连上对端（vni {vni}）"));
                     }
                 }
                 Err(e) => crate::observe::log("debug", &format!("喵窝：设备中继握手失败 {e}")),
@@ -1995,6 +2042,42 @@ mod route_tests {
         assert!(nodes(&json!({})).is_empty());
     }
     #[test]
+    fn the_relay_device_is_named_by_allocation_or_by_its_public_address() {
+        let k = |b: u8| format!("nodekey:{}", format!("{b:02x}").repeat(32));
+        let d = |b: u8| format!("discokey:{}", format!("{b:02x}").repeat(32));
+        let map = json!({
+            "Node":{"Addresses":["100.64.0.5/32"]},
+            "Peers":[
+                {"Key":k(1),"DiscoKey":d(1),"Name":"qwrt.mesh.example.com.","Addresses":["100.64.0.15/32"],"Cap":121,
+                 "Endpoints":["49.77.52.25:41641","192.168.1.1:41641"]},
+                {"Key":k(2),"Name":"","Hostinfo":{"Hostname":"home-nas"},"Endpoints":["49.77.52.25:51820"]},
+                {"Key":k(3),"Name":"office.mesh.example.com.","Endpoints":["203.0.113.9:41641"]},
+                {"Key":k(4),"Name":"laptop.mesh.example.com.","Endpoints":["203.0.113.9:41642"]}
+            ],
+            "PacketFilter":[{"SrcIPs":["100.64.0.15"],"CapGrant":[{"Dsts":["100.64.0.5/32"],"CapMap":{CAP_RELAY_TARGET:null}}]}]
+        });
+        let mut relays = PeerRelays::from_map(&map);
+        let endpoint = |addr: &str, server: u8| meow_ts_control::disco::RelayEndpoint {
+            server: [server; 32],
+            clients: [[8; 32], [9; 32]],
+            lamport: 1,
+            vni: 1,
+            bind_lifetime: Duration::ZERO,
+            steady_lifetime: Duration::ZERO,
+            addrs: vec![addr.parse().unwrap()],
+        };
+        // 本机申请到的：按回应答的节点
+        assert_eq!(relays.relay_name(Some([2; 32]), &endpoint("198.51.100.1:40000", 50)).as_deref(), Some("home-nas"));
+        // 对端给的：中继端口和设备的 WireGuard 端口不同，按 IP 对；同一个公网 IP 有两台时挑授权给本机的中继
+        assert_eq!(relays.relay_name(None, &endpoint("49.77.52.25:40000", 51)).as_deref(), Some("qwrt"));
+        // 两台都不是中继、分不出：不认
+        assert_eq!(relays.relay_name(None, &endpoint("203.0.113.9:40000", 52)), None);
+        assert_eq!(relays.relay_name(None, &endpoint("192.0.2.1:40000", 53)), None);
+        // 以前申请时记下的 ServerDisco
+        relays.server_nodes.insert([52; 32], [3; 32]);
+        assert_eq!(relays.relay_name(None, &endpoint("203.0.113.9:40000", 52)).as_deref(), Some("office"));
+    }
+    #[test]
     fn packet_filter_address_specs() {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         assert!(ip_spec_matches("*", ip("fd7a::1")));
@@ -2031,13 +2114,25 @@ mod route_tests {
     #[test]
     fn status_reports_the_peer_relay_like_tailscaled() {
         let node = Node::new(None, true, "relay-status-test".into(), None, None, false, None, false, vec![]).unwrap();
+        let seen = |addr: &str, vni, via: Option<&str>, ago: u64| wireguard::RelaySeen {
+            at: Instant::now() - Duration::from_secs(ago),
+            addr: addr.parse().unwrap(),
+            vni,
+            via: via.map(str::to_owned),
+            rtt: Some(Duration::from_millis(23)),
+        };
         let relayed = Arc::new(wireguard::PathState::default());
         relayed.set_for_test(None, 7, Some(("203.0.113.7:40000".parse().unwrap(), 12345)), None);
+        relayed.set_relay_for_test(Some(seen("203.0.113.7:40000", 12345, Some("qwrt"), 0)));
         let v6 = Arc::new(wireguard::PathState::default());
-        v6.set_for_test(None, 7, Some(("[2001:db8::7]:40000".parse().unwrap(), 9)), None);
+        v6.set_relay_for_test(Some(seen("[2001:db8::7]:40000", 9, None, 120)));
+        // 直连优先：中继还通也报直连
+        let direct = Arc::new(wireguard::PathState::default());
+        direct.set_for_test(Some("198.51.100.9:41641".parse().unwrap()), 7, None, None);
+        direct.set_relay_for_test(Some(seen("203.0.113.7:40000", 3, None, 0)));
         let active = Arc::new(ActiveRoutes {
-            status: json!({"state":"Running","peers":[{"id":1},{"id":2}]}),
-            paths: HashMap::from([(1, relayed), (2, v6)]),
+            status: json!({"state":"Running","peers":[{"id":1},{"id":2},{"id":3}]}),
+            paths: HashMap::from([(1, relayed), (2, v6), (3, direct)]),
             region_codes: HashMap::from([(7, "meowx-7".into())]),
             routes: Arc::new(Vec::new()),
             exit: None,
@@ -2047,8 +2142,13 @@ mod route_tests {
         STATUS.lock().unwrap().insert(node.storage_id.clone(), Arc::downgrade(&active));
         let v = status(&node);
         assert_eq!(v["peers"][0]["peerRelay"], "203.0.113.7:40000:vni:12345");
+        assert_eq!((v["peers"][0]["peerRelayVia"].as_str(), v["peers"][0]["peerRelayLatencyMs"].as_u64()), (Some("qwrt"), Some(23)));
         assert!(v["peers"][0]["curAddr"].is_null());
+        // 闲了两分钟（没有认证过的包）照报经设备中继，名字认不出就不带
         assert_eq!(v["peers"][1]["peerRelay"], "[2001:db8::7]:40000:vni:9");
+        assert!(v["peers"][1]["peerRelayVia"].is_null() && v["peers"][1]["active"].is_null());
+        assert_eq!(v["peers"][2]["curAddr"], "198.51.100.9:41641");
+        assert!(v["peers"][2]["peerRelay"].is_null());
     }
 
     #[test]

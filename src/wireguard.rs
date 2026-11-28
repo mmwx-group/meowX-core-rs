@@ -602,8 +602,24 @@ pub(crate) struct RelayPath {
     disco: meow_ts_control::disco::Disco,
     last_ping: Option<Instant>,
     alive: Instant,
+    /// 中继设备的名字（本机认出来的，见 tailscale::PeerRelays::relay_name）
+    via: Option<String>,
+    /// 最近一次经中继 ping 对端的往返时间
+    rtt: Option<Duration>,
     buf: Vec<u8>,
 }
+/// 设备中继最近一次确认还通的那一刻与这条路的样子（状态里的 peerRelay / peerRelayVia / peerRelayLatencyMs）
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelaySeen {
+    pub at: Instant,
+    pub addr: SocketAddr,
+    pub vni: u32,
+    pub via: Option<String>,
+    pub rtt: Option<Duration>,
+}
+/// 经设备中继的路闲下来以后，最后一次确认之后多久内照报经设备中继（同官方 PeerRelay 报当前最佳路径，
+/// 不因过了几秒的可信期就改报中继服务器）
+const RELAY_STICKY: Duration = Duration::from_secs(300);
 /// 多久没确认过就不往中继发、退回 DERP（官方信任 6.5 秒、3 秒一次心跳，这里放宽一点）
 const RELAY_TRUST: Duration = Duration::from_secs(10);
 const RELAY_PING: Duration = Duration::from_secs(3);
@@ -630,6 +646,9 @@ impl RelayPath {
     pub(crate) fn label(&self) -> (SocketAddr, u32) {
         (self.socket.peer, self.vni)
     }
+    fn seen(&self) -> RelaySeen {
+        RelaySeen { at: self.alive, addr: self.socket.peer, vni: self.vni, via: self.via.clone(), rtt: self.rtt }
+    }
 }
 
 /// 和设备中继握手（Bind → Challenge → Answer），再经它 ping 通对端，成功返回这条路径。
@@ -649,6 +668,7 @@ pub(crate) async fn bind_relay(
     mut peer: meow_ts_control::disco::Disco,
     endpoint: &meow_ts_control::disco::RelayEndpoint,
     generation: u32,
+    via: Option<String>,
 ) -> io::Result<RelayPath> {
     use meow_ts_control::disco::{BindCommon, Geneve, Message, Received, GENEVE_DISCO, GENEVE_LEN};
     let vni = endpoint.vni;
@@ -681,6 +701,8 @@ pub(crate) async fn bind_relay(
     // 第一次 Bind 马上发
     let mut next = tokio::time::Instant::now();
     let mut binds = 0;
+    // 最近一次 ping 对端的时刻（只认最近这次的 pong），算经中继的往返时间
+    let mut pinged = Instant::now();
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return Err(invalid("peer relay handshake timed out")),
@@ -694,6 +716,7 @@ pub(crate) async fn bind_relay(
                     if pings < 10 {
                         let _ = sockets[*i].send(answer).await;
                         let _ = sockets[*i].send(&relayed(&peer.ping()?)).await;
+                        pinged = Instant::now();
                         pings += 1;
                     }
                     next = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -713,6 +736,7 @@ pub(crate) async fn bind_relay(
                     let answer = control(&Message::Answer(BindCommon { challenge: c.challenge, ..common }))?;
                     let _ = sockets[i].send(&answer).await;
                     let _ = sockets[i].send(&relayed(&peer.ping()?)).await;
+                    pinged = Instant::now();
                     pings = 1;
                     chosen = Some((i, answer));
                     next = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -723,6 +747,7 @@ pub(crate) async fn bind_relay(
                             let _ = sockets[i].send(&relayed(&pong)).await;
                             if pings < 10 {
                                 let _ = sockets[i].send(&relayed(&peer.ping()?)).await;
+                                pinged = Instant::now();
                                 pings += 1;
                             }
                         }
@@ -733,6 +758,8 @@ pub(crate) async fn bind_relay(
                                 disco: peer,
                                 last_ping: Some(Instant::now()),
                                 alive: Instant::now(),
+                                via,
+                                rtt: Some(pinged.elapsed()),
                                 buf: vec![0; 65536 + GENEVE_LEN],
                             });
                         }
@@ -827,7 +854,7 @@ pub(crate) struct PathState {
     worker: std::sync::Mutex<Option<mpsc::Sender<DirectPath>>>,
     relay_worker: std::sync::Mutex<Option<mpsc::Sender<RelayPath>>>,
     /// 设备中继最近一次确认还通（对端回 pong，或经它来了认证过的包）
-    relay_seen: std::sync::Mutex<Option<Instant>>,
+    relay_seen: std::sync::Mutex<Option<RelaySeen>>,
     traffic: std::sync::Mutex<Option<Traffic>>,
 }
 /// WireGuard 计数（boringtun `Tunn::stats()`），喵窝路径上报用：收发字节是这个会话累计的，握手时间是墙钟。
@@ -861,18 +888,39 @@ impl PathState {
     }
     /// 把握手成功的设备中继路径交给正在跑的传输任务（没有在跑的就丢掉）
     pub(crate) fn install_relay(&self, path: RelayPath) -> bool {
+        let seen = path.seen();
         let installed = self.relay_worker.lock().unwrap().as_ref().is_some_and(|tx| tx.try_send(path).is_ok());
         if installed {
-            *self.relay_seen.lock().unwrap() = Some(Instant::now());
+            *self.relay_seen.lock().unwrap() = Some(seen);
         }
         installed
     }
-    fn relay_confirmed(&self) {
-        *self.relay_seen.lock().unwrap() = Some(Instant::now());
+    fn relay_confirmed(&self, path: &RelayPath) {
+        *self.relay_seen.lock().unwrap() = Some(path.seen());
+    }
+    #[cfg(test)]
+    pub(crate) fn set_relay_for_test(&self, seen: Option<RelaySeen>) {
+        *self.relay_seen.lock().unwrap() = seen;
     }
     /// 设备中继这会儿还能用（不用再申请）
     pub(crate) fn relay_alive(&self) -> bool {
-        self.relay_seen.lock().unwrap().is_some_and(|t| t.elapsed() < RELAY_TRUST)
+        self.relay_seen.lock().unwrap().as_ref().is_some_and(|r| r.at.elapsed() < RELAY_TRUST)
+    }
+    /// 这会儿到对端的路是不是经设备中继（状态里的 peerRelay）：最后一次确认在 [RELAY_STICKY] 内，而且之后没有在中继
+    /// 不可信时改从别的路收到过包（中继不通、流量回落到 DERP 时就不算了）。闲着没流量时照报，同官方 PeerRelay。
+    /// 直连优先由调用方判断。
+    pub fn peer_relay(&self) -> Option<RelaySeen> {
+        let seen = self.relay_seen.lock().unwrap().clone()?;
+        if seen.at.elapsed() >= RELAY_STICKY {
+            return None;
+        }
+        let fell_back = self
+            .recent
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(t, _, _, relay)| relay.is_none() && *t > seen.at + RELAY_TRUST);
+        (!fell_back).then_some(seen)
     }
     /// 最近 [within] 内有认证过的包、并且是直连来的
     pub(crate) fn direct_within(&self, within: Duration) -> bool {
@@ -881,15 +929,6 @@ impl PathState {
     /// 最近 [within] 内有认证过的包（不管哪条路）
     pub(crate) fn active_within(&self, within: Duration) -> bool {
         self.recent.lock().unwrap().as_ref().is_some_and(|(t, ..)| t.elapsed() < within)
-    }
-    /// 最近 60 秒内最后一个认证过的包是经设备中继来的：中继地址与 VNI
-    pub fn recent_relay(&self) -> Option<(SocketAddr, u32)> {
-        self.recent
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|(t, ..)| t.elapsed() < Duration::from_secs(60))
-            .and_then(|(.., relay)| *relay)
     }
     pub(crate) fn subscribe(&self) -> mpsc::Receiver<DirectPath> {
         let (tx, rx) = mpsc::channel(1);
@@ -990,7 +1029,8 @@ impl Link {
                                 }
                                 Received::Confirmed(_) => {
                                     path.alive = Instant::now();
-                                    status.relay_confirmed();
+                                    path.rtt = path.last_ping.map(|t| t.elapsed());
+                                    status.relay_confirmed(path);
                                 }
                                 Received::Ignore => {}
                             },
@@ -1053,7 +1093,7 @@ impl Link {
             let relayed = match relay.as_mut() {
                 Some(path) if via == Via::Relay => {
                     path.alive = Instant::now();
-                    status.relay_confirmed();
+                    status.relay_confirmed(path);
                     Some(path.label())
                 }
                 _ => None,
@@ -1498,11 +1538,12 @@ mod peer_relay_tests {
             let server = Disco::new(me, server).unwrap();
             let peer = Disco::new(me, meow_ts_control::PublicKey::from(&other.disco)).unwrap();
             let endpoint = endpoint.clone();
-            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation).await).await }
+            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation, Some("qwrt".into())).await).await }
         };
         let (pa, pb) = timeout(Duration::from_secs(10), async { tokio::join!(side(&a, &b, 1), side(&b, &a, 7)) }).await.unwrap();
         let (pa, pb) = (pa.unwrap(), pb.unwrap());
         assert_eq!(pa.label(), (endpoint.addrs[0], endpoint.vni));
+        assert!(pa.rtt.is_some_and(|r| r < Duration::from_secs(1)), "{:?}", pa.rtt);
         // A 的传输层经中继发 WireGuard（带 Geneve 头）；没有直连时设备中继优先于 DERP
         let (derp_tx, mut derp_rx) = mpsc::channel(8);
         let (mut link, _keep, status) = mesh_link(pa, derp_tx);
@@ -1521,7 +1562,8 @@ mod peer_relay_tests {
         };
         assert_eq!((&input[..n], via), (&b"reply-from-b"[..], Via::Relay));
         link.authenticated(via);
-        assert_eq!(status.recent_relay(), Some((endpoint.addrs[0], endpoint.vni)));
+        let seen = status.peer_relay().unwrap();
+        assert_eq!((seen.addr, seen.vni, seen.via.as_deref()), (endpoint.addrs[0], endpoint.vni, Some("qwrt")));
         assert!(status.relay_alive() && !status.direct_within(Duration::from_secs(60)));
         // 对端经中继 ping，本机回 pong
         let mut pb = pb;
@@ -1540,6 +1582,30 @@ mod peer_relay_tests {
         drop(pb);
         let forwarded = relay.await.unwrap();
         assert!(forwarded[0] >= 2 && forwarded[1] >= 2, "{forwarded:?}");
+    }
+
+    #[test]
+    fn an_idle_peer_relay_is_still_the_path_for_five_minutes_unless_traffic_fell_back() {
+        let addr: SocketAddr = "49.77.52.25:40000".parse().unwrap();
+        let seen = |ago: u64| RelaySeen { at: Instant::now() - Duration::from_secs(ago), addr, vni: 7, via: Some("qwrt".into()), rtt: None };
+        let s = PathState::default();
+        // 闲了两分钟（没有包、过了可信期）：照报经设备中继
+        s.set_relay_for_test(Some(seen(120)));
+        assert_eq!(s.peer_relay().map(|r| r.vni), Some(7));
+        assert!(!s.relay_alive());
+        // 中继不可信之后流量改从 DERP 来：不算了
+        s.set_for_test(None, 7, None, None);
+        assert_eq!(s.peer_relay(), None);
+        // 经中继来的包、或中继还可信时从 DERP 来的包（对端的握手经 DERP）：照算
+        s.set_for_test(None, 7, Some((addr, 7)), None);
+        assert!(s.peer_relay().is_some());
+        s.set_relay_for_test(Some(seen(1)));
+        s.set_for_test(None, 7, None, None);
+        assert!(s.peer_relay().is_some());
+        // 最后一次确认超过 5 分钟
+        s.set_relay_for_test(Some(seen(301)));
+        *s.recent.lock().unwrap() = None;
+        assert_eq!(s.peer_relay(), None);
     }
 
     #[test]
@@ -1567,13 +1633,13 @@ mod peer_relay_tests {
         endpoint.bind_lifetime = Duration::from_secs(2);
         let server = Disco::new(&a, meow_ts_control::PublicKey::from(endpoint.server)).unwrap();
         let peer = Disco::new(&a, meow_ts_control::PublicKey::from(&b.disco)).unwrap();
-        let r = bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1).await;
+        let r = bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1, None).await;
         assert!(r.is_err());
         // 没有可用地址
         endpoint.addrs = vec!["0.0.0.0:0".parse().unwrap()];
         let server = Disco::new(&a, meow_ts_control::PublicKey::from(endpoint.server)).unwrap();
         let peer = Disco::new(&a, meow_ts_control::PublicKey::from(&c.disco)).unwrap();
-        assert!(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1).await.is_err());
+        assert!(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1, None).await.is_err());
     }
 
     /// 本机编的分配请求 / CallMeMaybeVia / 绑定消息交给官方 disco.Parse 解，官方编的分配应答交给本机解
@@ -1678,7 +1744,7 @@ mod peer_relay_tests {
             let server = Disco::new(me, server).unwrap();
             let peer = Disco::new(me, meow_ts_control::PublicKey::from(&other.disco)).unwrap();
             let endpoint = endpoint.clone();
-            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation).await).await }
+            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation, None).await).await }
         };
         let (pa, pb) = timeout(Duration::from_secs(15), async { tokio::join!(side(&a, &b, 3), side(&b, &a, 4)) }).await.unwrap();
         let (pa, pb) = (pa.unwrap(), pb.unwrap());
