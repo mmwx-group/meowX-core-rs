@@ -91,12 +91,14 @@ pub struct Handshake {
 impl Handshake {
     pub fn start(machine: &StaticSecret, peer: PublicKey) -> io::Result<(Self, Vec<u8>)> {
         let h0 = hash(&[b"Noise_IK_25519_ChaChaPoly_BLAKE2s"]);
-        let mut h = hash(&[&h0, b"Tailscale Control Protocol v115"]);
+        let prologue = format!("Tailscale Control Protocol v{}", crate::CAPABILITY_VERSION);
+        let mut h = hash(&[&h0, prologue.as_bytes()]);
         let mut chain = h0;
         h = hash(&[&h, peer.as_bytes()]);
         let ephemeral = secret()?;
         let public = PublicKey::from(&ephemeral);
-        let mut msg = vec![0, 115, 1, 0, 96];
+        let mut msg = crate::CAPABILITY_VERSION.to_be_bytes().to_vec();
+        msg.extend([1, 0, 96]);
         msg.extend_from_slice(public.as_bytes());
         h = hash(&[&h, public.as_bytes()]);
         for (key, mut plaintext) in [
