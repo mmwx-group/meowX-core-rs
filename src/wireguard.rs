@@ -657,8 +657,32 @@ impl DirectPath {
 pub(crate) struct PathState {
     recent: std::sync::Mutex<Option<(Instant, Option<SocketAddr>, u16)>>,
     worker: std::sync::Mutex<Option<mpsc::Sender<DirectPath>>>,
+    traffic: std::sync::Mutex<Option<Traffic>>,
+}
+/// WireGuard 计数（boringtun `Tunn::stats()`），喵窝路径上报用：收发字节是这个会话累计的，握手时间是墙钟。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Traffic {
+    pub rx: u64,
+    pub tx: u64,
+    pub handshake: Option<time::OffsetDateTime>,
 }
 impl PathState {
+    fn record(&self, tunnel: &Tunn) {
+        let (since, tx, rx, _, _) = tunnel.stats();
+        let handshake = since.map(|d| {
+            let at = time::OffsetDateTime::now_utc() - d;
+            at.replace_nanosecond(0).unwrap_or(at)
+        });
+        *self.traffic.lock().unwrap() = Some(Traffic { rx: rx as u64, tx: tx as u64, handshake });
+    }
+    pub fn traffic(&self) -> Option<Traffic> {
+        *self.traffic.lock().unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, direct: Option<SocketAddr>, region: u16, traffic: Option<Traffic>) {
+        *self.recent.lock().unwrap() = Some((Instant::now(), direct, region));
+        *self.traffic.lock().unwrap() = traffic;
+    }
     pub(crate) fn subscribe(&self) -> mpsc::Receiver<DirectPath> {
         let (tx, rx) = mpsc::channel(1);
         *self.worker.lock().unwrap() = Some(tx);
@@ -1035,6 +1059,7 @@ pub(crate) async fn transfer_session(
                     flows.retain(|(_,udp),time|time.elapsed()<Duration::from_secs(if *udp{120}else{7200}));sweep=Instant::now();
                     if flows.is_empty() && peer.keepalive.unwrap_or(0)==0{return Ok(())}
                 }
+                if let Link::Mesh{status,..}=&link { status.record(tunnel); }
                 if link.retry_roaming_handshake() {
                     tunnel.format_handshake_initiation(&mut output, true)
                 } else {
