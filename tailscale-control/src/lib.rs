@@ -12,6 +12,10 @@ use tokio::{
     task::JoinHandle,
 };
 pub use x25519_dalek::{PublicKey, StaticSecret};
+/// 报给控制服务器的能力版本（tailcfg.CapabilityVersion）。121 起认设备中继的 disco 消息（120）与中继端点分配（121），
+/// 官方 tailscaled 只向能力版本 ≥121 的对端发起 / 接受设备中继。116–119 是 MagicDNS AAAA、结构化健康消息、
+/// Hostinfo.StateEncrypted / Location.Priority，都是可选的，不影响这里的控制面与数据面。
+pub const CAPABILITY_VERSION: u16 = 121;
 fn bad(text: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, text)
 }
@@ -209,7 +213,7 @@ impl Session {
         mut login: impl FnMut(&str) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut request = json!({
-            "Version": 115, "NodeKey": public("nodekey:", &keys.node), "Ephemeral": ephemeral,
+            "Version": CAPABILITY_VERSION, "NodeKey": public("nodekey:", &keys.node), "Ephemeral": ephemeral,
             "Hostinfo": {"Hostname": hostname, "OS": "android", "IPNVersion": "MeowX"}
         });
         if !auth_key.is_empty() {
@@ -266,7 +270,7 @@ impl Session {
         if region != 0 {
             host["NetInfo"] = json!({"PreferredDERP":region});
         }
-        let response=self.request("/machine/map",json!({"Version":115,"NodeKey":public("nodekey:",&keys.node),"DiscoKey":public("discokey:",&keys.disco),"Stream":true,"KeepAlive":true,"Hostinfo":host})).await?;
+        let response=self.request("/machine/map",json!({"Version":CAPABILITY_VERSION,"NodeKey":public("nodekey:",&keys.node),"DiscoKey":public("discokey:",&keys.disco),"Stream":true,"KeepAlive":true,"Hostinfo":host})).await?;
         Ok(MapStream {
             response,
             buffer: BytesMut::new(),
