@@ -47,17 +47,23 @@ pub fn status(node: &Node) -> Value {
         .map(|v| {
             let mut status = v.status.clone();
             for peer in status["peers"].as_array_mut().into_iter().flatten() {
-                if let Some((direct, region)) = peer["id"]
-                    .as_u64()
-                    .and_then(|id| v.paths.get(&id))
-                    .and_then(|p| p.recent())
-                {
+                let Some(path) = peer["id"].as_u64().and_then(|id| v.paths.get(&id)) else {
+                    continue;
+                };
+                if let Some((direct, region)) = path.recent() {
                     peer["active"] = true.into();
                     peer["online"] = true.into();
                     if let Some(addr) = direct {
                         peer["curAddr"] = addr.to_string().into();
                     } else {
                         peer["relay"] = region.to_string().into();
+                    }
+                }
+                if let Some(t) = path.traffic() {
+                    peer["rxBytes"] = t.rx.into();
+                    peer["txBytes"] = t.tx.into();
+                    if let Some(at) = t.handshake.and_then(|at| at.format(&time::format_description::well_known::Rfc3339).ok()) {
+                        peer["lastHandshake"] = at.into();
                     }
                 }
             }
@@ -1643,6 +1649,37 @@ mod route_tests {
             bank.authorize(policy, i64::MAX, mobile).unwrap();
             assert_eq!(bank.peers.contains_key(&key), retained);
         }
+    }
+
+    #[test]
+    fn status_reports_wireguard_counters() {
+        let node = Node::new(None, true, "status-test".into(), None, None, false, None, false, vec![]).unwrap();
+        let derp = Arc::new(wireguard::PathState::default());
+        let handshake = time::OffsetDateTime::from_unix_timestamp(1_795_860_000).unwrap();
+        derp.set_for_test(None, 8, Some(wireguard::Traffic { rx: 300, tx: 500, handshake: Some(handshake) }));
+        let direct = Arc::new(wireguard::PathState::default());
+        direct.set_for_test(Some("198.51.100.9:41641".parse().unwrap()), 7, None);
+        let numbered = Arc::new(wireguard::PathState::default());
+        numbered.set_for_test(None, 9, Some(wireguard::Traffic { rx: 1, tx: 2, handshake: None }));
+        let active = Arc::new(ActiveRoutes {
+            status: json!({"state":"Running","peers":[{"id":1},{"id":2},{"id":3},{"id":4}]}),
+            paths: HashMap::from([(1, derp), (2, direct), (3, numbered)]),
+            routes: Arc::new(Vec::new()),
+            exit: None,
+            accept_routes: false,
+            expires: i64::MAX,
+        });
+        STATUS.lock().unwrap().insert(node.storage_id.clone(), Arc::downgrade(&active));
+        let v = status(&node);
+        let peers = v["peers"].as_array().unwrap();
+        assert_eq!(peers[0]["relay"], "8");
+        assert_eq!((peers[0]["rxBytes"].as_u64(), peers[0]["txBytes"].as_u64()), (Some(300), Some(500)));
+        assert_eq!(peers[0]["lastHandshake"], "2026-11-28T10:00:00Z");
+        assert_eq!(peers[1]["curAddr"], "198.51.100.9:41641");
+        assert!(peers[1]["relay"].is_null() && peers[1]["rxBytes"].is_null());
+        // 没握手过的不报 lastHandshake
+        assert!(peers[2]["lastHandshake"].is_null());
+        assert!(peers[3]["active"].is_null() && peers[3]["rxBytes"].is_null());
     }
 
     #[test]
