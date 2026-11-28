@@ -634,8 +634,14 @@ impl RelayPath {
 
 /// 和设备中继握手（Bind → Challenge → Answer），再经它 ping 通对端，成功返回这条路径。
 /// [server] 封给中继的 disco 公钥（分配应答里的 ServerDisco，不是中继设备节点的 disco 公钥），[peer] 封给对端。
-/// 每秒重发一次 Bind（UDP 会丢）；收到挑战后回答并开始 ping 对端（最多 10 次）；对端经中继 ping 过来就回 pong。
-/// 握手期限取中继给的绑定期限，最多 30 秒。
+/// 没收到挑战时按 [bind_retry_after] 先快后慢重发 Bind（UDP 会丢；官方只发一次）；收到挑战后回答并开始每秒 ping
+/// 对端（最多 10 次）；对端经中继 ping 过来就回 pong。握手期限取中继给的绑定期限，最多 30 秒。
+/// 第 [n] 次（从 0 数）重发 Bind 之前等多久：1、2、4、8 秒，之后一直 8 秒。丢一个包很快补上，
+/// 中继不通时 30 秒的握手期里每个地址只发 6 个（0、1、3、7、15、23 秒）
+fn bind_retry_after(n: u32) -> Duration {
+    Duration::from_secs(1 << n.min(3))
+}
+
 pub(crate) async fn bind_relay(
     net: &impl Network,
     underlay: Option<&crate::tailscale::Underlay>,
@@ -672,18 +678,26 @@ pub(crate) async fn bind_relay(
     let mut chosen: Option<(usize, Vec<u8>)> = None;
     let mut pings = 0;
     let mut bufs = vec![vec![0u8; 2048]; sockets.len()];
-    let mut resend = tokio::time::interval(Duration::from_secs(1));
+    // 第一次 Bind 马上发
+    let mut next = tokio::time::Instant::now();
+    let mut binds = 0;
     loop {
         tokio::select! {
             _ = tokio::time::sleep_until(deadline) => return Err(invalid("peer relay handshake timed out")),
-            _ = resend.tick() => match &chosen {
-                None => for s in &sockets { let _ = s.send(&bind).await; },
-                Some((i, answer)) if pings < 10 => {
-                    let _ = sockets[*i].send(answer).await;
-                    let _ = sockets[*i].send(&relayed(&peer.ping()?)).await;
-                    pings += 1;
+            _ = tokio::time::sleep_until(next) => match &chosen {
+                None => {
+                    for s in &sockets { let _ = s.send(&bind).await; }
+                    next = tokio::time::Instant::now() + bind_retry_after(binds);
+                    binds += 1;
                 }
-                Some(_) => {}
+                Some((i, answer)) => {
+                    if pings < 10 {
+                        let _ = sockets[*i].send(answer).await;
+                        let _ = sockets[*i].send(&relayed(&peer.ping()?)).await;
+                        pings += 1;
+                    }
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                }
             },
             (r, i) = futures_util::FutureExt::map(
                 futures_util::future::select_all(sockets.iter().zip(bufs.iter_mut()).map(|(s, b)| Box::pin(async move { s.recv(b).await }))),
@@ -701,6 +715,7 @@ pub(crate) async fn bind_relay(
                     let _ = sockets[i].send(&relayed(&peer.ping()?)).await;
                     pings = 1;
                     chosen = Some((i, answer));
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
                 } else if chosen.as_ref().is_some_and(|(c, _)| *c == i) {
                     match peer.receive(body, sockets[i].peer) {
                         Received::Reply(pong) => {
@@ -1525,6 +1540,22 @@ mod peer_relay_tests {
         drop(pb);
         let forwarded = relay.await.unwrap();
         assert!(forwarded[0] >= 2 && forwarded[1] >= 2, "{forwarded:?}");
+    }
+
+    #[test]
+    fn bind_retries_back_off_to_eight_seconds() {
+        let waits: Vec<_> = (0..6).map(|n| bind_retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 8, 8]);
+        // 中继一直不回挑战：30 秒握手期里每个地址在 0、1、3、7、15、23 秒各发一次
+        let mut at = 0;
+        let times: Vec<u64> = std::iter::once(0)
+            .chain((0..).map(|n| {
+                at += bind_retry_after(n).as_secs();
+                at
+            }))
+            .take_while(|t| *t < 30)
+            .collect();
+        assert_eq!(times, [0, 1, 3, 7, 15, 23]);
     }
 
     #[tokio::test]
