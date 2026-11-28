@@ -31,6 +31,8 @@ use tokio::{
 struct ActiveRoutes {
     status: Value,
     paths: HashMap<u64, Arc<wireguard::PathState>>,
+    /// DERP 区域编号 → 区域代码（DERPMap 的 RegionCode，形如 meowx-7 / meowx-7-alt），状态里的 relay 报区域代码
+    region_codes: HashMap<u16, String>,
     routes: Arc<Vec<Route>>,
     exit: Option<String>,
     accept_routes: bool,
@@ -56,7 +58,7 @@ pub fn status(node: &Node) -> Value {
                     if let Some(addr) = direct {
                         peer["curAddr"] = addr.to_string().into();
                     } else {
-                        peer["relay"] = region.to_string().into();
+                        peer["relay"] = region_code(&v.region_codes, region).into();
                     }
                 }
                 if let Some(t) = path.traffic() {
@@ -70,6 +72,21 @@ pub fn status(node: &Node) -> Value {
             status
         })
         .unwrap_or_else(|| serde_json::json!({"state":"NotStarted"}))
+}
+/// 区域代码；DERPMap 里这一区没有 RegionCode（旧控制服务器）时退回区域编号
+fn region_code(codes: &HashMap<u16, String>, region: u16) -> String {
+    codes.get(&region).cloned().unwrap_or_else(|| region.to_string())
+}
+fn region_codes(regions: &Value) -> HashMap<u16, String> {
+    regions
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, r)| {
+            let code = r["RegionCode"].as_str().filter(|c| !c.is_empty())?;
+            Some((id.parse().ok()?, code.to_owned()))
+        })
+        .collect()
 }
 fn summarize(peer: &Value) -> Value {
     let dns = peer["Name"].as_str().unwrap_or("").trim_end_matches('.');
@@ -1224,6 +1241,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         status: serde_json::json!({"state":"Running","self":summarize(own),"peers":peers}),
         routes: mesh.routes.clone(),
         paths: mesh.paths.values().cloned().collect(),
+        region_codes: region_codes(mesh.regions),
         exit: node.exit.clone(),
         accept_routes: node.accept_routes,
         expires: until,
@@ -1479,6 +1497,7 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
                                 status: serde_json::json!({"state":"NeedsLogin","authURL":url}),
                                 routes: Arc::new(Vec::new()),
                                 paths: HashMap::new(),
+                                region_codes: HashMap::new(),
                                 exit: None,
                                 accept_routes: false,
                                 expires: 0,
@@ -1652,8 +1671,9 @@ mod route_tests {
     }
 
     #[test]
-    fn status_reports_wireguard_counters() {
+    fn status_reports_region_codes_and_wireguard_counters() {
         let node = Node::new(None, true, "status-test".into(), None, None, false, None, false, vec![]).unwrap();
+        let regions = json!({"7":{"RegionCode":"meowx-7","Nodes":[]},"8":{"RegionCode":"meowx-7-alt"},"9":{}});
         let derp = Arc::new(wireguard::PathState::default());
         let handshake = time::OffsetDateTime::from_unix_timestamp(1_795_860_000).unwrap();
         derp.set_for_test(None, 8, Some(wireguard::Traffic { rx: 300, tx: 500, handshake: Some(handshake) }));
@@ -1664,6 +1684,7 @@ mod route_tests {
         let active = Arc::new(ActiveRoutes {
             status: json!({"state":"Running","peers":[{"id":1},{"id":2},{"id":3},{"id":4}]}),
             paths: HashMap::from([(1, derp), (2, direct), (3, numbered)]),
+            region_codes: region_codes(&regions),
             routes: Arc::new(Vec::new()),
             exit: None,
             accept_routes: false,
@@ -1672,12 +1693,13 @@ mod route_tests {
         STATUS.lock().unwrap().insert(node.storage_id.clone(), Arc::downgrade(&active));
         let v = status(&node);
         let peers = v["peers"].as_array().unwrap();
-        assert_eq!(peers[0]["relay"], "8");
+        assert_eq!(peers[0]["relay"], "meowx-7-alt");
         assert_eq!((peers[0]["rxBytes"].as_u64(), peers[0]["txBytes"].as_u64()), (Some(300), Some(500)));
         assert_eq!(peers[0]["lastHandshake"], "2026-11-28T10:00:00Z");
         assert_eq!(peers[1]["curAddr"], "198.51.100.9:41641");
         assert!(peers[1]["relay"].is_null() && peers[1]["rxBytes"].is_null());
-        // 没握手过的不报 lastHandshake
+        // 控制服务器没给区域代码时退回编号；没握手过的不报 lastHandshake
+        assert_eq!(peers[2]["relay"], "9");
         assert!(peers[2]["lastHandshake"].is_null());
         assert!(peers[3]["active"].is_null() && peers[3]["rxBytes"].is_null());
     }
