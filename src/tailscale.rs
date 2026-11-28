@@ -2188,6 +2188,42 @@ mod route_tests {
         drop(receiver);
         assert!(relay.send((key, vec![])).await.is_err());
     }
+    /// 本机真 Headscale 联调（能力版本 121）：两台设备用预授权 key 入网、拉网络映射；互相看得见、对端的能力版本够、
+    /// 按 tailscale.com/cap/relay 授权互为中继（Headscale 给使用方生成 relay-target）。
+    /// MEOWX_HEADSCALE_URL=http://127.0.0.1:端口 MEOWX_HEADSCALE_KEYS=key1,key2
+    #[tokio::test]
+    #[ignore = "needs a local Headscale (MEOWX_HEADSCALE_URL, MEOWX_HEADSCALE_KEYS)"]
+    async fn registers_and_maps_against_a_real_headscale() {
+        let url = std::env::var("MEOWX_HEADSCALE_URL").expect("MEOWX_HEADSCALE_URL");
+        let keys = std::env::var("MEOWX_HEADSCALE_KEYS").expect("MEOWX_HEADSCALE_KEYS");
+        let keys: Vec<&str> = keys.split(',').map(str::trim).collect();
+        let join = |key: &str, name: &str| {
+            let node = Node::new(Some(key.to_owned()), true, format!("hs-{name}"), Some(url.clone()), Some(name.to_owned()), false, None, false, vec![]).unwrap();
+            async move {
+                let mut session = timeout(Duration::from_secs(10), node.open(&crate::ingress::SystemNet)).await.unwrap().unwrap();
+                session
+                    .register_with_login(&node.identity, &node.hostname, &node.auth, node.ephemeral, |u| Err(invalid(format!("unexpected login page {u}").leak())))
+                    .await
+                    .unwrap();
+                let map = fetch_map(&node, &mut session).await.unwrap();
+                (node, session, map)
+            }
+        };
+        let (a, mut session_a, first) = join(keys[0], "relay-a").await;
+        assert!(authorized(&a, &first.1, true).is_ok());
+        assert_eq!(first.2, 900);
+        let (b, _session_b, _) = join(keys[1], "relay-b").await;
+        let (_, map, _, _) = fetch_map(&a, &mut session_a).await.unwrap();
+        let peer = map["Peers"].as_array().unwrap().iter().find(|p| p["Name"].as_str().is_some_and(|n| n.starts_with("relay-b"))).unwrap_or_else(|| panic!("{map}"));
+        eprintln!("peer Cap = {} filter = {}", peer["Cap"], map["PacketFilter"]);
+        let b_key = PublicKey::from(&b.identity.node).to_bytes();
+        let relays = PeerRelays::from_map(&map);
+        assert!(relays.capable.contains_key(&b_key), "peer Cap {}", peer["Cap"]);
+        assert_eq!(relays.servers.iter().map(|s| s.node).collect::<Vec<_>>(), [b_key], "{}", map["PacketFilter"]);
+        assert_eq!(relays.names.get(&b_key).map(String::as_str), Some("relay-b"));
+        assert_eq!(region_codes(&map["DERPMap"]["Regions"]).get(&900).map(String::as_str), Some("meowx-900"));
+    }
+
     #[tokio::test]
     #[ignore = "connects to the official Tailscale control plane"]
     async fn official_control_offers_interactive_login() {
