@@ -572,6 +572,213 @@ impl std::ops::Deref for PeerSocket {
     type Target = UdpSocket;
     fn deref(&self) -> &Self::Target { &self.udp }
 }
+/// 连着一个对端地址（直连的对端，或设备中继）的 UDP 套接字；喵窝经代理拨号时走代理的 UDP
+async fn peer_socket(
+    net: &impl Network,
+    underlay: Option<&crate::tailscale::Underlay>,
+    addr: SocketAddr,
+) -> io::Result<Arc<PeerSocket>> {
+    if let Some(via) = underlay {
+        let (cfg,target) = via.selected()?;
+        if !matches!(target, Target::Direct) {
+            let outer = crate::udp::packet_socket(&cfg,target,addr,net).await?;
+            let (raw,_,bridge) = crate::quic_path::bridge(outer).await?;
+            return Ok(Arc::new(PeerSocket {udp:UdpSocket::from_std(raw)?,peer:addr,_bridge:Some(bridge)}));
+        }
+    }
+    let raw = unbound(addr.ip())?;
+    net.protect_to(crate::socket::handle(&raw), addr.ip())?;
+    let udp = UdpSocket::from_std(raw)?;
+    udp.connect(addr).await?;
+    Ok(Arc::new(PeerSocket{udp,peer:addr,_bridge:None}))
+}
+
+/// 经设备中继（官方 tailscaled 的 peer relay）到对端的路径：连着中继一个地址的 UDP 套接字 + 中继给这对客户端的 VNI。
+/// 发往中继的包都带 Geneve 头；对端经中继发来的 disco ping 在这里回 pong，自己每 [RELAY_PING] ping 一次对端，
+/// 收到 pong 或经它认证过的 WireGuard 包就算还通。
+pub(crate) struct RelayPath {
+    socket: Arc<PeerSocket>,
+    vni: u32,
+    disco: meow_ts_control::disco::Disco,
+    last_ping: Option<Instant>,
+    alive: Instant,
+    /// 中继设备的名字（本机认出来的，见 tailscale::PeerRelays::relay_name）
+    via: Option<String>,
+    /// 最近一次经中继 ping 对端的往返时间
+    rtt: Option<Duration>,
+    buf: Vec<u8>,
+}
+/// 设备中继最近一次确认还通的那一刻与这条路的样子（状态里的 peerRelay / peerRelayVia / peerRelayLatencyMs）
+#[derive(Clone, Debug, PartialEq)]
+pub struct RelaySeen {
+    pub at: Instant,
+    pub addr: SocketAddr,
+    pub vni: u32,
+    pub via: Option<String>,
+    pub rtt: Option<Duration>,
+}
+/// 经设备中继的路闲下来以后，最后一次确认之后多久内照报经设备中继（同官方 PeerRelay 报当前最佳路径，
+/// 不因过了几秒的可信期就改报中继服务器）
+const RELAY_STICKY: Duration = Duration::from_secs(300);
+/// 多久没确认过就不往中继发、退回 DERP（官方信任 6.5 秒、3 秒一次心跳，这里放宽一点）
+const RELAY_TRUST: Duration = Duration::from_secs(10);
+const RELAY_PING: Duration = Duration::from_secs(3);
+/// 多久没确认过就丢掉这条路径（套接字一起关），等喵窝下一轮重新申请
+const RELAY_DROP: Duration = Duration::from_secs(60);
+impl RelayPath {
+    fn frame(&self, protocol: u16, payload: &[u8]) -> Vec<u8> {
+        let head = meow_ts_control::disco::Geneve { control: false, protocol, vni: self.vni };
+        let mut out = Vec::with_capacity(meow_ts_control::disco::GENEVE_LEN + payload.len());
+        out.extend(head.encode());
+        out.extend_from_slice(payload);
+        out
+    }
+    fn trusted(&self) -> bool {
+        self.alive.elapsed() < RELAY_TRUST
+    }
+    async fn ping(&mut self) -> io::Result<()> {
+        let ping = self.disco.ping()?;
+        self.last_ping = Some(Instant::now());
+        self.socket.send(&self.frame(meow_ts_control::disco::GENEVE_DISCO, &ping)).await?;
+        Ok(())
+    }
+    /// 中继地址与 VNI（状态里的 peerRelay 写成官方的 `ip:port:vni:N`）
+    pub(crate) fn label(&self) -> (SocketAddr, u32) {
+        (self.socket.peer, self.vni)
+    }
+    fn seen(&self) -> RelaySeen {
+        RelaySeen { at: self.alive, addr: self.socket.peer, vni: self.vni, via: self.via.clone(), rtt: self.rtt }
+    }
+}
+
+/// 和设备中继握手（Bind → Challenge → Answer），再经它 ping 通对端，成功返回这条路径。
+/// [server] 封给中继的 disco 公钥（分配应答里的 ServerDisco，不是中继设备节点的 disco 公钥），[peer] 封给对端。
+/// 没收到挑战时按 [bind_retry_after] 先快后慢重发 Bind（UDP 会丢；官方只发一次）；收到挑战后回答并开始每秒 ping
+/// 对端（最多 10 次）；对端经中继 ping 过来就回 pong。握手期限取中继给的绑定期限，最多 30 秒。
+/// 第 [n] 次（从 0 数）重发 Bind 之前等多久：1、2、4、8 秒，之后一直 8 秒。丢一个包很快补上，
+/// 中继不通时 30 秒的握手期里每个地址只发 6 个（0、1、3、7、15、23 秒）
+fn bind_retry_after(n: u32) -> Duration {
+    Duration::from_secs(1 << n.min(3))
+}
+
+pub(crate) async fn bind_relay(
+    net: &impl Network,
+    underlay: Option<&crate::tailscale::Underlay>,
+    server: meow_ts_control::disco::Disco,
+    mut peer: meow_ts_control::disco::Disco,
+    endpoint: &meow_ts_control::disco::RelayEndpoint,
+    generation: u32,
+    via: Option<String>,
+) -> io::Result<RelayPath> {
+    use meow_ts_control::disco::{BindCommon, Geneve, Message, Received, GENEVE_DISCO, GENEVE_LEN};
+    let vni = endpoint.vni;
+    let mut sockets = Vec::new();
+    for addr in endpoint.addrs.iter().filter(|a| a.port() != 0 && !a.ip().is_unspecified() && !a.ip().is_multicast()).take(4) {
+        if let Ok(s) = peer_socket(net, underlay, *addr).await {
+            sockets.push(s);
+        }
+    }
+    if sockets.is_empty() {
+        return Err(invalid("no usable peer relay address"));
+    }
+    let control = |m: &Message| -> io::Result<Vec<u8>> {
+        let mut out = Geneve { control: true, protocol: GENEVE_DISCO, vni }.encode().to_vec();
+        out.extend(server.seal_message(m)?);
+        Ok(out)
+    };
+    let relayed = |b: &[u8]| {
+        let mut out = Geneve { control: false, protocol: GENEVE_DISCO, vni }.encode().to_vec();
+        out.extend_from_slice(b);
+        out
+    };
+    let common = BindCommon { vni, generation, remote: *peer.peer().as_bytes(), challenge: [0; 32] };
+    let bind = control(&Message::Bind(common))?;
+    let lifetime = if endpoint.bind_lifetime.is_zero() { Duration::from_secs(30) } else { endpoint.bind_lifetime };
+    let deadline = tokio::time::Instant::now() + lifetime.min(Duration::from_secs(30));
+    let mut chosen: Option<(usize, Vec<u8>)> = None;
+    let mut pings = 0;
+    let mut bufs = vec![vec![0u8; 2048]; sockets.len()];
+    // 第一次 Bind 马上发
+    let mut next = tokio::time::Instant::now();
+    let mut binds = 0;
+    // 最近一次 ping 对端的时刻（只认最近这次的 pong），算经中继的往返时间
+    let mut pinged = Instant::now();
+    loop {
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Err(invalid("peer relay handshake timed out")),
+            _ = tokio::time::sleep_until(next) => match &chosen {
+                None => {
+                    for s in &sockets { let _ = s.send(&bind).await; }
+                    next = tokio::time::Instant::now() + bind_retry_after(binds);
+                    binds += 1;
+                }
+                Some((i, answer)) => {
+                    if pings < 10 {
+                        let _ = sockets[*i].send(answer).await;
+                        let _ = sockets[*i].send(&relayed(&peer.ping()?)).await;
+                        pinged = Instant::now();
+                        pings += 1;
+                    }
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                }
+            },
+            (r, i) = futures_util::FutureExt::map(
+                futures_util::future::select_all(sockets.iter().zip(bufs.iter_mut()).map(|(s, b)| Box::pin(async move { s.recv(b).await }))),
+                |(r, i, _rest)| (r, i),
+            ) => {
+                let Ok(n) = r else { continue };
+                let b = &bufs[i][..n];
+                let Some(head) = Geneve::decode(b).filter(|h| h.vni == vni && h.protocol == GENEVE_DISCO) else { continue };
+                let body = &b[GENEVE_LEN..];
+                if head.control {
+                    let Some(Message::Challenge(c)) = server.open(body) else { continue };
+                    if chosen.is_some() || c.vni != vni || c.generation != generation || c.remote != common.remote { continue; }
+                    let answer = control(&Message::Answer(BindCommon { challenge: c.challenge, ..common }))?;
+                    let _ = sockets[i].send(&answer).await;
+                    let _ = sockets[i].send(&relayed(&peer.ping()?)).await;
+                    pinged = Instant::now();
+                    pings = 1;
+                    chosen = Some((i, answer));
+                    next = tokio::time::Instant::now() + Duration::from_secs(1);
+                } else if chosen.as_ref().is_some_and(|(c, _)| *c == i) {
+                    match peer.receive(body, sockets[i].peer) {
+                        Received::Reply(pong) => {
+                            // 对端已经经中继 ping 过来：回 pong，并马上 ping 它一次（同官方），不用等下一秒
+                            let _ = sockets[i].send(&relayed(&pong)).await;
+                            if pings < 10 {
+                                let _ = sockets[i].send(&relayed(&peer.ping()?)).await;
+                                pinged = Instant::now();
+                                pings += 1;
+                            }
+                        }
+                        Received::Confirmed(_) => {
+                            return Ok(RelayPath {
+                                socket: sockets.swap_remove(i),
+                                vni,
+                                disco: peer,
+                                last_ping: Some(Instant::now()),
+                                alive: Instant::now(),
+                                via,
+                                rtt: Some(pinged.elapsed()),
+                                buf: vec![0; 65536 + GENEVE_LEN],
+                            });
+                        }
+                        Received::Ignore => {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 收到的一个 WireGuard 包是从哪条路来的
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Via {
+    Derp,
+    Direct,
+    Relay,
+}
+
 pub(crate) struct DirectPath {
     discovery: Option<meow_ts_control::disco::Disco>,
     last_ping: Option<Instant>,
@@ -618,20 +825,7 @@ impl DirectPath {
         addr: SocketAddr,
         discovery: Option<meow_ts_control::disco::Disco>,
     ) -> io::Result<Self> {
-        if let Some(via) = underlay {
-            let (cfg,target) = via.selected()?;
-            if !matches!(target, Target::Direct) {
-                let outer = crate::udp::packet_socket(&cfg,target,addr,net).await?;
-                let (raw,_,bridge) = crate::quic_path::bridge(outer).await?;
-                let socket = PeerSocket {udp:UdpSocket::from_std(raw)?,peer:addr,_bridge:Some(bridge)};
-                return Ok(Self::from_socket(Arc::new(socket),discovery));
-            }
-        }
-        let raw = unbound(addr.ip())?;
-        net.protect_to(crate::socket::handle(&raw), addr.ip())?;
-        let udp = UdpSocket::from_std(raw)?;
-        udp.connect(addr).await?;
-        Ok(Self::from_socket(Arc::new(PeerSocket{udp,peer:addr,_bridge:None}),discovery))
+        Ok(Self::from_socket(peer_socket(net, underlay, addr).await?, discovery))
     }
     pub(crate) fn on_same_socket(&self, discovery: meow_ts_control::disco::Disco) -> Self {
         let mut next = Self::from_socket(self.socket.clone(), Some(discovery));
@@ -655,10 +849,87 @@ impl DirectPath {
 }
 #[derive(Default)]
 pub(crate) struct PathState {
-    recent: std::sync::Mutex<Option<(Instant, Option<SocketAddr>, u16)>>,
+    /// 最近一个认证过的包：时刻、直连地址（直连来的）、DERP 区域、设备中继（经中继来的：中继地址与 VNI）
+    recent: std::sync::Mutex<Option<(Instant, Option<SocketAddr>, u16, Option<(SocketAddr, u32)>)>>,
     worker: std::sync::Mutex<Option<mpsc::Sender<DirectPath>>>,
+    relay_worker: std::sync::Mutex<Option<mpsc::Sender<RelayPath>>>,
+    /// 设备中继最近一次确认还通（对端回 pong，或经它来了认证过的包）
+    relay_seen: std::sync::Mutex<Option<RelaySeen>>,
+    traffic: std::sync::Mutex<Option<Traffic>>,
+}
+/// WireGuard 计数（boringtun `Tunn::stats()`），喵窝路径上报用：收发字节是这个会话累计的，握手时间是墙钟。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Traffic {
+    pub rx: u64,
+    pub tx: u64,
+    pub handshake: Option<time::OffsetDateTime>,
 }
 impl PathState {
+    fn record(&self, tunnel: &Tunn) {
+        let (since, tx, rx, _, _) = tunnel.stats();
+        let handshake = since.map(|d| {
+            let at = time::OffsetDateTime::now_utc() - d;
+            at.replace_nanosecond(0).unwrap_or(at)
+        });
+        *self.traffic.lock().unwrap() = Some(Traffic { rx: rx as u64, tx: tx as u64, handshake });
+    }
+    pub fn traffic(&self) -> Option<Traffic> {
+        *self.traffic.lock().unwrap()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_for_test(&self, direct: Option<SocketAddr>, region: u16, relay: Option<(SocketAddr, u32)>, traffic: Option<Traffic>) {
+        *self.recent.lock().unwrap() = Some((Instant::now(), direct, region, relay));
+        *self.traffic.lock().unwrap() = traffic;
+    }
+    pub(crate) fn subscribe_relay(&self) -> mpsc::Receiver<RelayPath> {
+        let (tx, rx) = mpsc::channel(1);
+        *self.relay_worker.lock().unwrap() = Some(tx);
+        rx
+    }
+    /// 把握手成功的设备中继路径交给正在跑的传输任务（没有在跑的就丢掉）
+    pub(crate) fn install_relay(&self, path: RelayPath) -> bool {
+        let seen = path.seen();
+        let installed = self.relay_worker.lock().unwrap().as_ref().is_some_and(|tx| tx.try_send(path).is_ok());
+        if installed {
+            *self.relay_seen.lock().unwrap() = Some(seen);
+        }
+        installed
+    }
+    fn relay_confirmed(&self, path: &RelayPath) {
+        *self.relay_seen.lock().unwrap() = Some(path.seen());
+    }
+    #[cfg(test)]
+    pub(crate) fn set_relay_for_test(&self, seen: Option<RelaySeen>) {
+        *self.relay_seen.lock().unwrap() = seen;
+    }
+    /// 设备中继这会儿还能用（不用再申请）
+    pub(crate) fn relay_alive(&self) -> bool {
+        self.relay_seen.lock().unwrap().as_ref().is_some_and(|r| r.at.elapsed() < RELAY_TRUST)
+    }
+    /// 这会儿到对端的路是不是经设备中继（状态里的 peerRelay）：最后一次确认在 [RELAY_STICKY] 内，而且之后没有在中继
+    /// 不可信时改从别的路收到过包（中继不通、流量回落到 DERP 时就不算了）。闲着没流量时照报，同官方 PeerRelay。
+    /// 直连优先由调用方判断。
+    pub fn peer_relay(&self) -> Option<RelaySeen> {
+        let seen = self.relay_seen.lock().unwrap().clone()?;
+        if seen.at.elapsed() >= RELAY_STICKY {
+            return None;
+        }
+        let fell_back = self
+            .recent
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_some_and(|(t, _, _, relay)| relay.is_none() && *t > seen.at + RELAY_TRUST);
+        (!fell_back).then_some(seen)
+    }
+    /// 最近 [within] 内有认证过的包、并且是直连来的
+    pub(crate) fn direct_within(&self, within: Duration) -> bool {
+        self.recent.lock().unwrap().as_ref().is_some_and(|(t, addr, _, _)| addr.is_some() && t.elapsed() < within)
+    }
+    /// 最近 [within] 内有认证过的包（不管哪条路）
+    pub(crate) fn active_within(&self, within: Duration) -> bool {
+        self.recent.lock().unwrap().as_ref().is_some_and(|(t, ..)| t.elapsed() < within)
+    }
     pub(crate) fn subscribe(&self) -> mpsc::Receiver<DirectPath> {
         let (tx, rx) = mpsc::channel(1);
         *self.worker.lock().unwrap() = Some(tx);
@@ -675,8 +946,8 @@ impl PathState {
             .lock()
             .unwrap()
             .as_ref()
-            .filter(|(t, _, _)| t.elapsed() < Duration::from_secs(60))
-            .map(|(_, addr, region)| (*addr, *region))
+            .filter(|(t, ..)| t.elapsed() < Duration::from_secs(60))
+            .map(|(_, addr, region, _)| (*addr, *region))
     }
 }
 pub(crate) enum Link {
@@ -691,13 +962,15 @@ pub(crate) enum Link {
         previous: Option<(Arc<PeerSocket>, Instant)>,
         status: Arc<PathState>,
         region: u16,
+        relay: Option<RelayPath>,
+        relay_handover: mpsc::Receiver<RelayPath>,
     },
 }
 impl Link {
-    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+    async fn recv(&mut self, buf: &mut [u8]) -> io::Result<(usize, Via)> {
         match self {
-            Self::Udp(s, _) => Ok((s.recv(buf).await?, false)),
-            Self::Routed(s, _) => Ok((s.recv(buf).await?, false)),
+            Self::Udp(s, _) => Ok((s.recv(buf).await?, Via::Derp)),
+            Self::Routed(s, _) => Ok((s.recv(buf).await?, Via::Derp)),
             Self::Mesh {
                 from_relay,
                 handover,
@@ -705,6 +978,9 @@ impl Link {
                 direct,
                 to_relay,
                 key,
+                relay,
+                relay_handover,
+                status,
                 ..
             } => {
                 let read_udp = async {
@@ -713,12 +989,54 @@ impl Link {
                         None => std::future::pending().await,
                     }
                 };
+                let read_relay = async {
+                    match relay.as_mut() {
+                        Some(RelayPath { socket, buf, .. }) => socket.recv(buf).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 let packet = tokio::select! {
                     Some(path) = handover.recv() => {
                         if let Some(old) = direct.replace(path) {
                             *previous = Some((old.socket, Instant::now()));
                         }
-                        return Ok((0, false));
+                        return Ok((0, Via::Derp));
+                    }
+                    Some(path) = relay_handover.recv() => {
+                        *relay = Some(path);
+                        return Ok((0, Via::Derp));
+                    }
+                    r = read_relay => {
+                        use meow_ts_control::disco::{Geneve, Received, GENEVE_DISCO, GENEVE_LEN, GENEVE_WIREGUARD};
+                        let Some(path) = relay.as_mut() else { return Ok((0, Via::Derp)) };
+                        let Ok(n) = r else {
+                            // 中继不在了（端口不可达）：丢掉这条路径，退回 DERP
+                            *relay = None;
+                            return Ok((0, Via::Derp));
+                        };
+                        let Some(head) = Geneve::decode(&path.buf[..n]).filter(|h| h.vni == path.vni && !h.control) else {
+                            return Ok((0, Via::Derp));
+                        };
+                        let body = GENEVE_LEN..n;
+                        match head.protocol {
+                            GENEVE_WIREGUARD if body.len() <= buf.len() => {
+                                buf[..body.len()].copy_from_slice(&path.buf[body.clone()]);
+                                return Ok((body.len(), Via::Relay));
+                            }
+                            GENEVE_DISCO => match path.disco.receive(&path.buf[body], path.socket.peer) {
+                                Received::Reply(pong) => {
+                                    let _ = path.socket.send(&path.frame(GENEVE_DISCO, &pong)).await;
+                                }
+                                Received::Confirmed(_) => {
+                                    path.alive = Instant::now();
+                                    path.rtt = path.last_ping.map(|t| t.elapsed());
+                                    status.relay_confirmed(path);
+                                }
+                                Received::Ignore => {}
+                            },
+                            _ => {}
+                        }
+                        return Ok((0, Via::Derp));
                     }
                     r=read_udp=>match r {
                         Ok(n)=>{
@@ -741,11 +1059,11 @@ impl Link {
                                         }
                                     }
                                 }
-                                return Ok((0,false));
+                                return Ok((0,Via::Derp));
                             }
-                            return Ok((n,true));
+                            return Ok((n,Via::Direct));
                         },
-                        Err(_)=>{*direct=None;return Ok((0,false));}
+                        Err(_)=>{*direct=None;return Ok((0,Via::Derp));}
                     },
                     p=from_relay.recv()=>p.ok_or(invalid("mesh connection closed"))?,
                 };
@@ -753,15 +1071,17 @@ impl Link {
                     return Err(invalid("oversized WireGuard datagram"));
                 }
                 buf[..packet.len()].copy_from_slice(&packet);
-                Ok((packet.len(), false))
+                Ok((packet.len(), Via::Derp))
             }
         }
     }
-    fn authenticated(&mut self, received_direct: bool) {
+    fn authenticated(&mut self, via: Via) {
+        let received_direct = via == Via::Direct;
         if let Self::Mesh {
             status,
             region,
             direct,
+            relay,
             ..
         } = self
         {
@@ -770,7 +1090,15 @@ impl Link {
             } else {
                 None
             };
-            *status.recent.lock().unwrap() = Some((Instant::now(), addr, *region));
+            let relayed = match relay.as_mut() {
+                Some(path) if via == Via::Relay => {
+                    path.alive = Instant::now();
+                    status.relay_confirmed(path);
+                    Some(path.label())
+                }
+                _ => None,
+            };
+            *status.recent.lock().unwrap() = Some((Instant::now(), addr, *region, relayed));
         }
         if let Self::Mesh {
             direct: Some(path), ..
@@ -807,10 +1135,19 @@ impl Link {
         true
     }
     async fn retry_probe(&mut self) -> io::Result<()> {
+        if let Self::Mesh { relay: slot @ Some(_), .. } = self {
+            let path = slot.as_mut().unwrap();
+            if path.alive.elapsed() >= RELAY_DROP {
+                *slot = None;
+            } else if path.last_ping.is_none_or(|t| t.elapsed() >= RELAY_PING) {
+                let _ = path.ping().await;
+            }
+        }
         if let Self::Mesh {
             direct: Some(path),
             to_relay,
             key,
+            relay,
             ..
         } = self
         {
@@ -831,7 +1168,11 @@ impl Link {
                 .is_some_and(|(t, _)| t.elapsed() >= Duration::from_millis(350))
             {
                 if let Some((_, data)) = path.probe.take() {
-                    to_relay.send((*key, data)).await?;
+                    // 直连没回音的握手改走设备中继（通着的话），否则走 DERP
+                    match relay.as_ref().filter(|r| r.trusted()) {
+                        Some(r) if r.socket.send(&r.frame(meow_ts_control::disco::GENEVE_WIREGUARD, &data)).await.is_ok() => {}
+                        _ => to_relay.send((*key, data)).await?,
+                    }
                 }
             }
         }
@@ -849,6 +1190,7 @@ impl Link {
                 key,
                 direct,
                 previous,
+                relay,
                 ..
             } => {
                 if let Some(path) = direct {
@@ -864,6 +1206,12 @@ impl Link {
                             path.first_handshake.get_or_insert_with(Instant::now);
                             path.probe = Some((Instant::now(), data.to_vec()));
                         }
+                        return Ok(());
+                    }
+                }
+                // 直连 > 设备中继 > DERP
+                if let Some(r) = relay.as_ref().filter(|r| r.trusted() && data.len() <= 1280 + 32) {
+                    if r.socket.send(&r.frame(meow_ts_control::disco::GENEVE_WIREGUARD, data)).await.is_ok() {
                         return Ok(());
                     }
                 }
@@ -1013,11 +1361,11 @@ pub(crate) async fn transfer_session(
                 }
             }
             count=link.recv(&mut input)=>{
-                let (n,direct)=count?;if n<4{continue}input[1..4].fill(0);
+                let (n,via)=count?;if n<4{continue}input[1..4].fill(0);
                 let result=tunnel.decapsulate(source,&input[..n],&mut output);
                 if matches!(&result,TunnResult::WriteToTunnelV4(..)|TunnResult::WriteToTunnelV6(..)) || (input[0]==2 && matches!(&result,TunnResult::WriteToNetwork(_))){
-                    link.authenticated(direct);
-                    if direct {
+                    link.authenticated(via);
+                    if via == Via::Direct {
                         if let Link::Mesh{direct:Some(path), previous,..}=&mut link {
                             *last_direct=Some((path.socket.clone(),Instant::now()));
                             *previous=None;
@@ -1035,6 +1383,7 @@ pub(crate) async fn transfer_session(
                     flows.retain(|(_,udp),time|time.elapsed()<Duration::from_secs(if *udp{120}else{7200}));sweep=Instant::now();
                     if flows.is_empty() && peer.keepalive.unwrap_or(0)==0{return Ok(())}
                 }
+                if let Link::Mesh{status,..}=&link { status.record(tunnel); }
                 if link.retry_roaming_handshake() {
                     tunnel.format_handshake_initiation(&mut output, true)
                 } else {
@@ -1088,6 +1437,332 @@ pub(crate) async fn transfer_session(
             }
             result = tunnel.decapsulate(None, &[], &mut output);
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_relay_tests {
+    use super::*;
+    use meow_ts_control::{
+        disco::{BindCommon, Disco, Geneve, Message, RelayEndpoint, GENEVE_DISCO, GENEVE_LEN, GENEVE_WIREGUARD},
+        Identity,
+    };
+    use tokio::time::timeout;
+
+    /// 按官方 net/udprelay 的行为写的最小中继：Bind 回 Challenge（挑战值绑在来源地址上），Answer 对上就绑定这一端，
+    /// 两端都绑定后原样转发不带 control 的包。返回分配给 [a]、[b] 的端点。
+    async fn mock_relay(a: [u8; 32], b: [u8; 32]) -> (RelayEndpoint, tokio::task::JoinHandle<[u64; 2]>) {
+        let server = Identity::generate().unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = RelayEndpoint {
+            server: *meow_ts_control::PublicKey::from(&server.disco).as_bytes(),
+            clients: [a, b],
+            lamport: 1,
+            vni: 0x0a_bcde,
+            bind_lifetime: Duration::from_secs(30),
+            steady_lifetime: Duration::from_secs(300),
+            addrs: vec![socket.local_addr().unwrap()],
+        };
+        let vni = endpoint.vni;
+        let task = tokio::spawn(async move {
+            let boxes = [a, b].map(|k| Disco::new(&server, meow_ts_control::PublicKey::from(k)).unwrap());
+            let mut bound: [Option<SocketAddr>; 2] = [None, None];
+            let mut forwarded = [0u64; 2];
+            let mut buf = vec![0; 65536];
+            let challenge = |from: SocketAddr| *blake3::hash(from.to_string().as_bytes()).as_bytes();
+            loop {
+                let Ok(Ok((n, from))) = timeout(Duration::from_secs(5), socket.recv_from(&mut buf)).await else { return forwarded };
+                let Some(h) = Geneve::decode(&buf[..n]).filter(|h| h.vni == vni) else { continue };
+                if h.control {
+                    let Some(sender) = Disco::sender(&buf[GENEVE_LEN..n]) else { continue };
+                    let Some(i) = [a, b].iter().position(|k| *k == sender) else { continue };
+                    let other = [a, b][1 - i];
+                    match boxes[i].open(&buf[GENEVE_LEN..n]) {
+                        Some(Message::Bind(c)) if c.vni == vni && c.remote == other && c.generation != 0 => {
+                            let reply = Message::Challenge(BindCommon { challenge: challenge(from), ..c });
+                            let mut out = Geneve { control: true, protocol: GENEVE_DISCO, vni }.encode().to_vec();
+                            out.extend(boxes[i].seal_message(&reply).unwrap());
+                            socket.send_to(&out, from).await.unwrap();
+                        }
+                        Some(Message::Answer(c)) if c.challenge == challenge(from) && c.remote == other => bound[i] = Some(from),
+                        _ => {}
+                    }
+                } else if let (Some(x), Some(y)) = (bound[0], bound[1]) {
+                    let (i, to) = if from == x { (0, y) } else if from == y { (1, x) } else { continue };
+                    forwarded[i] += 1;
+                    socket.send_to(&buf[..n], to).await.unwrap();
+                }
+            }
+        });
+        (endpoint, task)
+    }
+
+    /// 先握完手的一端照传输任务的做法继续回对端的 ping 两秒（握手成功后路径交给传输任务，由它回 pong）
+    async fn answering(path: io::Result<RelayPath>) -> io::Result<RelayPath> {
+        let mut path = path?;
+        let mut buf = vec![0; 2048];
+        while let Ok(Ok(n)) = timeout(Duration::from_secs(2), path.socket.recv(&mut buf)).await {
+            if let meow_ts_control::disco::Received::Reply(pong) = path.disco.receive(&buf[GENEVE_LEN..n], path.socket.peer) {
+                path.socket.send(&path.frame(GENEVE_DISCO, &pong)).await?;
+            }
+        }
+        Ok(path)
+    }
+
+    fn mesh_link(path: RelayPath, to_derp: mpsc::Sender<(x25519_dalek::PublicKey, Vec<u8>)>) -> (Link, mpsc::Sender<Vec<u8>>, Arc<PathState>) {
+        let (from_tx, from_relay) = mpsc::channel(8);
+        let status = Arc::new(PathState::default());
+        let (_, handover) = mpsc::channel(1);
+        let link = Link::Mesh {
+            to_relay: crate::tailscale::RelayQueue::for_test(to_derp),
+            from_relay,
+            handover,
+            key: x25519_dalek::PublicKey::from([9; 32]),
+            direct: None,
+            previous: None,
+            status: status.clone(),
+            region: 7,
+            relay: Some(path),
+            relay_handover: status.subscribe_relay(),
+        };
+        (link, from_tx, status)
+    }
+
+    #[tokio::test]
+    async fn two_clients_bind_ping_and_exchange_wireguard_through_a_peer_relay() {
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let key = |i: &Identity| *meow_ts_control::PublicKey::from(&i.disco).as_bytes();
+        let (endpoint, relay) = mock_relay(key(&a), key(&b)).await;
+        let server = meow_ts_control::PublicKey::from(endpoint.server);
+        let side = |me: &Identity, other: &Identity, generation| {
+            let server = Disco::new(me, server).unwrap();
+            let peer = Disco::new(me, meow_ts_control::PublicKey::from(&other.disco)).unwrap();
+            let endpoint = endpoint.clone();
+            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation, Some("qwrt".into())).await).await }
+        };
+        let (pa, pb) = timeout(Duration::from_secs(10), async { tokio::join!(side(&a, &b, 1), side(&b, &a, 7)) }).await.unwrap();
+        let (pa, pb) = (pa.unwrap(), pb.unwrap());
+        assert_eq!(pa.label(), (endpoint.addrs[0], endpoint.vni));
+        assert!(pa.rtt.is_some_and(|r| r < Duration::from_secs(1)), "{:?}", pa.rtt);
+        // A 的传输层经中继发 WireGuard（带 Geneve 头）；没有直连时设备中继优先于 DERP
+        let (derp_tx, mut derp_rx) = mpsc::channel(8);
+        let (mut link, _keep, status) = mesh_link(pa, derp_tx);
+        link.send(b"wireguard-from-a").await.unwrap();
+        let mut buf = vec![0; 2048];
+        let n = timeout(Duration::from_secs(3), pb.socket.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(Geneve::decode(&buf[..n]), Some(Geneve { control: false, protocol: GENEVE_WIREGUARD, vni: endpoint.vni }));
+        assert_eq!(&buf[GENEVE_LEN..n], b"wireguard-from-a");
+        assert!(derp_rx.try_recv().is_err());
+        // B 经中继回的 WireGuard 剥掉 Geneve 头、认作经中继来的
+        pb.socket.send(&pb.frame(GENEVE_WIREGUARD, b"reply-from-b")).await.unwrap();
+        let mut input = vec![0; 65536];
+        let (n, via) = loop {
+            let r = timeout(Duration::from_secs(3), link.recv(&mut input)).await.unwrap().unwrap();
+            if r.0 > 0 { break r; }
+        };
+        assert_eq!((&input[..n], via), (&b"reply-from-b"[..], Via::Relay));
+        link.authenticated(via);
+        let seen = status.peer_relay().unwrap();
+        assert_eq!((seen.addr, seen.vni, seen.via.as_deref()), (endpoint.addrs[0], endpoint.vni, Some("qwrt")));
+        assert!(status.relay_alive() && !status.direct_within(Duration::from_secs(60)));
+        // 对端经中继 ping，本机回 pong
+        let mut pb = pb;
+        let ping = pb.disco.ping().unwrap();
+        pb.socket.send(&pb.frame(GENEVE_DISCO, &ping)).await.unwrap();
+        let _ = timeout(Duration::from_millis(500), link.recv(&mut input)).await;
+        let n = timeout(Duration::from_secs(3), pb.socket.recv(&mut buf)).await.unwrap().unwrap();
+        assert!(matches!(pb.disco.receive(&buf[GENEVE_LEN..n], pb.socket.peer), meow_ts_control::disco::Received::Confirmed(_)));
+        // 中继太久没确认：退回 DERP
+        if let Link::Mesh { relay: Some(r), .. } = &mut link {
+            r.alive = Instant::now() - RELAY_TRUST;
+        }
+        link.send(b"via-derp").await.unwrap();
+        assert_eq!(derp_rx.recv().await.unwrap().1, b"via-derp");
+        drop(link);
+        drop(pb);
+        let forwarded = relay.await.unwrap();
+        assert!(forwarded[0] >= 2 && forwarded[1] >= 2, "{forwarded:?}");
+    }
+
+    #[test]
+    fn an_idle_peer_relay_is_still_the_path_for_five_minutes_unless_traffic_fell_back() {
+        let addr: SocketAddr = "198.51.100.25:40000".parse().unwrap();
+        let seen = |ago: u64| RelaySeen { at: Instant::now() - Duration::from_secs(ago), addr, vni: 7, via: Some("qwrt".into()), rtt: None };
+        let s = PathState::default();
+        // 闲了两分钟（没有包、过了可信期）：照报经设备中继
+        s.set_relay_for_test(Some(seen(120)));
+        assert_eq!(s.peer_relay().map(|r| r.vni), Some(7));
+        assert!(!s.relay_alive());
+        // 中继不可信之后流量改从 DERP 来：不算了
+        s.set_for_test(None, 7, None, None);
+        assert_eq!(s.peer_relay(), None);
+        // 经中继来的包、或中继还可信时从 DERP 来的包（对端的握手经 DERP）：照算
+        s.set_for_test(None, 7, Some((addr, 7)), None);
+        assert!(s.peer_relay().is_some());
+        s.set_relay_for_test(Some(seen(1)));
+        s.set_for_test(None, 7, None, None);
+        assert!(s.peer_relay().is_some());
+        // 最后一次确认超过 5 分钟
+        s.set_relay_for_test(Some(seen(301)));
+        *s.recent.lock().unwrap() = None;
+        assert_eq!(s.peer_relay(), None);
+    }
+
+    #[test]
+    fn bind_retries_back_off_to_eight_seconds() {
+        let waits: Vec<_> = (0..6).map(|n| bind_retry_after(n).as_secs()).collect();
+        assert_eq!(waits, [1, 2, 4, 8, 8, 8]);
+        // 中继一直不回挑战：30 秒握手期里每个地址在 0、1、3、7、15、23 秒各发一次
+        let mut at = 0;
+        let times: Vec<u64> = std::iter::once(0)
+            .chain((0..).map(|n| {
+                at += bind_retry_after(n).as_secs();
+                at
+            }))
+            .take_while(|t| *t < 30)
+            .collect();
+        assert_eq!(times, [0, 1, 3, 7, 15, 23]);
+    }
+
+    #[tokio::test]
+    async fn a_wrong_challenge_or_peer_never_completes_the_handshake() {
+        let (a, b, c) = (Identity::generate().unwrap(), Identity::generate().unwrap(), Identity::generate().unwrap());
+        let key = |i: &Identity| *meow_ts_control::PublicKey::from(&i.disco).as_bytes();
+        // 中继分配给的是 A 与 C，A 却以为对端是 B：中继不认 RemoteKey，不回挑战
+        let (mut endpoint, _relay) = mock_relay(key(&a), key(&c)).await;
+        endpoint.bind_lifetime = Duration::from_secs(2);
+        let server = Disco::new(&a, meow_ts_control::PublicKey::from(endpoint.server)).unwrap();
+        let peer = Disco::new(&a, meow_ts_control::PublicKey::from(&b.disco)).unwrap();
+        let r = bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1, None).await;
+        assert!(r.is_err());
+        // 没有可用地址
+        endpoint.addrs = vec!["0.0.0.0:0".parse().unwrap()];
+        let server = Disco::new(&a, meow_ts_control::PublicKey::from(endpoint.server)).unwrap();
+        let peer = Disco::new(&a, meow_ts_control::PublicKey::from(&c.disco)).unwrap();
+        assert!(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, 1, None).await.is_err());
+    }
+
+    /// 本机编的分配请求 / CallMeMaybeVia / 绑定消息交给官方 disco.Parse 解，官方编的分配应答交给本机解
+    #[tokio::test]
+    #[ignore = "needs MEOWX_RELAY_FIXTURE (official tailscale udprelay server)"]
+    async fn relay_messages_round_trip_through_the_official_codec() {
+        use std::io::{BufRead, Write};
+        let program = std::env::var("MEOWX_RELAY_FIXTURE").expect("MEOWX_RELAY_FIXTURE");
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = std::process::Command::new(program)
+            .arg(port.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut input = child.stdin.take().unwrap();
+        let mut ready = String::new();
+        out.read_line(&mut ready).unwrap();
+        assert_eq!(ready.trim(), "ready");
+        let mut ask = |line: String| {
+            writeln!(input, "{line}").unwrap();
+            let mut reply = String::new();
+            out.read_line(&mut reply).unwrap();
+            reply.trim().to_owned()
+        };
+        let hex = |b: &[u8]| b.iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let (a, b) = ([0x11; 32], [0x22; 32]);
+        let request: serde_json::Value = serde_json::from_str(&ask(format!("parse {}", hex(&Message::AllocateRequest { clients: [a, b], generation: 42 }.encode())))).unwrap();
+        assert_eq!(request["type"], "*disco.AllocateUDPRelayEndpointRequest");
+        assert_eq!(request["msg"]["Generation"], 42);
+        assert_eq!(request["msg"]["ClientDisco"][0], format!("discokey:{}", hex(&a)));
+        let endpoint = RelayEndpoint {
+            server: [0x33; 32],
+            clients: [a, b],
+            lamport: 9,
+            vni: 0x00ab_cdef,
+            bind_lifetime: Duration::from_secs(30),
+            steady_lifetime: Duration::from_secs(300),
+            addrs: vec!["203.0.113.7:40000".parse().unwrap(), "[2001:db8::7]:40000".parse().unwrap()],
+        };
+        let via: serde_json::Value = serde_json::from_str(&ask(format!("parse {}", hex(&Message::CallMeMaybeVia(endpoint.clone()).encode())))).unwrap();
+        assert_eq!(via["type"], "*disco.CallMeMaybeVia");
+        assert_eq!((via["msg"]["VNI"].as_u64(), via["msg"]["LamportID"].as_u64()), (Some(0xab_cdef), Some(9)));
+        assert_eq!(via["msg"]["AddrPorts"], serde_json::json!(["203.0.113.7:40000", "[2001:db8::7]:40000"]));
+        assert_eq!(via["msg"]["BindLifetime"].as_u64(), Some(30_000_000_000));
+        let common = BindCommon { vni: 5, generation: 6, remote: b, challenge: [0x44; 32] };
+        for (m, kind) in [(Message::Bind(common), "*disco.BindUDPRelayEndpoint"), (Message::Answer(common), "*disco.BindUDPRelayEndpointAnswer")] {
+            let v: serde_json::Value = serde_json::from_str(&ask(format!("parse {}", hex(&m.encode())))).unwrap();
+            assert_eq!(v["type"], kind, "{v}");
+            assert_eq!((v["msg"]["VNI"].as_u64(), v["msg"]["Generation"].as_u64()), (Some(5), Some(6)));
+        }
+        let raw = ask(format!("marshal-response {} {}", hex(&a), hex(&b)));
+        let bytes: Vec<u8> = (0..raw.len() / 2).map(|i| u8::from_str_radix(&raw[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let Some(Message::AllocateResponse { generation, endpoint }) = Message::parse(&bytes) else { panic!("{raw}") };
+        assert_eq!(generation, 77);
+        assert_eq!(endpoint.addrs, vec![SocketAddr::from(([127, 0, 0, 1], port)), "[2001:db8::7]:40000".parse().unwrap()]);
+        let mut clients = endpoint.clients;
+        clients.sort();
+        assert_eq!(clients, [a, b]);
+        assert_eq!((endpoint.bind_lifetime, endpoint.vni), (Duration::from_secs(30), 1));
+        let _ = child.kill();
+    }
+
+    /// 和官方 tailscale 的 udprelay.Server 互通（scratchpad 里的 relayfixture：用参考源码编的小程序，
+    /// 标准输入给两端 disco 公钥、标准输出回分配结果）。设 MEOWX_RELAY_FIXTURE=程序路径 再跑
+    #[tokio::test]
+    #[ignore = "needs MEOWX_RELAY_FIXTURE (official tailscale udprelay server)"]
+    async fn interoperates_with_the_official_udp_relay_server() {
+        use std::io::{BufRead, Write};
+        let program = std::env::var("MEOWX_RELAY_FIXTURE").expect("MEOWX_RELAY_FIXTURE");
+        let port = std::net::UdpSocket::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut child = std::process::Command::new(program)
+            .arg(port.to_string())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut out = std::io::BufReader::new(child.stdout.take().unwrap());
+        let mut input = child.stdin.take().unwrap();
+        let mut line = String::new();
+        out.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+        let (a, b) = (Identity::generate().unwrap(), Identity::generate().unwrap());
+        let hex = |i: &Identity| meow_ts_control::PublicKey::from(&i.disco).as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+        writeln!(input, "{} {}", hex(&a), hex(&b)).unwrap();
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let raw = |s: &str| <[u8; 32]>::try_from((0..32).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap()).collect::<Vec<_>>()).unwrap();
+        let endpoint = RelayEndpoint {
+            server: raw(v["server"].as_str().unwrap()),
+            clients: [raw(v["clients"][0].as_str().unwrap()), raw(v["clients"][1].as_str().unwrap())],
+            lamport: v["lamport"].as_u64().unwrap(),
+            vni: v["vni"].as_u64().unwrap() as u32,
+            bind_lifetime: Duration::from_nanos(v["bind_ns"].as_u64().unwrap()),
+            steady_lifetime: Duration::from_nanos(v["steady_ns"].as_u64().unwrap()),
+            addrs: v["addrs"].as_array().unwrap().iter().map(|a| a.as_str().unwrap().parse().unwrap()).collect(),
+        };
+        let server = meow_ts_control::PublicKey::from(endpoint.server);
+        let side = |me: &Identity, other: &Identity, generation| {
+            let server = Disco::new(me, server).unwrap();
+            let peer = Disco::new(me, meow_ts_control::PublicKey::from(&other.disco)).unwrap();
+            let endpoint = endpoint.clone();
+            async move { answering(bind_relay(&crate::ingress::SystemNet, None, server, peer, &endpoint, generation, None).await).await }
+        };
+        let (pa, pb) = timeout(Duration::from_secs(15), async { tokio::join!(side(&a, &b, 3), side(&b, &a, 4)) }).await.unwrap();
+        let (pa, pb) = (pa.unwrap(), pb.unwrap());
+        pa.socket.send(&pa.frame(GENEVE_WIREGUARD, b"hello through the official relay")).await.unwrap();
+        let mut buf = vec![0; 2048];
+        let n = timeout(Duration::from_secs(3), pb.socket.recv(&mut buf)).await.unwrap().unwrap();
+        assert_eq!(&buf[GENEVE_LEN..n], b"hello through the official relay");
+        writeln!(input, "sessions").unwrap();
+        line.clear();
+        out.read_line(&mut line).unwrap();
+        let sessions: serde_json::Value = serde_json::from_str(&line).unwrap();
+        let s = &sessions[0];
+        assert_eq!(s["VNI"].as_u64(), Some(endpoint.vni as u64));
+        for c in ["Client1", "Client2"] {
+            assert!(!s[c]["Endpoint"].as_str().unwrap().is_empty(), "{sessions}");
+        }
+        assert!(s["Client1"]["PacketsTx"].as_u64().unwrap() + s["Client2"]["PacketsTx"].as_u64().unwrap() >= 3, "{sessions}");
+        let _ = child.kill();
     }
 }
 
