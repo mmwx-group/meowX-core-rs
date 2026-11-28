@@ -55,6 +55,10 @@ pub fn status(node: &Node) -> Value {
                 if let Some((direct, region)) = path.recent() {
                     peer["active"] = true.into();
                     peer["online"] = true.into();
+                    if let Some((addr, vni)) = path.recent_relay() {
+                        // 同官方 tailscaled 的 PeerRelay：ip:port:vni:N（IPv6 为 [ip]:port:vni:N）
+                        peer["peerRelay"] = format!("{addr}:vni:{vni}").into();
+                    }
                     if let Some(addr) = direct {
                         peer["curAddr"] = addr.to_string().into();
                     } else {
@@ -460,6 +464,127 @@ fn local_via_exit(routes: &[Route], ip: IpAddr, at: i64) -> bool {
             .find(|r| r.until > at && r.prefix.contains(&ip))
             .is_some_and(|r| r.prefix.prefix_len() == 0)
 }
+/// 对端的 DERP 家区域（0 = 没报）
+fn home_region(p: &Value) -> u16 {
+    p["HomeDERP"]
+        .as_u64()
+        .and_then(|v| u16::try_from(v).ok())
+        .filter(|r| *r != 0)
+        .or_else(|| {
+            p["DERP"]
+                .as_str()?
+                .strip_prefix("127.3.3.40:")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or(0)
+}
+
+// ---------------------------------------------------------------------------------------------
+// 设备中继（官方 tailscaled 1.86 起的 peer relay）的使用方：打不通直连的对端，经网络映射里授权给本机的中继设备转发 UDP。
+// 参照官方 wgengine/magicsock/relaymanager.go 与 disco 4–9 号消息的行为（BSD-3）重写，没有逐行翻译。
+// 流程：本机经 DERP 向中继设备要一个端点（Allocate 请求 / 应答，封给中继设备节点的 disco 公钥）→ 经 DERP 把端点
+// 告诉对端（CallMeMaybeVia）→ 两端各自和中继握手（Bind / Challenge / Answer，封给端点里的 ServerDisco）→ 经中继互相
+// ping 通 → WireGuard 包加 Geneve 头经中继走。对端先申请时（它发来 CallMeMaybeVia）本机只握手。
+// 选路：直连 > 设备中继 > DERP（见 wireguard::Link::send）。
+
+/// 官方 tailscaled 能力版本 ≥121 才认中继端点分配（magicsock.capVerIsRelayCapable）
+const RELAY_CAPABLE_VERSION: u64 = 121;
+/// 授权某台设备给本机当中继：包过滤里「从中继设备的地址到本机地址」的 CapGrant 带这个能力（控制服务器按
+/// tailscale.com/cap/relay 授权同时给使用方生成）
+const CAP_RELAY_TARGET: &str = "tailscale.com/cap/relay-target";
+/// 同一个对端两轮申请至少隔这么久（官方 discoverUDPRelayPathsInterval）
+const RELAY_DISCOVERY: Duration = Duration::from_secs(30);
+/// 分配请求等应答的期限（官方 allocateUDPRelayEndpointRequestTimeout）
+const RELAY_ALLOCATE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, PartialEq)]
+struct RelayServer {
+    node: Key,
+    disco: PublicKey,
+    region: u16,
+}
+#[derive(Default)]
+struct PeerRelays {
+    /// 网络映射授权给本机用的中继设备
+    servers: Vec<RelayServer>,
+    /// 能力版本够、带 disco 公钥的对端：可以和它经设备中继
+    capable: HashMap<Key, PublicKey>,
+    /// 等应答的分配请求：（中继设备, 请求代次）→（为哪个对端, 发出时刻）
+    pending: HashMap<(Key, u32), (Key, Instant)>,
+    /// 每个对端上一轮申请的时刻
+    tried: HashMap<Key, Instant>,
+    /// 正在握手的端点：（ServerDisco, VNI）→（LamportID, 开始时刻）；同一端点只握一次，LamportID 更大的才替换
+    binding: HashMap<([u8; 32], u32), (u64, Instant)>,
+    generation: u32,
+}
+/// 包过滤里 SrcIPs / Dsts 的一项：`*`、单个地址、网段，或 `a-b` 地址区间
+fn ip_spec_matches(spec: &str, ip: IpAddr) -> bool {
+    if spec == "*" {
+        return true;
+    }
+    if let Some((a, b)) = spec.split_once('-') {
+        return match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
+            (Ok(a), Ok(b)) => a.is_ipv4() == ip.is_ipv4() && a <= ip && ip <= b,
+            _ => false,
+        };
+    }
+    match spec.parse::<IpNet>() {
+        Ok(n) => n.contains(&ip),
+        Err(_) => spec.parse::<IpAddr>().is_ok_and(|a| a == ip),
+    }
+}
+/// [src] 对 [dst] 有没有 [cap] 这个对端能力（同官方 nodeHasCap：两端各取第一个同族的主机地址来比）
+fn has_peer_cap(rules: &[&Value], src: &[IpAddr], dst: &[IpAddr], cap: &str) -> bool {
+    let Some((s, d)) = src.iter().find_map(|s| Some((*s, *dst.iter().find(|d| d.is_ipv4() == s.is_ipv4())?))) else {
+        return false;
+    };
+    let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(|x| x.as_str()).map(str::to_owned).collect::<Vec<_>>();
+    rules.iter().any(|rule| {
+        strings(&rule["SrcIPs"]).iter().any(|x| ip_spec_matches(x, s))
+            && rule["CapGrant"].as_array().into_iter().flatten().any(|grant| {
+                strings(&grant["Dsts"]).iter().any(|x| ip_spec_matches(x, d))
+                    && (grant["CapMap"].get(cap).is_some() || strings(&grant["Caps"]).iter().any(|c| c == cap))
+            })
+    })
+}
+impl PeerRelays {
+    fn from_map(map: &Value) -> Self {
+        let mine: Vec<IpAddr> = prefixes(&map["Node"]["Addresses"]).filter(host_route).map(|n| n.addr()).collect();
+        let mut rules: Vec<&Value> = map["PacketFilter"].as_array().into_iter().flatten().collect();
+        for list in map["PacketFilters"].as_object().into_iter().flatten().map(|(_, v)| v) {
+            rules.extend(list.as_array().into_iter().flatten());
+        }
+        let mut out = Self::default();
+        for p in map["Peers"].as_array().into_iter().flatten() {
+            if p["UnsignedPeerAPIOnly"] == true || p["Cap"].as_u64().unwrap_or(0) < RELAY_CAPABLE_VERSION {
+                continue;
+            }
+            let (Ok(node), Ok(disco)) = (key(&p["Key"], "nodekey:"), key(&p["DiscoKey"], "discokey:")) else {
+                continue;
+            };
+            out.capable.insert(node.to_bytes(), disco);
+            let addrs: Vec<IpAddr> = prefixes(&p["Addresses"]).filter(host_route).map(|n| n.addr()).collect();
+            if has_peer_cap(&rules, &addrs, &mine, CAP_RELAY_TARGET) {
+                out.servers.push(RelayServer { node: node.to_bytes(), disco, region: home_region(p) });
+            }
+        }
+        out
+    }
+    fn next_generation(&mut self) -> u32 {
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.generation
+    }
+}
+/// 端点的两个客户端正好是本机与这个对端（顺序不论）
+fn relay_pair(endpoint: &meow_ts_control::disco::RelayEndpoint, own: &PublicKey, peer: &PublicKey) -> bool {
+    let mut want = [*own.as_bytes(), *peer.as_bytes()];
+    let mut got = endpoint.clients;
+    want.sort();
+    got.sort();
+    want == got && endpoint.server != [0; 32] && !endpoint.addrs.is_empty()
+}
+
 fn routes(node: &Node, map: &Value) -> Vec<Route> {
     let mut entries = Vec::new();
     for p in map["Peers"].as_array().into_iter().flatten() {
@@ -469,18 +594,7 @@ fn routes(node: &Node, map: &Value) -> Vec<Route> {
         let Some(until) = expiration(p).filter(|t| *t > now()) else {
             continue;
         };
-        let region = p["HomeDERP"]
-            .as_u64()
-            .and_then(|v| u16::try_from(v).ok())
-            .filter(|r| *r != 0)
-            .or_else(|| {
-                p["DERP"]
-                    .as_str()?
-                    .strip_prefix("127.3.3.40:")?
-                    .parse()
-                    .ok()
-            })
-            .unwrap_or(0);
+        let region = home_region(p);
         let addrs: Vec<_> = prefixes(&p["Addresses"]).collect();
         let primary: Vec<_> = prefixes(&p["PrimaryRoutes"]).collect();
         let exit = node.exit.as_deref().is_some_and(|selected| {
@@ -563,6 +677,10 @@ pub(crate) struct RelayQueue {
     ready: Arc<std::sync::atomic::AtomicBool>,
 }
 impl RelayQueue {
+    #[cfg(test)]
+    pub(crate) fn for_test(packets: mpsc::Sender<Datagram>) -> Self {
+        Self { packets, ready: Arc::new(true.into()) }
+    }
     pub(crate) async fn send(&self, packet: Datagram) -> io::Result<()> {
         if self.ready.load(std::sync::atomic::Ordering::Acquire) {
             return self
@@ -825,8 +943,134 @@ struct Mesh<'a, N> {
     paths: HashMap<Key, (u64, Arc<wireguard::PathState>)>,
     relays: HashMap<u16, RelayQueue>,
     jobs: JoinSet<()>,
+    peer_relays: PeerRelays,
 }
 impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
+    /// 经 DERP 发一条 disco 消息（[region] 是对方的家区域，0 = 本机的）
+    async fn send_disco(&mut self, to: Key, region: u16, home: u16, packet: Vec<u8>) {
+        let region = if region == 0 { home } else { region };
+        if let Ok(queue) = self.region(region) {
+            let _ = queue.send((PublicKey::from(to), packet)).await;
+        }
+    }
+    fn peer_region(&self, peer: &Key) -> u16 {
+        self.routes.iter().find(|r| &r.peer == peer).map(|r| r.region).unwrap_or(0)
+    }
+    /// 经 DERP 收到的 disco 消息里与设备中继有关的两种：分配应答、对端的 CallMeMaybeVia。处理了返回 true，
+    /// 其它的照旧交给对端的传输任务
+    async fn relay_disco(&mut self, from: Key, data: &[u8], home: u16) -> bool {
+        use meow_ts_control::disco::{Disco, Message};
+        let Some(sender) = Disco::sender(data) else { return false };
+        let opened = |disco: &PublicKey| {
+            (disco.as_bytes() == &sender)
+                .then(|| Disco::new(&self.node.identity, *disco).ok()?.open(data))
+                .flatten()
+        };
+        let server = self.peer_relays.servers.iter().find(|s| s.node == from).map(|s| s.disco);
+        let peer = self.peer_relays.capable.get(&from).copied();
+        match server.as_ref().and_then(opened).or_else(|| peer.as_ref().and_then(opened)) {
+            Some(Message::AllocateResponse { generation, endpoint }) if server.is_some() => {
+                let Some((peer, _)) = self.peer_relays.pending.remove(&(from, generation)) else { return true };
+                let Some(peer_disco) = self.peer_relays.capable.get(&peer).copied() else { return true };
+                if !relay_pair(&endpoint, &PublicKey::from(&self.node.identity.disco), &peer_disco) {
+                    return true;
+                }
+                // 告诉对端经这个端点找本机，再自己去握手
+                if let Ok(packet) = Disco::new(&self.node.identity, peer_disco)
+                    .and_then(|d| d.seal_message(&Message::CallMeMaybeVia(endpoint.clone())))
+                {
+                    let region = self.peer_region(&peer);
+                    self.send_disco(peer, region, home, packet).await;
+                }
+                self.bind_relay(peer, peer_disco, endpoint);
+                true
+            }
+            Some(Message::CallMeMaybeVia(endpoint)) if peer.is_some() => {
+                let peer_disco = peer.unwrap();
+                // 本机没在和它通信（没有传输任务）就不理：这边的喵窝只发起、不接受入站
+                if self.workers.contains_key(&from)
+                    && relay_pair(&endpoint, &PublicKey::from(&self.node.identity.disco), &peer_disco)
+                {
+                    self.bind_relay(from, peer_disco, endpoint);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+    fn bind_relay(&mut self, peer: Key, peer_disco: PublicKey, endpoint: meow_ts_control::disco::RelayEndpoint) {
+        let Some((_, status)) = self.paths.get(&peer) else { return };
+        if status.relay_alive() {
+            return;
+        }
+        let id = (endpoint.server, endpoint.vni);
+        if let Some((lamport, at)) = self.peer_relays.binding.get(&id) {
+            if *lamport >= endpoint.lamport && at.elapsed() < RELAY_DISCOVERY {
+                return;
+            }
+        }
+        let (Ok(server), Ok(remote)) = (
+            meow_ts_control::disco::Disco::new(&self.node.identity, PublicKey::from(endpoint.server)),
+            meow_ts_control::disco::Disco::new(&self.node.identity, peer_disco),
+        ) else {
+            return;
+        };
+        self.peer_relays.binding.insert(id, (endpoint.lamport, Instant::now()));
+        let generation = self.peer_relays.next_generation();
+        let status = status.clone();
+        let network = self.network.clone();
+        let underlay = self.node.underlay.get().cloned();
+        self.jobs.spawn(async move {
+            match wireguard::bind_relay(network.as_ref(), underlay.as_ref(), server, remote, &endpoint, generation).await {
+                Ok(path) => {
+                    let (addr, vni) = path.label();
+                    if status.install_relay(path) {
+                        crate::observe::log("info", &format!("喵窝：经设备中继 {addr} 连上对端（vni {vni}）"));
+                    }
+                }
+                Err(e) => crate::observe::log("debug", &format!("喵窝：设备中继握手失败 {e}")),
+            }
+        });
+    }
+    /// 定时（5 秒一轮）：正在通信、近 6.5 秒没有直连、设备中继也不通的对端，每 [RELAY_DISCOVERY] 向授权的中继设备
+    /// 申请一次端点。对端刚开始通信时先等几秒，给直连打洞留时间
+    async fn discover_relays(&mut self, home: u16) {
+        use meow_ts_control::disco::{Disco, Message};
+        self.peer_relays.pending.retain(|_, (_, t)| t.elapsed() < RELAY_ALLOCATE_TIMEOUT);
+        self.peer_relays.binding.retain(|_, (_, t)| t.elapsed() < RELAY_DISCOVERY * 2);
+        let peers: Vec<Key> = self.workers.iter().filter(|(_, ch)| !ch.outgoing.is_closed()).map(|(k, _)| *k).collect();
+        self.peer_relays.tried.retain(|k, _| peers.contains(k));
+        if self.peer_relays.servers.is_empty() {
+            return;
+        }
+        let own = PublicKey::from(&self.node.identity.disco);
+        let now = Instant::now();
+        for k in peers {
+            let Some(peer_disco) = self.peer_relays.capable.get(&k).copied() else { continue };
+            let Some((_, status)) = self.paths.get(&k) else { continue };
+            if status.direct_within(Duration::from_millis(6500)) || status.relay_alive() || !status.active_within(Duration::from_secs(60)) {
+                continue;
+            }
+            let first = now.checked_sub(RELAY_DISCOVERY - Duration::from_secs(5)).unwrap_or(now);
+            if self.peer_relays.tried.entry(k).or_insert(first).elapsed() < RELAY_DISCOVERY {
+                continue;
+            }
+            self.peer_relays.tried.insert(k, now);
+            let mut clients = [*own.as_bytes(), *peer_disco.as_bytes()];
+            clients.sort();
+            let servers: Vec<_> = self.peer_relays.servers.iter().filter(|s| s.node != k).take(4).cloned().collect();
+            for server in servers {
+                let generation = self.peer_relays.next_generation();
+                let Ok(packet) = Disco::new(&self.node.identity, server.disco)
+                    .and_then(|d| d.seal_message(&Message::AllocateRequest { clients, generation }))
+                else {
+                    continue;
+                };
+                self.peer_relays.pending.insert((server.node, generation), (k, now));
+                self.send_disco(server.node, server.region, home, packet).await;
+            }
+        }
+    }
     fn region(&mut self, region: u16) -> io::Result<RelayQueue> {
         if let Some(sender) = self.relays.get(&region) {
             return Ok(sender.clone());
@@ -965,6 +1209,7 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         let (incoming, from_relay) = mpsc::channel(128);
         let status = self.paths.get(&k).map(|(_, p)| p.clone()).unwrap_or_default();
         let handover = status.subscribe();
+        let relay_handover = status.subscribe_relay();
         let link = Link::Mesh {
             to_relay: relay,
             from_relay,
@@ -974,6 +1219,8 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
             region,
             direct,
             previous: None,
+            relay: None,
+            relay_handover,
         };
         let prefixes: Vec<_> = self
             .routes
@@ -1033,8 +1280,11 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         self.workers.insert(k, Channels { outgoing, incoming });
         Ok(())
     }
-    fn inbound(&self, key: PublicKey, data: Vec<u8>) {
+    async fn inbound(&mut self, key: PublicKey, data: Vec<u8>, home: u16) {
         let k = key.to_bytes();
+        if meow_ts_control::disco::Disco::is_message(&data) && self.relay_disco(k, &data, home).await {
+            return;
+        }
         if self.routes.iter().any(|r| r.peer == k && r.until > now()) {
             if let Some(peer) = self.workers.get(&k) {
                 let _ = peer.incoming.try_send(data);
@@ -1178,6 +1428,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         jobs: JoinSet::new(),
         workers: HashMap::new(),
         relays: HashMap::new(),
+        peer_relays: PeerRelays::from_map(&map),
     };
     let _current_map = mobile.then(|| {
         let (lifetime, live) = tokio::sync::watch::channel(());
@@ -1278,6 +1529,8 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
     };
     tokio::pin!(expiration);
     let mut deadline = tokio::time::Instant::now() + Duration::from_secs(150);
+    let mut relay_tick = tokio::time::interval(Duration::from_secs(5));
+    relay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         if until <= now() {
             return Err(invalid("Tailscale node expired"));
@@ -1298,7 +1551,8 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
                 mesh.sessions.retain(|key,_|mesh.workers.contains_key(key));
                 if mesh.relays.values().any(|tx|tx.packets.is_closed()){return Ok(());}
             }
-            Some((key,packet))=encrypted.recv()=>mesh.inbound(key,packet),
+            Some((key,packet))=encrypted.recv()=>mesh.inbound(key,packet,home).await,
+            _=relay_tick.tick()=>mesh.discover_relays(home).await,
             packet=rx.recv()=>mesh.outbound(packet.ok_or(invalid("TUN closed"))?,home).await?,
         }
     }
@@ -1677,11 +1931,11 @@ mod route_tests {
         let regions = json!({"7":{"RegionCode":"meowx-7","Nodes":[]},"8":{"RegionCode":"meowx-7-alt"},"9":{}});
         let derp = Arc::new(wireguard::PathState::default());
         let handshake = time::OffsetDateTime::from_unix_timestamp(1_795_860_000).unwrap();
-        derp.set_for_test(None, 8, Some(wireguard::Traffic { rx: 300, tx: 500, handshake: Some(handshake) }));
+        derp.set_for_test(None, 8, None, Some(wireguard::Traffic { rx: 300, tx: 500, handshake: Some(handshake) }));
         let direct = Arc::new(wireguard::PathState::default());
-        direct.set_for_test(Some("198.51.100.9:41641".parse().unwrap()), 7, None);
+        direct.set_for_test(Some("198.51.100.9:41641".parse().unwrap()), 7, None, None);
         let numbered = Arc::new(wireguard::PathState::default());
-        numbered.set_for_test(None, 9, Some(wireguard::Traffic { rx: 1, tx: 2, handshake: None }));
+        numbered.set_for_test(None, 9, None, Some(wireguard::Traffic { rx: 1, tx: 2, handshake: None }));
         let active = Arc::new(ActiveRoutes {
             status: json!({"state":"Running","peers":[{"id":1},{"id":2},{"id":3},{"id":4}]}),
             paths: HashMap::from([(1, derp), (2, direct), (3, numbered)]),
@@ -1703,6 +1957,98 @@ mod route_tests {
         assert_eq!(peers[2]["relay"], "9");
         assert!(peers[2]["lastHandshake"].is_null());
         assert!(peers[3]["active"].is_null() && peers[3]["rxBytes"].is_null());
+    }
+
+    #[test]
+    fn relay_servers_come_only_from_relay_target_grants_on_capable_peers() {
+        let k = |b: u8| format!("nodekey:{}", format!("{b:02x}").repeat(32));
+        let d = |b: u8| format!("discokey:{}", format!("{b:02x}").repeat(32));
+        let peer = |b: u8, ip: &str, cap: u64| json!({"Key":k(b),"DiscoKey":d(b),"Addresses":[format!("{ip}/32")],"Cap":cap,"HomeDERP":7});
+        let grant = |src: &str, dst: &str, cap: &str| json!({"SrcIPs":[src],"CapGrant":[{"Dsts":[dst],"CapMap":{cap:null}}]});
+        let mut map = json!({
+            "Node":{"Addresses":["100.64.0.5/32","fd7a:115c:a1e0::5/128"]},
+            "Peers":[
+                peer(1, "100.64.0.15", 121),           // 授权给本机的中继设备
+                peer(2, "100.64.0.16", 120),           // 能力版本不够
+                peer(3, "100.64.0.17", 150),           // 授权给的是别的设备
+                peer(4, "100.64.0.18", 150),           // 普通对端（没有授权）
+                {"Key":k(5),"Addresses":["100.64.0.19/32"],"Cap":150} // 没有 disco 公钥
+            ],
+            "PacketFilter":[
+                {"SrcIPs":["100.64.0.0/10"],"DstPorts":[{"IP":"*","Ports":{"First":0,"Last":65535}}]},
+                grant("100.64.0.15", "100.64.0.5/32", CAP_RELAY_TARGET),
+                grant("100.64.0.16", "100.64.0.5/32", CAP_RELAY_TARGET),
+                grant("100.64.0.17", "100.64.0.99/32", CAP_RELAY_TARGET),
+                grant("100.64.0.18", "100.64.0.5/32", "tailscale.com/cap/relay"),
+            ]
+        });
+        let relays = PeerRelays::from_map(&map);
+        assert_eq!(relays.servers, vec![RelayServer { node: [1; 32], disco: PublicKey::from([1; 32]), region: 7 }]);
+        assert_eq!(relays.capable.keys().copied().collect::<std::collections::BTreeSet<_>>(), [[1; 32], [3; 32], [4; 32]].into());
+        // 新协议的 PacketFilters、旧写法 Caps、地址区间
+        map["PacketFilter"] = json!([]);
+        map["PacketFilters"] = json!({"base":[{"SrcIPs":["100.64.0.10-100.64.0.20"],"CapGrant":[{"Dsts":["100.64.0.5"],"Caps":[CAP_RELAY_TARGET]}]}]});
+        let nodes = |m: &Value| PeerRelays::from_map(m).servers.into_iter().map(|s| s.node[0]).collect::<Vec<_>>();
+        assert_eq!(nodes(&map), [1, 3, 4]);
+        map["Peers"][0]["UnsignedPeerAPIOnly"] = true.into();
+        assert_eq!(nodes(&map), [3, 4]);
+        assert!(nodes(&json!({})).is_empty());
+    }
+    #[test]
+    fn packet_filter_address_specs() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        assert!(ip_spec_matches("*", ip("fd7a::1")));
+        assert!(ip_spec_matches("100.64.0.0/10", ip("100.100.1.1")));
+        assert!(!ip_spec_matches("100.64.0.0/10", ip("10.0.0.1")));
+        assert!(ip_spec_matches("100.64.0.5", ip("100.64.0.5")));
+        assert!(ip_spec_matches("100.64.0.1-100.64.0.9", ip("100.64.0.9")));
+        assert!(!ip_spec_matches("100.64.0.1-100.64.0.9", ip("100.64.0.10")));
+        assert!(!ip_spec_matches("100.64.0.1-100.64.0.9", ip("::1")));
+        assert!(!ip_spec_matches("autogroup:member", ip("100.64.0.5")));
+    }
+    #[test]
+    fn a_relay_endpoint_must_be_for_exactly_this_pair() {
+        let (own, peer) = (PublicKey::from([1; 32]), PublicKey::from([2; 32]));
+        let mut e = meow_ts_control::disco::RelayEndpoint {
+            server: [3; 32],
+            clients: [[2; 32], [1; 32]],
+            lamport: 1,
+            vni: 1,
+            bind_lifetime: Duration::ZERO,
+            steady_lifetime: Duration::ZERO,
+            addrs: vec!["203.0.113.7:40000".parse().unwrap()],
+        };
+        assert!(relay_pair(&e, &own, &peer));
+        e.clients = [[1; 32], [9; 32]];
+        assert!(!relay_pair(&e, &own, &peer));
+        e.clients = [[1; 32], [2; 32]];
+        e.server = [0; 32];
+        assert!(!relay_pair(&e, &own, &peer));
+        e.server = [3; 32];
+        e.addrs.clear();
+        assert!(!relay_pair(&e, &own, &peer));
+    }
+    #[test]
+    fn status_reports_the_peer_relay_like_tailscaled() {
+        let node = Node::new(None, true, "relay-status-test".into(), None, None, false, None, false, vec![]).unwrap();
+        let relayed = Arc::new(wireguard::PathState::default());
+        relayed.set_for_test(None, 7, Some(("203.0.113.7:40000".parse().unwrap(), 12345)), None);
+        let v6 = Arc::new(wireguard::PathState::default());
+        v6.set_for_test(None, 7, Some(("[2001:db8::7]:40000".parse().unwrap(), 9)), None);
+        let active = Arc::new(ActiveRoutes {
+            status: json!({"state":"Running","peers":[{"id":1},{"id":2}]}),
+            paths: HashMap::from([(1, relayed), (2, v6)]),
+            region_codes: HashMap::from([(7, "meowx-7".into())]),
+            routes: Arc::new(Vec::new()),
+            exit: None,
+            accept_routes: false,
+            expires: i64::MAX,
+        });
+        STATUS.lock().unwrap().insert(node.storage_id.clone(), Arc::downgrade(&active));
+        let v = status(&node);
+        assert_eq!(v["peers"][0]["peerRelay"], "203.0.113.7:40000:vni:12345");
+        assert!(v["peers"][0]["curAddr"].is_null());
+        assert_eq!(v["peers"][1]["peerRelay"], "[2001:db8::7]:40000:vni:9");
     }
 
     #[test]
