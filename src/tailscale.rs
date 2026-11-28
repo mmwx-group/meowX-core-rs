@@ -366,7 +366,8 @@ impl Node {
         stream
             .write_all(
                 format!(
-                    "GET /key?v=115 HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    "GET /key?v={} HTTP/1.0\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                    meow_ts_control::CAPABILITY_VERSION,
                     self.authority
                 )
                 .as_bytes(),
