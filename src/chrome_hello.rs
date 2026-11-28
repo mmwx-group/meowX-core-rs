@@ -172,43 +172,221 @@ impl Template {
         out
     }
 
-    /// ClientHello handshake 消息（含 4B 头），compression 固定 null
-    pub fn message(&self, random: &[u8; 32], session_id: &[u8; 32], cookie: Option<&[u8]>) -> Vec<u8> {
-        let mut body = Writer::default();
-        body.u16(0x0303); // legacy_version
-        body.bytes(random);
-        body.u8_prefixed(|w| w.bytes(session_id));
-        body.u16_prefixed(|w| {
-            w.u16(self.cipher_grease);
-            for c in [
-                0x1301, 0x1302, 0x1303, // TLS 1.3
-                0xC02B, 0xC02F, 0xC02C, 0xC030, // ECDHE-ECDSA / RSA AES-GCM
-                0xCCA9, 0xCCA8, // ECDHE ChaCha20
-                0xC013, 0xC014, // ECDHE-RSA AES-CBC-SHA
-                0x009C, 0x009D, // RSA AES-GCM
-                0x002F, 0x0035, // RSA AES-CBC-SHA
-            ] {
-                w.u16(c);
-            }
-        });
-        body.u8_prefixed(|w| w.u8(0));
-        body.u16_prefixed(|w| {
-            for (i, (kind, data)) in self.extensions.iter().enumerate() {
-                if i == self.cookie_index {
-                    if let Some(cookie) = cookie {
-                        w.u16(COOKIE);
-                        w.u16_prefixed(|w| w.bytes(cookie));
-                    }
-                }
-                w.u16(*kind);
-                w.u16_prefixed(|w| w.bytes(data));
-            }
-        });
-        let mut message = Writer::default();
-        message.u8(1); // client_hello
-        message.u24_prefixed(|w| w.bytes(&body.0));
-        message.0
+    /// Chrome 的 cipher 列表（首个是 GREASE）
+    fn suites(&self) -> Vec<u16> {
+        vec![
+            self.cipher_grease,
+            0x1301, 0x1302, 0x1303, // TLS 1.3
+            0xC02B, 0xC02F, 0xC02C, 0xC030, // ECDHE-ECDSA / RSA AES-GCM
+            0xCCA9, 0xCCA8, // ECDHE ChaCha20
+            0xC013, 0xC014, // ECDHE-RSA AES-CBC-SHA
+            0x009C, 0x009D, // RSA AES-GCM
+            0x002F, 0x0035, // RSA AES-CBC-SHA
+        ]
     }
+
+    /// 线上的扩展列表：有 cookie 时插在 `cookie_index` 处
+    fn wire(&self, cookie: Option<&[u8]>) -> Vec<(u16, Vec<u8>)> {
+        let mut out = self.extensions.clone();
+        if let Some(cookie) = cookie {
+            let mut body = Writer::default();
+            body.u16_prefixed(|w| w.bytes(cookie));
+            out.insert(self.cookie_index, (COOKIE, body.0));
+        }
+        out
+    }
+
+    /// ClientHello handshake 消息（含 4B 头）
+    pub fn message(&self, random: &[u8; 32], session_id: &[u8; 32], cookie: Option<&[u8]>) -> Vec<u8> {
+        encode(random, session_id, &self.suites(), &self.wire(cookie))
+    }
+}
+
+/// 按给定字段编一个 ClientHello handshake 消息（含 4B 头），compression 固定 null
+fn encode(random: &[u8; 32], session_id: &[u8], suites: &[u16], extensions: &[(u16, Vec<u8>)]) -> Vec<u8> {
+    let mut body = Writer::default();
+    body.u16(0x0303); // legacy_version
+    body.bytes(random);
+    body.u8_prefixed(|w| w.bytes(session_id));
+    body.u16_prefixed(|w| {
+        for c in suites {
+            w.u16(*c);
+        }
+    });
+    body.u8_prefixed(|w| w.u8(0));
+    body.u16_prefixed(|w| {
+        for (kind, data) in extensions {
+            w.u16(*kind);
+            w.u16_prefixed(|w| w.bytes(data));
+        }
+    });
+    let mut message = Writer::default();
+    message.u8(1); // client_hello
+    message.u24_prefixed(|w| w.bytes(&body.0));
+    message.0
+}
+
+/// ech_outer_extensions（只出现在 ClientHelloInner 里）
+const ECH_OUTER_EXTENSIONS: u16 = 0xFD00;
+
+/// 一次握手的 ECH 内外两份 ClientHello（RFC 9849 §6.1，照 MeowX iOS 客户端的 ECHClientHello.swift），都从同一份模板派生：
+/// - 外层（线上真正发出去的）：模板原样，SNI 换成 public_name，ECH GREASE 换成真的 encrypted_client_hello（outer）；
+/// - 内层（加密在外层的 payload 里）：模板原样，SNI 是真正的服务器名，ECH 扩展是 inner（0x01），supported_versions 只留 GREASE
+///   与 TLS 1.3，套件只留 GREASE 与三个 1.3 套件；与外层相同的扩展（key_share、supported_groups……）用 ech_outer_extensions
+///   引用外层，不重复加密。内外共用 session_id 与 key share 的密钥，random 各自独立。
+///
+/// 服务端解开后按外层的扩展顺序把被引用的扩展原样补回，`inner` 就是补回之后的样子，进内层握手摘要
+pub struct EchHello {
+    config: std::sync::Arc<crate::ech::ClientConfig>,
+    pub inner_random: [u8; 32],
+    outer_random: [u8; 32],
+    session_id: [u8; 32],
+    enc: Vec<u8>,
+    sealer: Box<dyn tokio_rustls::rustls::crypto::hpke::HpkeSealer>,
+    /// 最近一次的内层 ClientHello（服务端补回之后的样子，含 4B 头）
+    pub inner: Vec<u8>,
+    /// 最近一次的外层 ClientHello（线上发的，含 4B 头）
+    pub outer: Vec<u8>,
+    /// 第一个外层的 encrypted_client_hello 扩展体：HelloRetryRequest 没接受 ECH 时第二个外层原样抄它（同 Go crypto/tls）
+    first_outer: Vec<u8>,
+}
+
+impl EchHello {
+    pub fn new(
+        config: std::sync::Arc<crate::ech::ClientConfig>,
+        template: &Template,
+        session_id: [u8; 32],
+        outer_random: [u8; 32],
+    ) -> std::io::Result<Self> {
+        let (enc, sealer) = config.sealer()?;
+        let mut this = Self {
+            config,
+            inner_random: random_bytes(),
+            outer_random,
+            session_id,
+            enc,
+            sealer,
+            inner: vec![],
+            outer: vec![],
+            first_outer: vec![],
+        };
+        this.build(template, None, true)?;
+        Ok(this)
+    }
+
+    pub fn public_name(&self) -> &str {
+        &self.config.public_name
+    }
+
+    /// HelloRetryRequest 之后的第二个外层 ClientHello（`template` 已换好 key share）。`accepted`（HRR 接受了 ECH）时内层跟着
+    /// 重编、用同一个 HPKE 上下文重新加密（enc 置空，RFC 9849 §6.1.5）；没接受时内层不再有意义，ECH 扩展照抄第一个
+    pub fn retry(&mut self, template: &Template, cookie: Option<&[u8]>, accepted: bool) -> std::io::Result<()> {
+        if accepted {
+            self.build(template, cookie, false)
+        } else {
+            let first = self.first_outer.clone();
+            self.outer = encode(&self.outer_random, &self.session_id, &template.suites(), &self.outer_extensions(template, cookie, first));
+            Ok(())
+        }
+    }
+
+    /// 外层的扩展：模板原样，SNI 换成 public_name、ECH 换成给定的扩展体
+    fn outer_extensions(&self, template: &Template, cookie: Option<&[u8]>, ech: Vec<u8>) -> Vec<(u16, Vec<u8>)> {
+        template
+            .wire(cookie)
+            .into_iter()
+            .map(|(kind, data)| match kind {
+                SERVER_NAME => (kind, server_name_body(&self.config.public_name)),
+                ECH => (kind, ech.clone()),
+                _ => (kind, data),
+            })
+            .collect()
+    }
+
+    /// ECHClientHello（outer）：type ‖ cipher_suite ‖ config_id ‖ enc<0..2^16-1> ‖ payload<1..2^16-1>
+    fn outer_body(&self, enc: &[u8], payload: &[u8]) -> Vec<u8> {
+        let mut w = Writer::default();
+        w.u8(0);
+        w.u16(self.config.kdf);
+        w.u16(self.config.aead);
+        w.u8(self.config.config_id);
+        w.u16_prefixed(|w| w.bytes(enc));
+        w.u16_prefixed(|w| w.bytes(payload));
+        w.0
+    }
+
+    fn build(&mut self, template: &Template, cookie: Option<&[u8]>, include_enc: bool) -> std::io::Result<()> {
+        let extensions = template.wire(cookie);
+        // 内层留在原处、不引用外层的扩展：SNI、ECH、supported_versions（内外不同）
+        let inner_only = |k: u16| matches!(k, SERVER_NAME | ECH | SUPPORTED_VERSIONS);
+        let compressed: Vec<(u16, Vec<u8>)> = extensions.iter().filter(|e| !inner_only(e.0)).cloned().collect();
+        let mut decoded = vec![]; // 服务端补回之后的内层扩展
+        let mut encoded = vec![]; // 实际加密的内层扩展
+        let mut referenced = false;
+        for (kind, data) in &extensions {
+            if inner_only(*kind) {
+                let data = match *kind {
+                    ECH => vec![1], // ECHClientHello type = inner
+                    SUPPORTED_VERSIONS => inner_versions(data),
+                    _ => data.clone(),
+                };
+                decoded.push((*kind, data.clone()));
+                encoded.push((*kind, data));
+            } else if !referenced {
+                // 第一个可引用的扩展处放 ech_outer_extensions，按外层顺序列出全部可引用的（服务端在外层里顺着往后找）
+                referenced = true;
+                decoded.extend(compressed.iter().cloned());
+                let mut list = Writer::default();
+                list.u8_prefixed(|w| {
+                    for (k, _) in &compressed {
+                        w.u16(*k);
+                    }
+                });
+                encoded.push((ECH_OUTER_EXTENSIONS, list.0));
+            }
+        }
+        let inner_suites = [template.cipher_grease, 0x1301, 0x1302, 0x1303];
+        self.inner = encode(&self.inner_random, &self.session_id, &inner_suites, &decoded);
+        // EncodedClientHelloInner：ClientHello 结构（不含 4B 头）、legacy_session_id 置空，后面补 0（§6.1.3 的推荐填充）
+        let mut plain = encode(&self.inner_random, &[], &inner_suites, &encoded).split_off(4);
+        let name = extensions.iter().find(|e| e.0 == SERVER_NAME).map(|e| e.1.len().saturating_sub(5));
+        let max = self.config.max_name_length as usize;
+        let mut padding = match name {
+            Some(n) => max.saturating_sub(n),
+            None => max + 9,
+        };
+        padding += 31 - ((plain.len() + padding - 1) % 32);
+        plain.resize(plain.len() + padding, 0);
+
+        // 外层：先放全 0 的 payload 算 AAD（ClientHelloOuterAAD = 外层 ClientHello 去掉 4B 头），加密后换上真的
+        let enc = if include_enc { self.enc.clone() } else { vec![] };
+        let suites = template.suites();
+        let placeholder = self.outer_body(&enc, &vec![0; plain.len() + 16]);
+        let aad = encode(&self.outer_random, &self.session_id, &suites, &self.outer_extensions(template, cookie, placeholder))
+            .split_off(4);
+        let payload = self.sealer.seal(&aad, &plain).map_err(std::io::Error::other)?;
+        let body = self.outer_body(&enc, &payload);
+        if include_enc {
+            self.first_outer = body.clone();
+        }
+        self.outer = encode(&self.outer_random, &self.session_id, &suites, &self.outer_extensions(template, cookie, body));
+        Ok(())
+    }
+}
+
+/// 内层的 supported_versions：只留 GREASE 与 TLS 1.3（RFC 9849 §6.1：内层不得声明 1.2 及以下）
+fn inner_versions(outer: &[u8]) -> Vec<u8> {
+    let is_grease = |v: u16| v & 0x0F0F == 0x0A0A && v >> 12 == (v >> 4) & 0x0F;
+    let mut w = Writer::default();
+    w.u8_prefixed(|w| {
+        for c in outer[1..].chunks(2) {
+            let v = u16::from_be_bytes([c[0], c[1]]);
+            if v == 0x0304 || is_grease(v) {
+                w.u16(v);
+            }
+        }
+    });
+    w.0
 }
 
 fn server_name_body(name: &str) -> Vec<u8> {
@@ -344,7 +522,7 @@ mod tests {
         let m2 = retry.message(&[1; 32], &[2; 32], Some(b"cookie"));
         let ext2 = extensions(&m2);
         assert_eq!(ext2.len(), ext.len() + 1);
-        assert!(ext2.iter().any(|e| e.0 == COOKIE && e.1 == b"\x00\x06cookie"[2..]));
+        assert!(ext2.iter().any(|e| e.0 == COOKIE && e.1 == b"\x00\x06cookie"));
         let same: Vec<_> = ext2.iter().filter(|e| e.0 != COOKIE && e.0 != KEY_SHARE).collect();
         let before: Vec<_> = ext.iter().filter(|e| e.0 != KEY_SHARE).collect();
         assert_eq!(same, before);

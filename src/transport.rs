@@ -119,6 +119,7 @@ impl Tls {
             server_name: self.server_name(),
             alpn: self.config().alpn_protocols.clone(),
             peer,
+            ech: None,
         }));
         Ok(())
     }
@@ -134,9 +135,13 @@ impl Tls {
             cfg.dangerous().set_certificate_verifier(v.clone());
         }
         cfg.alpn_protocols = self.config().alpn_protocols.clone();
-        // 自己的 TLS 还没做 ECH：带 ECH 的握手走 rustls（不带浏览器指纹）
+        // 浏览器指纹：自己的 TLS 发 ECH（外层 ClientHello 也是 Chrome 的样子）
+        let browser = match &self.browser {
+            Some(b) => Some(b.with_ech(Arc::new(crate::ech::ClientConfig::select(&mode.bytes)?))),
+            None => None,
+        };
         Ok(Self {
-            browser: None,
+            browser,
             roots: self.roots.clone(),
             verify_override: self.verify_override.clone(),
             ech: None,

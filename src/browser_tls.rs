@@ -34,6 +34,12 @@ impl Browser {
     pub fn new(config: chrome_tls::Config) -> Self {
         Self { config }
     }
+    /// 同一个节点带上选好的 ECH 配置
+    pub fn with_ech(&self, ech: Arc<crate::ech::ClientConfig>) -> Self {
+        let mut config = self.config.clone();
+        config.ech = Some(ech);
+        Self { config }
+    }
     /// `switch`：Vision / Miu 的直通开关，自己的 TLS 读写都按记录边界切
     pub async fn connect(&self, raw: BoxStream, switch: Option<Arc<Switch>>) -> io::Result<BoxStream> {
         Ok(Box::new(chrome_tls::connect(&self.config, raw, switch).await?))

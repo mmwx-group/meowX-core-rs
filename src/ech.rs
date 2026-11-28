@@ -36,7 +36,7 @@ pub struct Plan {
     fixed: Option<Selected>,
     cached: Mutex<Option<(Instant, Selected)>>,
 }
-fn decode(bytes: &[u8]) -> io::Result<Selected> {
+pub(crate) fn decode(bytes: &[u8]) -> io::Result<Selected> {
     Ok(Selected{mode:EchConfig::new(EchConfigListBytes::from(bytes), hpke::SUITES).map_err(io::Error::other)?,bytes:bytes.to_vec()})
 }
 impl Options {
@@ -118,8 +118,11 @@ impl Plan {
     }
 }
 
-/// Only rustls emits this error after authenticating the outer handshake.
+/// 服务端拒绝 ECH、外层握手已按 public_name 认证完之后给的新配置（rustls 与自己的浏览器指纹 TLS 各报各的错）
 pub fn retry(err: &io::Error) -> Option<Selected> {
+    if let Some(rejected) = err.get_ref()?.downcast_ref::<crate::chrome_tls::EchRejected>() {
+        return decode(rejected.0.as_deref()?).ok();
+    }
     let rustls::Error::PeerIncompatible(
         rustls::PeerIncompatible::ServerRejectedEncryptedClientHello(Some(configs)),
     ) = err.get_ref()?.downcast_ref::<rustls::Error>()?
@@ -185,3 +188,133 @@ fn https_ech(answer: &[u8], mut pos: usize) -> Option<(u32, &[u8])> {
     }
     best.map(|(_, ttl, list)| (ttl, list))
 }
+
+/// 自己的浏览器指纹 TLS（`chrome_tls`）用的 ECH 配置（RFC 9849 §4，同 MeowX iOS 客户端的 ECH.swift）：从 ECHConfigList 里
+/// 按顺序选第一份能用的——版本 0xfe0d、KEM 是 X25519 / P-256、对称套件是 HKDF-SHA256 配 AES-128-GCM / AES-256-GCM /
+/// ChaCha20-Poly1305（与 rustls 那条路用同一套 HPKE）、public_name 像个域名、没有不认识的强制扩展
+pub struct ClientConfig {
+    /// 整份 ECHConfig（含 version 与 length）：HPKE 的 info 是 "tls ech" ‖ 0x00 ‖ 它
+    raw: Vec<u8>,
+    pub config_id: u8,
+    public_key: Vec<u8>,
+    pub kdf: u16,
+    pub aead: u16,
+    pub max_name_length: u8,
+    /// 外层 ClientHello 的 SNI；ECH 被拒时证书按它校验
+    pub public_name: String,
+    suite: &'static dyn tokio_rustls::rustls::crypto::hpke::Hpke,
+}
+impl ClientConfig {
+    pub fn select(list: &[u8]) -> io::Result<Self> {
+        let malformed = || invalid("malformed ECH config list");
+        let total = word(list, 0).ok_or_else(malformed)? as usize;
+        if total != list.len() - 2 {
+            return Err(malformed());
+        }
+        let mut pos = 2;
+        while pos < list.len() {
+            let version = word(list, pos).ok_or_else(malformed)?;
+            let len = word(list, pos + 2).ok_or_else(malformed)? as usize;
+            let raw = list.get(pos..pos + 4 + len).ok_or_else(malformed)?;
+            pos += 4 + len;
+            if version == 0xFE0D {
+                if let Some(config) = Self::parse(raw).ok_or_else(malformed)? {
+                    return Ok(config);
+                }
+            }
+        }
+        Err(invalid("no supported ECH config (KEM / cipher suite / public name)"))
+    }
+
+    /// 结构坏了是 None；结构对但用不了是 Some(None)
+    fn parse(raw: &[u8]) -> Option<Option<Self>> {
+        let mut p = 4;
+        let take = |p: &mut usize, n: usize| -> Option<&[u8]> {
+            let v = raw.get(*p..*p + n)?;
+            *p += n;
+            Some(v)
+        };
+        let config_id = take(&mut p, 1)?[0];
+        let kem = word(raw, p)?;
+        p += 2;
+        let n = word(raw, p)? as usize;
+        p += 2;
+        let public_key = take(&mut p, n)?.to_vec();
+        let n = word(raw, p)? as usize;
+        p += 2;
+        let suites = take(&mut p, n)?;
+        if suites.len() % 4 != 0 {
+            return None;
+        }
+        let max_name_length = take(&mut p, 1)?[0];
+        let n = take(&mut p, 1)?[0] as usize;
+        let public_name = String::from_utf8(take(&mut p, n)?.to_vec()).ok();
+        let n = word(raw, p)? as usize;
+        p += 2;
+        let extensions = take(&mut p, n)?;
+        if p != raw.len() {
+            return None;
+        }
+        let mut i = 0;
+        let mut mandatory = false;
+        while i < extensions.len() {
+            let kind = word(extensions, i)?;
+            let n = word(extensions, i + 2)? as usize;
+            extensions.get(i + 4..i + 4 + n)?;
+            mandatory |= kind & 0x8000 != 0;
+            i += 4 + n;
+        }
+        let Some(public_name) = public_name.filter(|n| dns_name(n)) else {
+            return Some(None);
+        };
+        if mandatory {
+            return Some(None);
+        }
+        // hpke::SUITES 的顺序：X25519 × (AES-128, AES-256, ChaCha20)，P-256 × 同上；KDF 都是 HKDF-SHA256
+        let base = match (kem, public_key.len()) {
+            (0x0020, 32) => 0,
+            (0x0010, 65) => 3,
+            _ => return Some(None),
+        };
+        let Some((kdf, aead)) = suites
+            .chunks(4)
+            .map(|c| (u16::from_be_bytes([c[0], c[1]]), u16::from_be_bytes([c[2], c[3]])))
+            .find(|(kdf, aead)| *kdf == 1 && (1..=3).contains(aead))
+        else {
+            return Some(None);
+        };
+        Some(Some(Self {
+            raw: raw.to_vec(),
+            config_id,
+            public_key,
+            kdf,
+            aead,
+            max_name_length,
+            public_name,
+            suite: hpke::SUITES[base + aead as usize - 1],
+        }))
+    }
+
+    /// 这次握手的 HPKE 发送方上下文：返回 enc（发送方临时公钥）与加密器。第一个 ClientHello 用它加密，
+    /// HelloRetryRequest 之后的第二个接着用同一个上下文（RFC 9849 §6.1.5）
+    pub fn sealer(&self) -> io::Result<(Vec<u8>, Box<dyn tokio_rustls::rustls::crypto::hpke::HpkeSealer>)> {
+        let mut info = b"tls ech\0".to_vec();
+        info.extend_from_slice(&self.raw);
+        let key = tokio_rustls::rustls::crypto::hpke::HpkePublicKey(self.public_key.clone());
+        let (enc, sealer) = self.suite.setup_sealer(&info, &key).map_err(io::Error::other)?;
+        Ok((enc.0, sealer))
+    }
+}
+
+/// public_name 的粗检（同 Go crypto/tls）：至少两段，字母数字与连字符，不以连字符开头结尾
+fn dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').count() > 1
+        && name.split('.').all(|l| {
+            !l.is_empty()
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+}
+

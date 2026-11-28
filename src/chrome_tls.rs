@@ -9,7 +9,7 @@
 //! - 读一次只读一条完整的记录，不预读：Vision / Miu 的直通（`Switch`）能在任意记录边界来回切
 //! - 只握 TLS 1.3：服务端选了 TLS 1.2 就报错（Chrome 也声明 1.2，但代理服务端都支持 1.3）
 use crate::{
-    chrome_hello::{self as hello, Template},
+    chrome_hello::{self as hello, EchHello, Template},
     reality::Reality,
     record_tls::Switch,
     transport::BoxStream,
@@ -46,17 +46,53 @@ const HELLO_RETRY: [u8; 32] = [
 ];
 
 /// 服务端怎么认证
+#[derive(Clone)]
 pub enum Peer {
     /// CA 链 + 主机名（或证书固定 / 跳过，由传进来的校验器决定），CertificateVerify 签名照验
     Standard(Arc<dyn ServerCertVerifier>),
     Reality(Reality),
 }
 
+#[derive(Clone)]
 pub struct Config {
     pub server_name: String,
     /// 空 = 照 Chrome 声明 h2 / http/1.1
     pub alpn: Vec<Vec<u8>>,
     pub peer: Peer,
+    /// ECH（RFC 9849）：选好的一份配置；None 时 ClientHello 里是 ECH GREASE
+    pub ech: Option<Arc<crate::ech::ClientConfig>>,
+}
+
+/// 服务端没接受 ECH（RFC 9849 §6.1.6）：外层握手已按 public_name 认证完、回了 ech_required。带着服务端在 EncryptedExtensions
+/// 里给的新配置（ECHConfigList；没给是 None），调用方拿它重连一次（`ech::retry`）
+#[derive(Debug)]
+pub struct EchRejected(pub Option<Vec<u8>>);
+impl std::fmt::Display for EchRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(if self.0.is_some() {
+            "TLS: server rejected ECH and sent new configs"
+        } else {
+            "TLS: server rejected ECH"
+        })
+    }
+}
+impl std::error::Error for EchRejected {}
+
+/// accept_confirmation（RFC 9849 §7.2）：HKDF-Expand-Label(HKDF-Extract(0, ClientHelloInner.random), label, 摘要, 8)
+fn ech_confirmation(suite: Suite, inner_random: &[u8; 32], transcript: &[u8], label: &[u8]) -> Vec<u8> {
+    let prk = suite.extract(&[], inner_random);
+    suite.expand_label(&prk, label, digest::digest(suite.hash, transcript).as_ref(), 8)
+}
+/// message_hash(ClientHello1)：走过 HelloRetryRequest 时握手摘要里代替第一个 ClientHello 的那条
+fn message_hash(suite: Suite, client_hello: &[u8]) -> Vec<u8> {
+    let mut synthetic = vec![254, 0, 0, suite.hash_len() as u8];
+    synthetic.extend_from_slice(digest::digest(suite.hash, client_hello).as_ref());
+    synthetic
+}
+/// 某个扩展的内容在消息里的下标范围（`find` 拿到的切片指向消息内部）
+fn range_in(message: &[u8], part: &[u8]) -> std::ops::Range<usize> {
+    let start = part.as_ptr() as usize - message.as_ptr() as usize;
+    start..start + part.len()
 }
 
 fn bad(what: &str) -> io::Error {
@@ -588,7 +624,15 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     // REALITY：session_id 先置 0 拼出整个 ClientHello，再用单独那份 X25519 的私钥算认证写回 session_id
     // （服务端先找 group = X25519 的 share，没有才取混合 share 的尾 32 字节）
     let session_id = if reality.is_some() { [0; 32] } else { hello::random_bytes::<32>() };
-    let mut client_hello = template.message(&random, &session_id, None);
+    // ECH：发外层（SNI 是 public_name，真正的 ClientHello 加密在里面）；REALITY 不会同时带 ECH
+    let mut ech = match &config.ech {
+        Some(c) if reality.is_none() => Some(EchHello::new(c.clone(), &template, session_id, random)?),
+        _ => None,
+    };
+    let mut client_hello = match &ech {
+        Some(e) => e.outer.clone(),
+        None => template.message(&random, &session_id, None),
+    };
     let proof = match reality {
         Some(r) => Some(r.seal(&shares.x25519, &mut client_hello)?),
         None => None,
@@ -618,6 +662,8 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     };
     let mut server_hello = read_plain_message(&mut io, &mut plain).await?;
     let mut retry: Option<(Vec<u8>, Vec<u8>)> = None; // (HelloRetryRequest, 第二个 ClientHello)
+    // ECH：HelloRetryRequest 也接受了 ECH 时内层的那一份（第一个内层, HRR, 第二个内层），内层握手摘要用它
+    let mut inner_retry: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = None;
     let mut sent_ccs = false;
     let first_hello = client_hello.clone();
     {
@@ -652,7 +698,26 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
             } else if cookie.is_none() {
                 return Err(bad("malformed HelloRetryRequest"));
             }
-            let second = template.message(&random, &session_id, cookie.as_deref());
+            let second = match &mut ech {
+                Some(e) => {
+                    // HRR 里带对了确认值 = 服务端接受了 ECH，内外两份一起重编；否则按外层继续（之后以 EchRejected 结束）
+                    let hrr_suite = suite(sh.suite).unwrap();
+                    let accepted = find(&sh.extensions, hello::ECH).filter(|v| v.len() == 8).is_some_and(|value| {
+                        let mut zeroed = server_hello.clone();
+                        zeroed[range_in(&server_hello, value)].fill(0);
+                        let mut transcript = message_hash(hrr_suite, &e.inner);
+                        transcript.extend_from_slice(&zeroed);
+                        ech_confirmation(hrr_suite, &e.inner_random, &transcript, b"hrr ech accept confirmation") == value
+                    });
+                    let first_inner = e.inner.clone();
+                    e.retry(&template, cookie.as_deref(), accepted)?;
+                    if accepted {
+                        inner_retry = Some((first_inner, server_hello.clone(), e.inner.clone()));
+                    }
+                    e.outer.clone()
+                }
+                None => template.message(&random, &session_id, cookie.as_deref()),
+            };
             // 兼容模式（RFC 8446 附录 D.4）：Chrome 收到 HRR 后先发一条 CCS 再发第二个 ClientHello
             let mut out = vec![CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1, HANDSHAKE, 3, 3];
             out.extend_from_slice(&(second.len() as u16).to_be_bytes());
@@ -694,14 +759,50 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
         return Err(bad("unexpected key share group"));
     }
 
-    // 握手摘要：走过 HRR 的是 message_hash(CH1) ‖ HRR ‖ CH2 ‖ SH（RFC 8446 §4.4.1）
+    // ECH：ServerHello random 末 8 字节是不是内层握手的确认值（RFC 9849 §7.2）。是 = 接受，之后全按内层走；
+    // 否 = 拒绝，按外层握完、以 public_name 校验证书，然后 ech_required 中止
+    let mut ech_accepted = false;
+    let mut ech_rejected = false;
+    if let Some(e) = &ech {
+        if retry.is_some() && inner_retry.is_none() {
+            ech_rejected = true; // HRR 已经没接受
+        } else {
+            let mut prefix = match &inner_retry {
+                Some((first, hrr, second)) => [message_hash(suite, first), hrr.clone(), second.clone()].concat(),
+                None => e.inner.clone(),
+            };
+            let mut zeroed = server_hello.clone();
+            zeroed[30..38].fill(0);
+            prefix.extend_from_slice(&zeroed);
+            if ech_confirmation(suite, &e.inner_random, &prefix, b"ech accept confirmation") == server_hello[30..38] {
+                ech_accepted = true;
+            } else if inner_retry.is_some() {
+                return Err(bad("ECH accepted in HelloRetryRequest but not in ServerHello"));
+            } else {
+                ech_rejected = true;
+            }
+        }
+    }
+    // 证书按哪个名字校验：ECH 被拒时是外层的 public_name（RFC 9849 §6.1.6）
+    let certificate_name = match &ech {
+        Some(e) if ech_rejected => e.public_name().to_string(),
+        _ => config.server_name.clone(),
+    };
+    let mut ech_retry_configs = None;
+
+    // 握手摘要：走过 HRR 的是 message_hash(CH1) ‖ HRR ‖ CH2 ‖ SH（RFC 8446 §4.4.1）；ECH 接受时用内层的 ClientHello
     let mut transcript = Transcript(digest::Context::new(suite.hash));
-    if let Some((hrr, second)) = &retry {
-        let mut synthetic = vec![254, 0, 0, suite.hash_len() as u8];
-        synthetic.extend_from_slice(digest::digest(suite.hash, &first_hello).as_ref());
-        transcript.update(&synthetic);
+    let flight = match (&inner_retry, &retry) {
+        (Some(inner), _) if ech_accepted => Some(inner.clone()),
+        (_, Some((hrr, second))) => Some((first_hello.clone(), hrr.clone(), second.clone())),
+        _ => None,
+    };
+    if let Some((first, hrr, second)) = &flight {
+        transcript.update(&message_hash(suite, first));
         transcript.update(hrr);
         transcript.update(second);
+    } else if ech_accepted {
+        transcript.update(&ech.as_ref().unwrap().inner);
     } else {
         transcript.update(&client_hello);
     }
@@ -751,6 +852,10 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
                         }
                     }
                     alps = find(&extensions, hello::ALPS).is_some();
+                    // ECH 被拒：服务端可能在这里给新的配置（retry_configs，就是一份 ECHConfigList）
+                    if ech_rejected {
+                        ech_retry_configs = find(&extensions, hello::ECH).map(<[u8]>::to_vec);
+                    }
                 }
                 // CertificateRequest：没有客户端证书，Finished 前回一个空的 Certificate
                 13 => {
@@ -795,7 +900,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     let signature = DigitallySignedStruct::read_bytes(&signature).map_err(|_| bad("bad CertificateVerify"))?;
     match (&config.peer, &proof) {
         (Peer::Standard(verifier), _) => {
-            let name = ServerName::try_from(config.server_name.clone()).map_err(io::Error::other)?;
+            let name = ServerName::try_from(certificate_name).map_err(io::Error::other)?;
             let intermediates: Vec<_> = certificates[1..].iter().map(|c| CertificateDer::from(c.clone())).collect();
             verifier
                 .verify_server_cert(&leaf, &intermediates, &name, &[], UnixTime::now())
@@ -815,6 +920,19 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
             .map_err(io::Error::other)?;
         }
         (Peer::Reality(_), None) => unreachable!(),
+    }
+
+    // ECH 被拒（RFC 9849 §6.1.6）：外层已认证到 public_name，回 ech_required 中止（用客户端握手密钥加密，不发 Finished），
+    // 把服务端给的 retry_configs 交给调用方重连
+    if ech_rejected {
+        let mut out = vec![];
+        if !sent_ccs {
+            out.extend_from_slice(&[CHANGE_CIPHER_SPEC, 3, 3, 0, 1, 1]);
+        }
+        Direction::new(suite, client_hs).seal(ALERT, &[2, 121], &mut out)?;
+        let _ = io.write_all(&out).await;
+        let _ = io.flush().await;
+        return Err(io::Error::new(io::ErrorKind::ConnectionRefused, EchRejected(ech_retry_configs)));
     }
 
     // 应用流量密钥（摘要含服务端 Finished）
@@ -1151,6 +1269,59 @@ mod tests {
             assert_eq!(frame[3], 4, "{site}: first frame should be SETTINGS");
             eprintln!("{site}: ok");
         }
+        Ok(())
+    }
+
+    /// 对 Go crypto/tls 的 ECH 服务端（会话里用标准库写的测试程序）：配置对时接受、服务端看到的是真 SNI；只认 P-256 的那个先回
+    /// HelloRetryRequest 再接受；配置错时被拒、外层按 public_name 认证完，拿服务端给的新配置重连就接受。
+    /// ECH_ANY / ECH_P256 = 两个监听地址，ECH_GOOD / ECH_BAD = base64 的 ECHConfigList，ECH_ROOT = 自签证书 PEM 的路径
+    #[tokio::test]
+    #[ignore = "requires a local ECH server"]
+    async fn ech_loopback() -> io::Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let env = |k: &str| std::env::var(k).map_err(io::Error::other);
+        let root = std::fs::read_to_string(env("ECH_ROOT")?)?;
+        let list = |k: &str| -> io::Result<crate::ech::Selected> {
+            crate::ech::decode(&STANDARD.decode(env(k)?).map_err(io::Error::other)?)
+        };
+        let mut tls = Tls::with_trust("inner.example.test".into(), &[root], &[], None, false)?;
+        tls.set_profile(Some("chrome"))?;
+        async fn line(tls: &Tls, addr: &str) -> io::Result<String> {
+            let tcp = tokio::net::TcpStream::connect(addr).await?;
+            let mut c = tls.connect(Box::new(tcp)).await?;
+            let mut got = String::new();
+            c.read_to_string(&mut got).await?;
+            Ok(got)
+        }
+        for server in ["ECH_ANY", "ECH_P256"] {
+            let got = line(&tls.encrypted(list("ECH_GOOD")?)?, &env(server)?).await?;
+            assert_eq!(got.trim(), "inner.example.test ECH=true", "{server}");
+        }
+        let err = line(&tls.encrypted(list("ECH_BAD")?)?, &env("ECH_ANY")?).await.unwrap_err();
+        let retry = crate::ech::retry(&err).ok_or_else(|| io::Error::other(format!("no retry configs: {err}")))?;
+        let got = line(&tls.encrypted(retry)?, &env("ECH_ANY")?).await?;
+        assert_eq!(got.trim(), "inner.example.test ECH=true");
+        Ok(())
+    }
+
+    /// Cloudflare 的真实 ECH：ECH_CF = crypto.cloudflare.com 的 HTTPS 记录里的 ech（base64）。/cdn-cgi/trace 里 sni=encrypted
+    /// 说明服务端是从内层 ClientHello 拿到的 SNI
+    #[tokio::test]
+    #[ignore = "requires internet access"]
+    async fn cloudflare_ech() -> io::Result<()> {
+        use base64::{engine::general_purpose::STANDARD, Engine};
+        let list = STANDARD.decode(std::env::var("ECH_CF").map_err(io::Error::other)?).map_err(io::Error::other)?;
+        let mut tls = Tls::with_trust("crypto.cloudflare.com".into(), &[], &["http/1.1".into()], None, false)?;
+        tls.set_profile(Some("chrome"))?;
+        let tls = tls.encrypted(crate::ech::decode(&list)?)?;
+        let tcp = tokio::net::TcpStream::connect(("crypto.cloudflare.com", 443)).await?;
+        let mut c = tls.connect(Box::new(tcp)).await?;
+        c.write_all(b"GET /cdn-cgi/trace HTTP/1.1\r\nHost: crypto.cloudflare.com\r\nConnection: close\r\n\r\n").await?;
+        c.flush().await?;
+        let mut got = String::new();
+        c.read_to_string(&mut got).await?;
+        eprintln!("{}", got.lines().filter(|l| l.starts_with("sni=") || l.starts_with("tls=") || l.starts_with("http=")).collect::<Vec<_>>().join(" "));
+        assert!(got.contains("sni=encrypted"), "{got}");
         Ok(())
     }
 }
