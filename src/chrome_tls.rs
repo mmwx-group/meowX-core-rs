@@ -7,7 +7,7 @@
 //!   压缩证书（brotli，RFC 8879）先解压；REALITY 按叶证书的 HMAC 认证
 //! - ALPS：服务端回了 application_settings，就在 Finished 前补一条自己的 EncryptedExtensions（不回的话服务端收到 Finished 就断）
 //! - 读一次只读一条完整的记录，不预读：Vision / Miu 的直通（`Switch`）能在任意记录边界来回切
-//! - 只握 TLS 1.3：服务端选了 TLS 1.2 就报错（Chrome 也声明 1.2，但代理服务端都支持 1.3）
+//! - 服务端只肯 TLS 1.2 时接着握 1.2（`chrome_tls12.rs`，ECDHE + AEAD）；REALITY 与 ECH 只有 1.3
 use crate::{
     chrome_hello::{self as hello, EchHello, Template},
     reality::Reality,
@@ -29,6 +29,9 @@ use tokio_rustls::rustls::{
     DigitallySignedStruct,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
+
+#[path = "chrome_tls12.rs"]
+mod tls12;
 
 const CHANGE_CIPHER_SPEC: u8 = 20;
 const ALERT: u8 = 21;
@@ -156,9 +159,15 @@ impl Suite {
 }
 
 /// 一个方向的记录加解密：密钥、IV、序号（nonce = IV ⊕ 序号）
+/// 记录格式：TLS 1.3（内层类型、IV ⊕ 序号），或 TLS 1.2 的 AES-GCM（4 字节隐式 salt ‖ 8 字节显式 nonce，RFC 5288）与
+/// ChaCha20-Poly1305（IV ⊕ 序号，RFC 7905）；1.2 的 AAD 是 序号 ‖ 类型 ‖ 版本 ‖ 明文长度
+enum Format {
+    Tls13 { suite: Suite, secret: Vec<u8> },
+    Tls12Gcm,
+    Tls12Chacha,
+}
 struct Direction {
-    suite: Suite,
-    secret: Vec<u8>,
+    format: Format,
     key: aead::LessSafeKey,
     iv: [u8; 12],
     seq: u64,
@@ -168,51 +177,115 @@ impl Direction {
         let key = suite.expand_label(&secret, b"key", &[], suite.aead.key_len());
         let iv = suite.expand_label(&secret, b"iv", &[], 12);
         Self {
-            suite,
             key: aead::LessSafeKey::new(aead::UnboundKey::new(suite.aead, &key).expect("AEAD key length")),
             iv: iv.try_into().unwrap(),
-            secret,
+            format: Format::Tls13 { suite, secret },
             seq: 0,
         }
     }
+    /// TLS 1.2：`iv` 是 key_block 里这一侧的 IV（GCM 4 字节 salt，ChaCha20 12 字节）
+    fn tls12(algorithm: &'static aead::Algorithm, key: &[u8], iv: &[u8]) -> Self {
+        let mut full = [0; 12];
+        full[..iv.len()].copy_from_slice(iv);
+        Self {
+            format: if iv.len() == 4 { Format::Tls12Gcm } else { Format::Tls12Chacha },
+            key: aead::LessSafeKey::new(aead::UnboundKey::new(algorithm, key).expect("AEAD key length")),
+            iv: full,
+            seq: 0,
+        }
+    }
+    fn is_tls12(&self) -> bool {
+        !matches!(self.format, Format::Tls13 { .. })
+    }
     /// KeyUpdate：application_traffic_secret_N+1 = HKDF-Expand-Label(secret_N, "traffic upd", "", Hash.length)
     fn update(&mut self) {
-        let next = self.suite.derive(&self.secret, b"traffic upd", &[]);
-        *self = Self::new(self.suite, next);
-    }
-    fn nonce(&mut self) -> io::Result<aead::Nonce> {
-        let mut nonce = self.iv;
-        for (n, s) in nonce[4..].iter_mut().zip(self.seq.to_be_bytes()) {
-            *n ^= s;
+        if let Format::Tls13 { suite, secret } = &self.format {
+            let next = suite.derive(secret, b"traffic upd", &[]);
+            *self = Self::new(*suite, next);
         }
-        self.seq = self.seq.checked_add(1).ok_or_else(|| bad("record sequence exhausted"))?;
-        Ok(aead::Nonce::assume_unique_for_key(nonce))
+    }
+    /// 这条记录的序号（用完加一）与 nonce
+    fn next(&mut self) -> io::Result<(u64, aead::Nonce)> {
+        let seq = self.seq;
+        self.seq = seq.checked_add(1).ok_or_else(|| bad("record sequence exhausted"))?;
+        let mut nonce = self.iv;
+        if matches!(self.format, Format::Tls12Gcm) {
+            nonce[4..].copy_from_slice(&seq.to_be_bytes());
+        } else {
+            for (n, s) in nonce[4..].iter_mut().zip(seq.to_be_bytes()) {
+                *n ^= s;
+            }
+        }
+        Ok((seq, aead::Nonce::assume_unique_for_key(nonce)))
+    }
+    fn tls12_aad(seq: u64, kind: u8, len: usize) -> [u8; 13] {
+        let mut aad = [0; 13];
+        aad[..8].copy_from_slice(&seq.to_be_bytes());
+        aad[8..].copy_from_slice(&[kind, 3, 3, (len >> 8) as u8, len as u8]);
+        aad
     }
     /// 加密成一条完整的记录（含 5B 头）追加到 `out`
     fn seal(&mut self, kind: u8, plaintext: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let len = plaintext.len() + 1 + self.suite.aead.tag_len();
-        let header = [APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
-        let at = out.len();
-        out.extend_from_slice(&header);
-        out.extend_from_slice(plaintext);
-        out.push(kind);
-        let mut body = out.split_off(at + 5);
-        let nonce = self.nonce()?;
+        let tag = self.key.algorithm().tag_len();
+        let (seq, nonce) = self.next()?;
+        let (header, mut body, aad): ([u8; 5], Vec<u8>, Vec<u8>) = match self.format {
+            Format::Tls13 { .. } => {
+                let len = plaintext.len() + 1 + tag;
+                let header = [APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
+                let mut body = plaintext.to_vec();
+                body.push(kind);
+                (header, body, header.to_vec())
+            }
+            Format::Tls12Gcm | Format::Tls12Chacha => {
+                let explicit = if matches!(self.format, Format::Tls12Gcm) { 8 } else { 0 };
+                let len = explicit + plaintext.len() + tag;
+                (
+                    [kind, 3, 3, (len >> 8) as u8, len as u8],
+                    plaintext.to_vec(),
+                    Self::tls12_aad(seq, kind, plaintext.len()).to_vec(),
+                )
+            }
+        };
         self.key
-            .seal_in_place_append_tag(nonce, aead::Aad::from(header), &mut body)
+            .seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut body)
             .map_err(|_| bad("encrypt failed"))?;
+        out.extend_from_slice(&header);
+        if matches!(self.format, Format::Tls12Gcm) {
+            out.extend_from_slice(&seq.to_be_bytes());
+        }
         out.extend_from_slice(&body);
         Ok(())
     }
-    /// 解一条记录的内容，返回（内层类型, 明文）
+    /// 解一条记录的内容，返回（类型, 明文）：1.3 是内层类型，1.2 是记录头上的类型
     fn open(&mut self, header: [u8; 5], mut body: Vec<u8>) -> io::Result<(u8, Vec<u8>)> {
-        let nonce = self.nonce()?;
+        let tag = self.key.algorithm().tag_len();
+        let (seq, mut nonce) = self.next()?;
+        let aad = match self.format {
+            Format::Tls13 { .. } => header.to_vec(),
+            Format::Tls12Gcm | Format::Tls12Chacha => {
+                if matches!(self.format, Format::Tls12Gcm) {
+                    // 显式 nonce 以收到的为准（发送方不一定用序号）
+                    if body.len() < 8 {
+                        return Err(bad("record too short"));
+                    }
+                    let mut n = self.iv;
+                    n[4..].copy_from_slice(&body[..8]);
+                    nonce = aead::Nonce::assume_unique_for_key(n);
+                    body.drain(..8);
+                }
+                let len = body.len().checked_sub(tag).ok_or_else(|| bad("record too short"))?;
+                Self::tls12_aad(seq, header[0], len).to_vec()
+            }
+        };
         let n = self
             .key
-            .open_in_place(nonce, aead::Aad::from(header), &mut body)
+            .open_in_place(nonce, aead::Aad::from(aad), &mut body)
             .map_err(|_| bad("bad record MAC"))?
             .len();
         body.truncate(n);
+        if self.is_tls12() {
+            return Ok((header[0], body));
+        }
         while body.last() == Some(&0) {
             body.pop();
         }
@@ -436,6 +509,26 @@ pub struct Stream {
 }
 
 impl Stream {
+    fn new(io: BoxStream, recv: Direction, send: Direction, switch: Option<Arc<Switch>>) -> Self {
+        Self {
+            io,
+            recv,
+            send,
+            header: [0; 5],
+            header_read: 0,
+            body: vec![],
+            body_read: 0,
+            plain: vec![],
+            plain_at: 0,
+            post_handshake: vec![],
+            eof: false,
+            out: vec![],
+            out_at: 0,
+            close_sent: false,
+            switch,
+        }
+    }
+
     fn at_record_boundary(&self) -> bool {
         self.header_read == 0
     }
@@ -481,7 +574,8 @@ impl Stream {
         self.post_handshake.extend_from_slice(data);
         while let Some(message) = next_message(&mut self.post_handshake) {
             match message[0] {
-                4 => {}
+                // NewSessionTicket（不做会话恢复）、HelloRequest（TLS 1.2 的重协商请求，不重协商）
+                0 | 4 => {}
                 24 => {
                     self.recv.update();
                     if message.get(4) == Some(&1) {
@@ -545,7 +639,7 @@ impl AsyncRead for Stream {
             if header[0] == CHANGE_CIPHER_SPEC {
                 continue;
             }
-            if header[0] != APPLICATION_DATA {
+            if header[0] != APPLICATION_DATA && !this.recv.is_tls12() {
                 return Poll::Ready(Err(bad("unexpected plaintext record")));
             }
             let (kind, data) = this.recv.open(header, body)?;
@@ -729,15 +823,25 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
             server_hello = read_plain_message(&mut io, &mut plain).await?;
         }
     }
-    if !plain.is_empty() {
-        return Err(bad("unexpected data after ServerHello"));
-    }
     let sh = parse_server_hello(&server_hello)?;
     if sh.random == HELLO_RETRY {
         return Err(bad("second HelloRetryRequest"));
     }
+    // 没有 supported_versions：服务端只肯 TLS 1.2，接着握 1.2（REALITY 与 ECH 要求 1.3）
+    if find(&sh.extensions, hello::SUPPORTED_VERSIONS).is_none() && retry.is_none() {
+        let verifier = match &config.peer {
+            Peer::Standard(v) if ech.is_none() => v,
+            Peer::Standard(_) => return Err(bad("server chose TLS 1.2; ECH needs TLS 1.3")),
+            Peer::Reality(_) => return Err(bad("REALITY server chose TLS 1.2")),
+        };
+        return tls12::handshake(config, verifier, io, switch, &client_hello, &server_hello, plain, &random, &offered_alpn)
+            .await;
+    }
     if find(&sh.extensions, hello::SUPPORTED_VERSIONS) != Some(&[3, 4]) {
-        return Err(bad("server chose TLS 1.2; browser fingerprints need TLS 1.3"));
+        return Err(bad("unsupported TLS version"));
+    }
+    if !plain.is_empty() {
+        return Err(bad("unexpected data after ServerHello"));
     }
     if sh.session_id != session_id {
         return Err(bad("ServerHello session ID mismatch"));
@@ -970,23 +1074,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     io.write_all(&out).await?;
     io.flush().await?;
 
-    Ok(Stream {
-        io,
-        recv: Direction::new(suite, server_ap),
-        send: Direction::new(suite, client_ap),
-        header: [0; 5],
-        header_read: 0,
-        body: vec![],
-        body_read: 0,
-        plain: vec![],
-        plain_at: 0,
-        post_handshake: vec![],
-        eof: false,
-        out: vec![],
-        out_at: 0,
-        close_sent: false,
-        switch,
-    })
+    Ok(Stream::new(io, Direction::new(suite, server_ap), Direction::new(suite, client_ap), switch))
 }
 
 /// TLS 1.3 Certificate 消息里的证书（DER），叶证书在前
@@ -1038,13 +1126,20 @@ mod tests {
 
     /// 本机 rustls 服务端：自签 localhost 证书；`tweak` 改套件 / 组 / 客户端证书等
     fn server(tweak: impl FnOnce(&mut rustls::crypto::CryptoProvider)) -> (String, Vec<u8>, rustls::ServerConfig) {
+        server_with(&rustls::version::TLS13, tweak)
+    }
+
+    fn server_with(
+        version: &'static rustls::SupportedProtocolVersion,
+        tweak: impl FnOnce(&mut rustls::crypto::CryptoProvider),
+    ) -> (String, Vec<u8>, rustls::ServerConfig) {
         let pair = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
         let der = pair.cert.der().to_vec();
         let key = PrivatePkcs8KeyDer::from(pair.signing_key.serialize_der());
         let mut provider = rustls::crypto::ring::default_provider();
         tweak(&mut provider);
         let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
-            .with_protocol_versions(&[&rustls::version::TLS13])
+            .with_protocol_versions(&[version])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(vec![CertificateDer::from(der.clone())], key.into())
@@ -1101,6 +1196,28 @@ mod tests {
             let (pem, _, cfg) = server(|p| p.cipher_suites.retain(|s| s.suite() == suite));
             round_trip(&client(&pem, None), cfg).await.unwrap();
         }
+    }
+
+    /// 服务端只肯 TLS 1.2：三种 AEAD 套件、三种 ECDHE 组都握得上，证书链照验，数据双向通、close_notify 照收
+    #[tokio::test]
+    async fn tls12_only_servers_get_an_ecdhe_aead_handshake() {
+        for suite in [
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
+            rustls::CipherSuite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        ] {
+            for group in [NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1] {
+                let (pem, _, cfg) = server_with(&rustls::version::TLS12, |p| {
+                    p.cipher_suites.retain(|s| s.suite() == suite);
+                    p.kx_groups.retain(|g| g.name() == group);
+                });
+                round_trip(&client(&pem, None), cfg).await.unwrap_or_else(|e| panic!("{suite:?} {group:?}: {e}"));
+            }
+        }
+        // 不信任的证书照样拒
+        let (_, _, cfg) = server_with(&rustls::version::TLS12, |_| {});
+        let (other, _, _) = server(|_| {});
+        assert!(round_trip(&client(&other, None), cfg).await.is_err());
     }
 
     #[tokio::test]
