@@ -47,3 +47,77 @@ fn signed_panel_push_survives_restart_and_stale_ack() {
  });
     panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
 }
+
+/// 主控通知的素材（规格 miaomiaowuC Design/panel-notices.md）：推送来的、换上了的入口切换逐条交出去（带变没变、在不在配置里）；
+/// 连上时的快照、rev 不比手上大的重发不交；不认识的 type 带标题才交。
+#[test]
+fn pushed_entry_changes_and_titled_messages_become_notices() {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    panel::running(false);
+    panel::home(tmp.path()).unwrap();
+    let c = Channel {
+        base: "https://panel.test".into(),
+        token: "t".into(),
+        ..Default::default()
+    };
+    let other = Channel {
+        base: "https://other-panel.test".into(),
+        token: "t".into(),
+        ..Default::default()
+    };
+    panel::action(
+        &json!({"op":"configure","activeSource":c.base,"channels":[&c,&other]}),
+        None,
+    )
+    .unwrap();
+    let _ = panel::test_notices(&[]);
+    let nodes = [("HK.test.", 443)];
+    let push = |ch: &Channel, v: Value| {
+        panel::test_apply(ch, v, now()).unwrap();
+        panel::test_notices(&nodes)
+    };
+    let entry = |ips: Value, names: Value, reason: &str, ips_changed: bool, ports_changed: bool, in_config: bool| {
+        json!({"kind":"entry","base":c.base,"server":"hk.test","ips":ips,"names":names,"reason":reason,
+            "ipsChanged":ips_changed,"portsChanged":ports_changed,"inConfig":in_config})
+    };
+    // 连上时的快照：不是刚发生的事
+    assert!(push(&c, json!({"type":"entry_snapshot","ready":true,"entries":[{"server":"hk.test","chainId":1,"ips":["203.0.113.7"],"rev":100}]})).is_empty());
+    // 推送：IP 真的变了；重复的 IP 只算一个，名称表里不在新集合里的那一项不带
+    assert_eq!(
+        push(&c, json!({"type":"entry_failover","domain":"HK.test.","healthyIPs":["203.0.113.8","203.0.113.8"],"chainId":1,"rev":200,
+            "reason":" 入口故障 ","names":{"203.0.113.8":"香港 B","203.0.113.7":"香港 A"}})),
+        vec![entry(json!(["203.0.113.8"]), json!({"203.0.113.8":"香港 B"}), "入口故障", true, false, true)]
+    );
+    // 同一组 IP 换了个 rev 的重发：交过去，但标着没变
+    assert_eq!(
+        push(&c, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":["203.0.113.8"],"chainId":1,"rev":300})),
+        vec![entry(json!(["203.0.113.8"]), json!({}), "", false, false, true)]
+    );
+    // rev 不比手上大（旧的、同一个 rev 的重发）：不交
+    assert!(push(&c, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":["203.0.113.9"],"chainId":1,"rev":250})).is_empty());
+    assert!(push(&c, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":["203.0.113.8"],"chainId":1,"rev":300})).is_empty());
+    // 不在当前配置里的键；不是当前订阅的主控推来的
+    let n = push(&c, json!({"type":"entry_failover","domain":"elsewhere.test","healthyIPs":["203.0.113.1"],"chainId":2,"rev":100}));
+    assert_eq!((n.len(), &n[0]["ipsChanged"], &n[0]["inConfig"]), (1, &json!(true), &json!(false)));
+    let n = push(&other, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":["203.0.113.2"],"chainId":3,"rev":100}));
+    assert_eq!((n.len(), &n[0]["base"], &n[0]["inConfig"]), (1, &json!(other.base), &json!(false)));
+    // 撤销覆盖
+    assert_eq!(
+        push(&c, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":[],"chainId":1,"rev":400})),
+        vec![entry(json!([]), json!({}), "", true, false, true)]
+    );
+    // 入口端口变了、节点端口不在里面：标着端口变了、不在配置里
+    assert_eq!(
+        push(&c, json!({"type":"entry_failover","domain":"hk.test","healthyIPs":["203.0.113.8"],"ports":[8443],"chainId":1,"rev":500})),
+        vec![entry(json!(["203.0.113.8"]), json!({}), "", true, true, false)]
+    );
+    // 不认识的 type：带标题的交，不带的、标题不是字符串的忽略
+    assert!(push(&c, json!({"type":"dashboard_invalidate","x":1})).is_empty());
+    assert!(push(&c, json!({"type":"maintenance","title":5,"body":"x"})).is_empty());
+    assert_eq!(
+        push(&c, json!({"type":"maintenance","title":" 维护通知 ","body":"今晚 2 点重启"})),
+        vec![json!({"kind":"text","base":c.base,"type":"maintenance","title":"维护通知","body":"今晚 2 点重启"})]
+    );
+    panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
+}

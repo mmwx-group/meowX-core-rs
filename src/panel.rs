@@ -80,6 +80,8 @@ struct Hub {
     running: bool,
     serial: u64,
     jobs: BTreeMap<Channel, (u64, JoinHandle<()>, bool)>,
+    /// 主控通知的素材：apply 在锁里攒下，放锁之后由 take_notices 取走发给 Dart（查当前配置要拿 control 的锁，不能在这把锁里拿）
+    notices: Vec<Value>,
 }
 static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
 impl Hub {
@@ -192,11 +194,24 @@ fn status(ch: &Channel, id: u64, on: bool) {
 async fn worker(ch: Channel, id: u64) {
     let Ok(key) = wire::license() else { return };
     let push = |v, at| {
-        let mut h = HUB.lock().unwrap();
-        if !h.jobs.get(&ch).is_some_and(|j| j.0 == id) {
-            return Err(invalid("panel channel superseded"));
+        let (acks, notices) = {
+            let mut h = HUB.lock().unwrap();
+            if !h.jobs.get(&ch).is_some_and(|j| j.0 == id) {
+                return Err(invalid("panel channel superseded"));
+            }
+            let acks = apply(&mut h, &ch, v, at);
+            (acks, std::mem::take(&mut h.notices))
+        };
+        if !notices.is_empty() {
+            let nodes: Vec<_> = crate::control::config()
+                .iter()
+                .flat_map(|cfg| cfg.proxies.iter().map(|p| (host(&p.server), p.port)))
+                .collect();
+            for n in notices {
+                crate::observe::push("meowPanelEvent", notice(n, &nodes))
+            }
         }
-        apply(&mut h, &ch, v, at)
+        acks
     };
     let ws = async {
         let mut delay = 1;
@@ -223,11 +238,30 @@ async fn worker(ch: Channel, id: u64) {
     };
     tokio::join!(ws, poll);
 }
+/// 主控通知的素材（规格 miaomiaowuC Design/panel-notices.md，消息形状同 Go 内核的 panelrt.NoticeEvent）：
+/// 内核只把「刚发生的事」交给 Dart（`meowPanelEvent`），文字、开关、节流与发系统通知都在 Dart。
+/// - 入口切换：经 WS 推来的 entry_failover 换上了（rev 比手上的大）就交一条，带上 IP 变没变、入口端口变没变、
+///   键在不在当前配置里（这一项在这里补全：apply 只知道是不是当前订阅的主控，节点要看当前配置，`nodes` = 各节点的 (server, 端口)）；
+/// - 文字：不认识的 type 带非空 title 的消息。
+///
+/// 连上时的快照与拉取来的（都是 *_snapshot）不交：不是刚发生的事。
+fn notice(mut n: Value, nodes: &[(String, u16)]) -> Value {
+    if n["kind"] == "entry" {
+        let ports = n.as_object_mut().and_then(|o| o.remove("ports"));
+        let ports = ports.as_ref().and_then(Value::as_array);
+        let used = nodes.iter().any(|(server, port)| {
+            n["server"] == server.as_str() && ports.is_none_or(|a| a.iter().any(|v| v == port))
+        });
+        n["inConfig"] = json!(n["inConfig"] == true && used);
+    }
+    n
+}
 fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> {
     let kind = string(&v, "type");
     let mut d = h.disk.clone();
     let mut events = Vec::new();
     let mut acks = Vec::new();
+    let mut notices = Vec::new();
     match kind {
         "sub_snapshot" | "subscription_changed" => {
             let fallback = json!({"key":"","rev":v["rev"]});
@@ -310,6 +344,54 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                     None
                 };
                 let e = json!({"source":c.base,"scope":scope,"server":server,"rev":r,"chainId":chain,"ips":ips,"ports":ports,"names":row["names"],"updatedAt":now()});
+                // 推送来的、rev 比手上大的（或第一次见的键）：交给 Dart 判断要不要通知
+                if !snapshot
+                    && old
+                        .as_ref()
+                        .is_none_or(|o| number(&o["rev"]).unwrap_or(0) < r)
+                {
+                    let ipset = |v: &Value| {
+                        rows(v, "ips")
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect::<BTreeSet<_>>()
+                    };
+                    let portset = |v: &Value| {
+                        v["ports"]
+                            .as_array()
+                            .map(|a| a.iter().filter_map(number).collect::<BTreeSet<_>>())
+                    };
+                    // 第一次见的键：有 IP 就算变了；端口只在覆盖还在用（新旧有一边有 IP）时才算变
+                    let (ips_changed, ports_changed) = match old.as_deref() {
+                        Some(o) => (
+                            ipset(o) != ipset(&e),
+                            portset(o) != portset(&e)
+                                && !(rows(o, "ips").is_empty() && ips.is_empty()),
+                        ),
+                        None => (!ips.is_empty(), false),
+                    };
+                    let mut unique: Vec<&String> = Vec::new();
+                    for ip in &ips {
+                        if !unique.contains(&ip) {
+                            unique.push(ip)
+                        }
+                    }
+                    let names: serde_json::Map<String, Value> = row["names"]
+                        .as_object()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|(k, v)| {
+                            let ip = k.trim().trim_matches(['[', ']']).parse::<IpAddr>().ok()?;
+                            let ip = ip.to_canonical().to_string();
+                            let name = v.as_str()?.trim();
+                            (ips.contains(&ip) && !name.is_empty()).then(|| (ip, json!(name)))
+                        })
+                        .collect();
+                    notices.push(json!({"kind":"entry","base":c.base,"server":server,"ips":unique,"names":names,
+                        "reason":string(row,"reason").trim(),"ipsChanged":ips_changed,"portsChanged":ports_changed,
+                        "ports":e["ports"],"inConfig":d.active_source.as_deref()==Some(c.base.as_str())}));
+                }
                 if let Some(old) = old {
                     *old = e
                 } else {
@@ -328,11 +410,19 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                 });
             }
         }
-        _ => return Ok(acks),
+        _ => {
+            // 不认识的 type：带标题的交给 Dart 发通知，其余照旧忽略
+            let title = string(&v, "title").trim();
+            if !title.is_empty() {
+                h.notices.push(json!({"kind":"text","base":c.base,"type":kind,"title":title,"body":string(&v,"body").trim()}));
+            }
+            return Ok(acks);
+        }
     }
     if d.items != h.disk.items || d.entries != h.disk.entries {
         h.commit(d)?
     }
+    h.notices.extend(notices);
     for item in events {
         crate::observe::push("meowSubChanged", item)
     }
@@ -458,4 +548,13 @@ pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Valu
 #[cfg(test)]
 pub(super) fn test_apply(c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> {
     apply(&mut HUB.lock().unwrap(), c, v, at)
+}
+/// 取走 apply 攒下的通知素材，按「当前配置里的节点」补全（同 worker 里发给 Dart 之前做的）
+#[cfg(test)]
+pub(super) fn test_notices(nodes: &[(&str, u16)]) -> Vec<Value> {
+    let nodes: Vec<_> = nodes.iter().map(|(s, p)| (host(s), *p)).collect();
+    std::mem::take(&mut HUB.lock().unwrap().notices)
+        .into_iter()
+        .map(|n| notice(n, &nodes))
+        .collect()
 }
