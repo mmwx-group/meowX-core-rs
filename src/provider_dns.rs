@@ -136,6 +136,8 @@ pub struct DnsServers {
     pub default: Vec<String>,
     pub direct: Vec<String>,
     pub proxy_server: Vec<String>,
+    /// direct-nameserver-follow-policy：直连解析是否先看 nameserver-policy（只在写了 direct-nameserver 时有用）
+    pub direct_follow_policy: bool,
 }
 impl DnsServers {
     pub fn new(dns: &Value) -> Self {
@@ -144,6 +146,9 @@ impl DnsServers {
             default: servers(&dns["default-nameserver"]),
             direct: servers(&dns["direct-nameserver"]),
             proxy_server: servers(&dns["proxy-server-nameserver"]),
+            direct_follow_policy: dns["direct-nameserver-follow-policy"]
+                .as_bool()
+                .unwrap_or(false),
         }
     }
     /// 直连要拨的域名用哪组：direct-nameserver → default-nameserver → nameserver
@@ -189,5 +194,13 @@ mod chain_tests {
         let only_ns = s(serde_json::json!({"nameserver":["1.1.1.1"]}));
         assert_eq!(only_ns.direct_chain(), ["1.1.1.1"]);
         assert!(s(serde_json::json!({})).direct_chain().is_empty());
+        // direct-nameserver-follow-policy：缺省关，只认布尔值
+        assert!(!all.direct_follow_policy);
+        let follow = |v: serde_json::Value| {
+            s(serde_json::json!({"direct-nameserver-follow-policy": v})).direct_follow_policy
+        };
+        assert!(follow(true.into()));
+        assert!(!follow(false.into()));
+        assert!(!follow("true".into()));
     }
 }
