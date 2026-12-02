@@ -1123,7 +1123,7 @@ impl Config {
                     .cloned()
                     .or_else(|| doc.groups.first().map(|g| g.name.clone()))
             },
-            dns_cache: Default::default(),
+            dns_cache: crate::dns::Cache::new(&doc.dns),
             hosts: crate::dns::Hosts::new(&doc.hosts, &doc.dns)?,
             dns_roots: doc.tls.roots,
             sniffer: crate::sniff::Policy::new(&doc.sniffer,&catalog.rules)?,

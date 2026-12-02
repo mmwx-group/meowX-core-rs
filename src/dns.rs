@@ -3,6 +3,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 mod stream;
 mod quic;
+mod arc;
 #[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
@@ -81,7 +82,7 @@ impl Hosts {
 // Cache wire answers before fake-IP rewriting so policy changes still apply on a hit.
 #[derive(Default)]
 pub struct Cache {
-    entries: std::sync::Mutex<HashMap<(Vec<String>, Vec<u8>), Cached>>,
+    entries: std::sync::Mutex<Store>,
     streams: stream::Pool,
     identity: std::sync::OnceLock<u64>,
     flights: std::sync::Mutex<HashMap<Vec<u8>, std::sync::Weak<tokio::sync::OnceCell<Answer>>>>,
@@ -165,7 +166,83 @@ impl Policy {
             })
     }
 }
+type CacheKey = (Vec<String>, Vec<u8>);
+const CACHE_CAPACITY: usize = 512;
+/// 应答放在哪、满了丢谁：缺省是一张表（先清掉过了旧值期限的，还满就丢最早存的）；
+/// `dns.cache-algorithm: arc` 换成同样容量的 ARC。两种都照 TTL 过期（见 Cache::get）
+enum Store {
+    Map(HashMap<CacheKey, Cached>),
+    Arc(arc::ArcCache<CacheKey, Cached>),
+}
+impl Default for Store {
+    fn default() -> Self {
+        Self::Map(HashMap::new())
+    }
+}
+impl Store {
+    fn get_mut(&mut self, key: &CacheKey) -> Option<&mut Cached> {
+        match self {
+            Self::Map(map) => map.get_mut(key),
+            Self::Arc(arc) => arc.get_mut(key),
+        }
+    }
+    fn remove(&mut self, key: &CacheKey) {
+        match self {
+            Self::Map(map) => {
+                map.remove(key);
+            }
+            Self::Arc(arc) => arc.remove(key),
+        }
+    }
+    fn insert(&mut self, key: CacheKey, value: Cached) {
+        let entries = match self {
+            Self::Map(map) => map,
+            Self::Arc(arc) => return arc.insert(key, value),
+        };
+        if entries.len() >= CACHE_CAPACITY {
+            entries.retain(|_, v| v.stored.elapsed() < v.life + STALE_MAX);
+            if entries.len() >= CACHE_CAPACITY {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.stored)
+                    .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        entries.insert(key, value);
+    }
+    fn clear(&mut self) {
+        match self {
+            Self::Map(map) => map.clear(),
+            Self::Arc(arc) => arc.clear(),
+        }
+    }
+    #[cfg(test)]
+    fn values(&self) -> Box<dyn Iterator<Item = &Cached> + '_> {
+        match self {
+            Self::Map(map) => Box::new(map.values()),
+            Self::Arc(arc) => Box::new(arc.values()),
+        }
+    }
+    #[cfg(test)]
+    fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Cached> + '_> {
+        match self {
+            Self::Map(map) => Box::new(map.values_mut()),
+            Self::Arc(arc) => Box::new(arc.values_mut()),
+        }
+    }
+}
 impl Cache {
+    /// `dns.cache-algorithm`：只有写 `arc` 才换 ARC，没写或写别的（lru）照旧（同 mihomo）
+    pub fn new(dns: &serde_json::Value) -> Self {
+        let cache = Self::default();
+        if dns["cache-algorithm"] == "arc" {
+            *cache.entries.lock().unwrap() = Store::Arc(arc::ArcCache::new(CACHE_CAPACITY));
+        }
+        cache
+    }
     pub fn clear(&self) {
         self.streams.clear();
         self.entries.lock().unwrap().clear();
@@ -266,20 +343,7 @@ impl Cache {
         if (wire[3] & 15 == 3 || !has_type) && negative_ttl.is_none() { return }
         let ttl = ttls.iter().map(|v| v.1).min().unwrap_or(0).min(3600);
         if ttl == 0 || pos != wire.len() { return }
-        let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= 512 {
-            entries.retain(|_, v| v.stored.elapsed() < v.life + STALE_MAX);
-            if entries.len() >= 512 {
-                if let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, v)| v.stored)
-                    .map(|(k, _)| k.clone())
-                {
-                    entries.remove(&oldest);
-                }
-            }
-        }
-        entries.insert(
+        self.entries.lock().unwrap().insert(
             (upstreams.to_vec(), q[2..].to_vec()),
             Cached {
                 source:source.to_owned(),
@@ -776,10 +840,24 @@ async fn resolve_with(
     Err(invalid("no IPv4 address"))
 }
 
-/// 直连要拨的域名：direct-nameserver → default-nameserver → nameserver（不套 nameserver-policy），都没写用系统解析
+/// 直连要拨的域名用哪组上游：direct-nameserver → default-nameserver → nameserver，缺省不套 nameserver-policy。
+/// 写了 direct-nameserver 又开了 `direct-nameserver-follow-policy` 时先看 nameserver-policy（按 hosts 别名指向的名字），
+/// 命中就用它点名的那组（同 mihomo；没写 direct-nameserver 时这个开关不起作用）
+fn direct_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    let (servers, policy) = (&cfg.dns_servers, &cfg.dns_policy);
+    if servers.direct_follow_policy && !servers.direct.is_empty() {
+        let host = cfg.hosts.alias(host).unwrap_or(host);
+        if let Some(matched) = policy.names.select(&policy.sets, host) {
+            return matched;
+        }
+    }
+    servers.direct_chain()
+}
+
+/// 直连要拨的域名：上游见 direct_servers，都没写用系统解析
 pub(crate) async fn resolve_rule(cfg:&Config,host:&str,net:&impl Network)->io::Result<Vec<Ipv4Addr>>{
     crate::dns_trace::start("分流规则解析");
-    resolve_with(cfg,cfg.dns_servers.direct_chain(),host,net).await
+    resolve_with(cfg,direct_servers(cfg,host),host,net).await
 }
 pub async fn resolve_direct(
     cfg: &Config,
@@ -787,7 +865,7 @@ pub async fn resolve_direct(
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("直连解析");
-    resolve_with(cfg, cfg.dns_servers.direct_chain(), host, net).await
+    resolve_with(cfg, direct_servers(cfg, host), host, net).await
 }
 
 /// 节点服务器的域名：proxy-server-nameserver → direct → default → nameserver，都没写用系统解析
@@ -1572,7 +1650,7 @@ pub(crate) async fn direct6(
 ) -> io::Result<std::net::Ipv6Addr> {
     let host = cfg.hosts.alias(host).unwrap_or(host);
     let query = build_query(host, 28).ok_or(invalid("invalid IPv6 query"))?;
-    let configured = cfg.dns_servers.direct_chain();
+    let configured = direct_servers(cfg, host);
     let mut servers = expand(configured);
     if servers.is_empty() && configured.is_empty() {
         servers = SERVERS
@@ -2136,6 +2214,45 @@ mod parity_tests {
                 .unwrap(),
             vec![Ipv4Addr::new(10, 0, 0, 2)]
         );
+    }
+
+    /// direct-nameserver-follow-policy：缺省直连解析不看 nameserver-policy；打开后命中策略的域名用策略点名的上游，
+    /// 没命中的仍用 direct-nameserver；没写 direct-nameserver 时开关不起作用
+    #[tokio::test]
+    async fn direct_resolution_follows_nameserver_policy_only_when_asked() {
+        let direct = fake_dns(Ipv4Addr::new(10, 0, 1, 1)).await;
+        let policy = fake_dns(Ipv4Addr::new(10, 0, 1, 2)).await;
+        let main = fake_dns(Ipv4Addr::new(10, 0, 1, 3)).await;
+        let config = |extra: &str| {
+            let yaml = format!(
+                "hosts: {{'alias.test': 'www.policy.example'}}\ndns: {{nameserver: ['udp://{main}'], nameserver-policy: {{'+.policy.example': 'udp://{policy}'}}{extra}}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let with_direct = |follow: &str| config(&format!(", direct-nameserver: ['udp://{direct}']{follow}"));
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 1, d)];
+
+        let off = with_direct("");
+        assert!(!off.dns_servers.direct_follow_policy);
+        assert_eq!(direct_servers(&off, "www.policy.example"), [format!("udp://{direct}")]);
+        assert_eq!(resolve_direct(&off, "www.policy.example", &NoNet).await.unwrap(), v4(1));
+        assert_eq!(resolve_rule(&off, "www.policy.example", &NoNet).await.unwrap(), v4(1));
+        let explicit_off = with_direct(", direct-nameserver-follow-policy: false");
+        assert_eq!(direct_servers(&explicit_off, "www.policy.example"), [format!("udp://{direct}")]);
+
+        let on = with_direct(", direct-nameserver-follow-policy: true");
+        assert!(on.dns_servers.direct_follow_policy);
+        assert_eq!(direct_servers(&on, "www.policy.example"), [format!("udp://{policy}")]);
+        assert_eq!(direct_servers(&on, "alias.test"), [format!("udp://{policy}")]);
+        assert_eq!(direct_servers(&on, "www.other.example"), [format!("udp://{direct}")]);
+        assert_eq!(resolve_direct(&on, "www.policy.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_rule(&on, "www.policy.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_direct(&on, "www.other.example", &NoNet).await.unwrap(), v4(1));
+
+        // 没写 direct-nameserver：开关不起作用，直连解析照旧用 nameserver、不看策略
+        let no_direct = config(", direct-nameserver-follow-policy: true");
+        assert_eq!(direct_servers(&no_direct, "www.policy.example"), [format!("udp://{main}")]);
+        assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(3));
     }
 
     #[tokio::test]
