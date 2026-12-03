@@ -80,6 +80,28 @@ pub enum Kind {
     Ssh,
 }
 
+impl Kind {
+    /// 配置里的写法（type 字段），记事件、日志用
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Http => "http",
+            Kind::Socks5 => "socks5",
+            Kind::Trojan => "trojan",
+            Kind::Anytls => "anytls",
+            Kind::Ss => "ss",
+            Kind::Snell => "snell",
+            Kind::Mieru => "mieru",
+            Kind::Miu => "miu",
+            Kind::Wireguard => "wireguard",
+            Kind::Tailscale => "tailscale",
+            Kind::Hysteria2 => "hysteria2",
+            Kind::Vless => "vless",
+            Kind::Vmess => "vmess",
+            Kind::Ssh => "ssh",
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Proxy {
@@ -227,6 +249,17 @@ fn proxy_uuid<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<uuid::Uu
 }
 
 impl Proxy {
+    /// 协议与外层，如「miu · tls · 浏览器指纹」「vless · reality」，记连接失败用
+    pub fn describe(&self) -> String {
+        let mut out = self.kind.name().to_owned();
+        if let Some(t) = &self.transport {
+            out.push_str(if t.reality.is_some() { " · reality" } else { " · tls" });
+            if t.browser.is_some() {
+                out.push_str(" · 浏览器指纹");
+            }
+        }
+        out
+    }
     pub fn dial_port(&self) -> io::Result<u16> {
         if let Some((lo, hi)) = self.port_range {
             return Ok(lo + crate::http_carrier::random_index(usize::from(hi - lo) + 1)? as u16);

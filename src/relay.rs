@@ -395,6 +395,14 @@ pub async fn relay_selected(
     tokio::select! {
         result = forward(client,flow,config,network,target,Command::Tcp(remote_name), Vec::new()) => {
             if let (Target::Proxy(i),Some(outcome))=(target,session.as_ref().and_then(|s|s.outcome(&result))) { config.groups.site_feedback(&groups,&config.proxies[i].name,Some(host),outcome); }
+            // 算作节点失败的（没收到节点的任何回应）记进本机事件，重启后还查得到
+            if let (Target::Proxy(i),Err(err))=(target,&result) {
+                if session.as_ref().and_then(|s|s.outcome(&result))==Some(false) {
+                    let p=&config.proxies[i];
+                    let stage=if session.as_ref().is_some_and(|s|s.sent()) {"已发出、没有应答"} else {"建立连接"};
+                    crate::event_log::connection_failed(&p.name,&p.describe(),stage,err);
+                }
+            }
             if let Some(s)=&session{s.finish(&result);}
             if let Err(err)=&result {crate::observe::log("warning",&format!("{} {}",flow.dst,err));}
             result

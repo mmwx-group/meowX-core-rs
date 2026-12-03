@@ -189,6 +189,10 @@ pub fn enabled(on: bool) {
         l.enabled = on;
     }
 }
+/// 现在记账用的网络（安卓：Wi-Fi / 移动网络 / 以太网 / 其他网络；还没拿到时为空）
+pub fn current_network() -> String {
+    LEDGER.lock().unwrap().network.clone()
+}
 pub fn network(label: String) {
     let mut l = LEDGER.lock().unwrap();
     if l.network != label {

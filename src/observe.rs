@@ -365,6 +365,8 @@ impl Traffic {
     pub fn transferred(&self) -> u64 {
         self.entry.counts.up.load(Relaxed) + self.entry.counts.down.load(Relaxed)
     }
+    /// 应用已经往节点发过数据
+    pub fn sent(&self)->bool{self.entry.counts.up.load(Relaxed)>0}
     pub fn outcome(&self,result:&io::Result<()>)->Option<bool>{
         if self.entry.counts.down.load(Relaxed)>0{return Some(true);}
         // 本机 fd / 缓冲区 / 内存耗尽不是节点的问题，不算它失败
