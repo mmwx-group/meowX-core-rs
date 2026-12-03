@@ -642,6 +642,7 @@ static BOOTSTRAP: LazyLock<
 pub fn clear_bootstrap() {
     BOOTSTRAP.lock().unwrap().clear();
     RESOLVED.lock().unwrap().clear();
+    RESOLVED6.lock().unwrap().clear();
 }
 
 /// 只问写成 IP 的明文 UDP / TCP 上游（default-nameserver 按 mihomo 约定就该是 IP）。不经出站、不递归
@@ -879,16 +880,130 @@ pub async fn resolve_direct(
 /// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；没写、没命中、或那组里没有一个
 /// 认得的上游时，照旧 proxy-server-nameserver → direct → default → nameserver。普通查询与直连解析不看这份策略
 fn proxy_server_upstreams<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    proxy_server_policy_match(cfg, host).unwrap_or(cfg.dns_servers.proxy_server_chain())
+}
+
+/// proxy-server-nameserver-policy 对这个域名点名的那组上游；没写、没命中、或那组里没有一个认得的上游时是 None
+fn proxy_server_policy_match<'a>(cfg: &'a Config, host: &str) -> Option<&'a [String]> {
     let policy = &cfg.dns_policy;
-    if !policy.proxy_names.is_empty() {
-        let host = cfg.hosts.alias(host).unwrap_or(host);
-        if let Some(matched) = policy.proxy_names.select(&policy.sets, host) {
-            if matched.iter().any(|entry| supported(entry)) {
-                return matched;
+    if policy.proxy_names.is_empty() {
+        return None;
+    }
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    policy
+        .proxy_names
+        .select(&policy.sets, host)
+        .filter(|matched| matched.iter().any(|entry| supported(entry)))
+}
+
+/// 以前一直用系统解析的那几处节点地址——hysteria2、WireGuard、走 UDP 的节点（SS / SOCKS5 / Mieru 的 UDP）、XHTTP、
+/// 前置节点带不了域名时的 dialer-proxy 出口节点，以及各处节点域名的 AAAA——用哪组上游：命中 proxy-server-nameserver-policy
+/// 用它点名的那组，否则写了 proxy-server-nameserver 就用它；两样都没有是 None，调用处照旧系统解析。
+/// 不像 proxy_server_upstreams 那样再退到 direct / default / nameserver：这几处以前不看 dns 段，nameserver 又常写成经代理查
+/// （#组名），退过去会让没写这两个键的配置换一种解析结果、甚至成环（节点靠自己解析自己）
+fn node_upstreams<'a>(cfg: &'a Config, host: &str) -> Option<&'a [String]> {
+    proxy_server_policy_match(cfg, host).or_else(|| {
+        let written = &cfg.dns_servers.proxy_server;
+        (!written.is_empty()).then_some(written.as_slice())
+    })
+}
+
+/// 上面那几处解析节点服务器域名的 IPv4：上游见 node_upstreams，没有就是原来的系统解析（`net.resolve`，一个字节不变）。
+/// 装箱是为了断开「解析 → 经出站查 DNS → 连节点 → 解析」的类型递归
+pub(crate) fn resolve_node_server<'a>(
+    cfg: &'a Config,
+    host: &'a str,
+    net: &'a impl Network,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<Ipv4Addr>>> + Send + 'a>> {
+    Box::pin(async move {
+        match node_upstreams(cfg, host) {
+            Some(servers) => {
+                crate::dns_trace::start("代理节点解析");
+                resolve_with(cfg, servers, host, net).await
             }
+            None => net.resolve(host).await,
+        }
+    })
+}
+
+/// 节点服务器域名的 IPv6（拨号处在 v4 不通或没有时才问）：同样只在 node_upstreams 有结果时走节点解析，否则原来的 `net.resolve6`
+pub(crate) fn resolve_node_server6<'a>(
+    cfg: &'a Config,
+    host: &'a str,
+    net: &'a impl Network,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<std::net::Ipv6Addr>>> + Send + 'a>> {
+    Box::pin(async move {
+        match node_upstreams(cfg, host) {
+            Some(servers) => {
+                crate::dns_trace::start("代理节点解析");
+                resolve_with6(cfg, servers, host, net).await
+            }
+            None => net.resolve6(host).await,
+        }
+    })
+}
+
+type Resolved6 = HashMap<ResolvedKey, (Vec<std::net::Ipv6Addr>, Instant)>;
+static RESOLVED6: LazyLock<std::sync::Mutex<Resolved6>> = LazyLock::new(Default::default);
+
+/// resolve_with 的 AAAA 版：用指定的一组上游解析 IPv6（并发问，取第一个有 AAAA 记录的应答）；这组展开后为空时用系统解析
+async fn resolve_with6(
+    cfg: &Config,
+    configured: &[String],
+    host: &str,
+    net: &impl Network,
+) -> io::Result<Vec<std::net::Ipv6Addr>> {
+    use std::net::Ipv6Addr;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+        return Ok(vec![ip]);
+    }
+    let v6 = |ips: &[IpAddr]| -> Vec<Ipv6Addr> {
+        ips.iter().filter_map(|ip| if let IpAddr::V6(v) = ip { Some(*v) } else { None }).collect()
+    };
+    if let Some(ips) = cfg.hosts.get(host).map(v6).filter(|v| !v.is_empty()) {
+        return Ok(ips);
+    }
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    let servers = expand(configured);
+    if servers.is_empty() {
+        return net.resolve6(host).await;
+    }
+    let key = (*NETWORK_EPOCH.borrow(), servers.clone(), host.to_ascii_lowercase());
+    if let Some((ips, until)) = RESOLVED6.lock().unwrap().get(&key) {
+        if *until > Instant::now() {
+            return Ok(ips.clone());
         }
     }
-    cfg.dns_servers.proxy_server_chain()
+    let q = build_query(host, 28).ok_or(invalid("invalid hostname"))?;
+    use futures_util::stream::{self, StreamExt};
+    let attempts = stream::iter(servers)
+        .map(|endpoint| {
+            let q = &q;
+            async move { tokio::time::timeout(Duration::from_secs(4), exchange(&endpoint, q, net, cfg, None)).await }
+        })
+        .buffer_unordered(8);
+    tokio::pin!(attempts);
+    while let Some(attempt) = attempts.next().await {
+        let Ok(Ok(reply)) = attempt else { continue };
+        if !matches_question(&reply, &q) || reply[3] & 15 != 0 {
+            continue;
+        }
+        let found: Vec<_> = answer_records(&reply, q.len())
+            .filter_map(|(ip, ttl)| if let IpAddr::V6(v) = ip { Some((v, ttl)) } else { None })
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let ttl = found.iter().map(|v| v.1).min().unwrap_or(60).clamp(30, 600);
+        let ips: Vec<_> = found.into_iter().map(|v| v.0).collect();
+        let mut cache = RESOLVED6.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, (ips.clone(), Instant::now() + Duration::from_secs(ttl.into())));
+        return Ok(ips);
+    }
+    Err(invalid("no IPv6 address"))
 }
 
 /// 节点服务器的域名：上游见 proxy_server_upstreams，都没写用系统解析
@@ -1877,6 +1992,155 @@ mod outbound_tests {
     }
 }
 
+/// 各处「节点服务器域名怎么解析」的测试共用的夹具：三种配置（命中节点策略 / 只写了 proxy-server-nameserver / 两样都没写）
+/// 各配一组本机假上游与一个「系统解析」替身，该用的那个回调用方给的地址，其余回文档保留地址，事后核对谁被问过
+#[cfg(test)]
+pub(crate) mod node_fixture {
+    use super::*;
+    use std::net::Ipv6Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const HOST: &str = "node.airport.example";
+    const WRONG4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 66);
+    const WRONG6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x66);
+
+    /// 「系统解析」的替身：记下被问过什么，回给定的地址
+    #[derive(Clone, Default)]
+    pub(crate) struct System {
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        v4: Vec<Ipv4Addr>,
+        v6: Vec<Ipv6Addr>,
+    }
+    impl Network for System {
+        fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+            Ok(())
+        }
+        async fn resolve(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+            self.asked.lock().unwrap().push(format!("A {host}"));
+            Ok(self.v4.clone())
+        }
+        async fn resolve6(&self, host: &str) -> io::Result<Vec<Ipv6Addr>> {
+            self.asked.lock().unwrap().push(format!("AAAA {host}"));
+            Ok(self.v6.clone())
+        }
+    }
+
+    /// 只回固定 A / AAAA（没给就回空应答）的本机 UDP DNS，按查询类型计数
+    struct Upstream {
+        addr: std::net::SocketAddr,
+        asked: [Arc<AtomicUsize>; 2],
+    }
+    async fn upstream(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Upstream {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let asked = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let counts = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                let Some((_, end, kind)) = crate::mesh_dns::question(&buf[..n]) else { continue };
+                let data = match kind {
+                    1 => {
+                        counts[0].fetch_add(1, Ordering::Relaxed);
+                        v4.map(|ip| ip.octets().to_vec())
+                    }
+                    28 => {
+                        counts[1].fetch_add(1, Ordering::Relaxed);
+                        v6.map(|ip| ip.octets().to_vec())
+                    }
+                    _ => None,
+                };
+                let mut reply = header_reply(&buf[..n], end, 0);
+                if let Some(data) = data {
+                    reply[7] = 1;
+                    reply.extend([0xc0, 12]);
+                    reply.extend(kind.to_be_bytes());
+                    reply.extend([0, 1, 0, 0, 0, 60]);
+                    reply.extend((data.len() as u16).to_be_bytes());
+                    reply.extend(data);
+                }
+                let _ = udp.send_to(&reply, from).await;
+            }
+        });
+        Upstream { addr, asked }
+    }
+
+    pub(crate) struct Scenario {
+        pub label: &'static str,
+        /// 配置里的 dns 段（Null = 整段不写）
+        pub dns: serde_json::Value,
+        pub net: System,
+        right: Option<Upstream>,
+        wrong: Vec<Upstream>,
+    }
+    impl Scenario {
+        /// 带上给定节点的完整配置
+        pub(crate) fn config(&self, proxies: serde_json::Value) -> Arc<Config> {
+            let mut raw = serde_json::json!({"proxies": proxies, "rules": ["MATCH,DIRECT"]});
+            if !self.dns.is_null() {
+                raw["dns"] = self.dns.clone();
+            }
+            Arc::new(Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap())
+        }
+        /// 核对这一种记录（A 或 AAAA）是谁答的：该问的上游问过，别的上游一个没问；
+        /// 两样都没写时问的是系统解析，否则系统解析没被碰过
+        pub(crate) fn check(&self, v6: bool) {
+            let kind = usize::from(v6);
+            let system = format!("{} {HOST}", if v6 { "AAAA" } else { "A" });
+            let asked_system = self.net.asked.lock().unwrap().contains(&system);
+            match &self.right {
+                Some(right) => {
+                    assert!(right.asked[kind].load(Ordering::Relaxed) >= 1, "{}：该用的上游没被问", self.label);
+                    assert!(!asked_system, "{}：不该用系统解析", self.label);
+                }
+                None => assert!(asked_system, "{}：该用系统解析", self.label),
+            }
+            for wrong in &self.wrong {
+                assert_eq!(wrong.asked[kind].load(Ordering::Relaxed), 0, "{}：问了不该问的上游", self.label);
+            }
+        }
+    }
+
+    /// 四种配置。`v4` / `v6` 是「该用的那个解析器」回的地址（None = 这一种记录回空），别的解析器在同一种记录上回文档保留地址
+    pub(crate) async fn scenarios(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Vec<Scenario> {
+        let (wrong4, wrong6) = (v4.map(|_| WRONG4), v6.map(|_| WRONG6));
+        let good_system = System { v4: v4.into_iter().collect(), v6: v6.into_iter().collect(), ..System::default() };
+        let wrong_system = || System { v4: wrong4.into_iter().collect(), v6: wrong6.into_iter().collect(), ..System::default() };
+        let url = |u: &Upstream| format!("udp://{}", u.addr);
+
+        let (right, a, b) = (upstream(v4, v6).await, upstream(wrong4, wrong6).await, upstream(wrong4, wrong6).await);
+        let policy = Scenario {
+            label: "命中节点策略",
+            dns: serde_json::json!({"nameserver":[url(&a)], "proxy-server-nameserver":[url(&b)],
+                "proxy-server-nameserver-policy":{"+.airport.example": url(&right)}}),
+            net: wrong_system(),
+            right: Some(right),
+            wrong: vec![a, b],
+        };
+        let (right, a, b) = (upstream(v4, v6).await, upstream(wrong4, wrong6).await, upstream(wrong4, wrong6).await);
+        let proxy_server = Scenario {
+            label: "只写了 proxy-server-nameserver",
+            dns: serde_json::json!({"nameserver":[url(&a)], "proxy-server-nameserver":[url(&right)],
+                "proxy-server-nameserver-policy":{"+.other.example": url(&b)}}),
+            net: wrong_system(),
+            right: Some(right),
+            wrong: vec![a, b],
+        };
+        // 两样都没写：别的键写得再全（nameserver / direct-nameserver / default-nameserver / nameserver-policy），这几处也照旧用系统解析
+        let a = upstream(wrong4, wrong6).await;
+        let neither = Scenario {
+            label: "策略与 proxy-server-nameserver 都没写",
+            dns: serde_json::json!({"nameserver":[url(&a)], "direct-nameserver":[url(&a)], "default-nameserver":[url(&a)],
+                "nameserver-policy":{"+.airport.example": url(&a)}}),
+            net: good_system.clone(),
+            right: None,
+            wrong: vec![a],
+        };
+        let bare = Scenario { label: "没写 dns 段", dns: serde_json::Value::Null, net: good_system, right: None, wrong: vec![] };
+        vec![policy, proxy_server, neither, bare]
+    }
+}
+
 #[cfg(test)]
 mod parity_tests {
     use super::*;
@@ -2343,6 +2607,40 @@ mod parity_tests {
             ("a.three.example", "10.0.5.2"),
         ] {
             assert_eq!(direct_servers(&cfg, host), [upstream], "{host}");
+        }
+    }
+
+    /// 以前用系统解析的那几处共用的入口：命中节点策略用策略上游，写了 proxy-server-nameserver 用它，
+    /// 两样都没写（哪怕 nameserver 等写得再全）照旧系统解析；A 与 AAAA 同一套
+    #[tokio::test]
+    async fn node_server_resolution_only_leaves_the_system_resolver_when_asked() {
+        use super::node_fixture::{scenarios, HOST};
+        let (v4, v6) = (Ipv4Addr::new(10, 0, 6, 1), "fd00::61".parse::<std::net::Ipv6Addr>().unwrap());
+        for case in scenarios(Some(v4), Some(v6)).await {
+            let cfg = case.config(serde_json::json!([]));
+            assert_eq!(resolve_node_server(&cfg, HOST, &case.net).await.unwrap(), [v4], "{}", case.label);
+            case.check(false);
+            assert_eq!(resolve_node_server6(&cfg, HOST, &case.net).await.unwrap(), [v6], "{}", case.label);
+            case.check(true);
+        }
+        // hosts 里写死的地址先于上游；IPv6 字面量不问任何人
+        let cfg = Config::parse(b"hosts: {'node.airport.example': ['10.0.6.9', 'fd00::69']}\ndns: {proxy-server-nameserver: ['udp://127.0.0.1:9']}\nrules: ['MATCH,DIRECT']\n").unwrap();
+        assert_eq!(resolve_node_server(&cfg, HOST, &NoNet).await.unwrap(), [Ipv4Addr::new(10, 0, 6, 9)]);
+        assert_eq!(resolve_node_server6(&cfg, HOST, &NoNet).await.unwrap(), ["fd00::69".parse::<std::net::Ipv6Addr>().unwrap()]);
+        assert_eq!(resolve_node_server6(&cfg, "[fd00::1]", &NoNet).await.unwrap(), ["fd00::1".parse::<std::net::Ipv6Addr>().unwrap()]);
+    }
+
+    /// relay::dial_host 的 AAAA（v4 解析不出地址时才问）：同样只在命中策略 / 写了 proxy-server-nameserver 时走节点解析
+    #[tokio::test]
+    async fn dialing_a_proxy_server_over_ipv6_uses_the_node_resolver() {
+        use super::node_fixture::{scenarios, HOST};
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else { return };
+        let addr = listener.local_addr().unwrap();
+        for case in scenarios(None, Some(std::net::Ipv6Addr::LOCALHOST)).await {
+            let cfg = case.config(serde_json::json!([]));
+            let stream = crate::relay::dial_host(&cfg, &case.net, HOST, addr.port()).await;
+            assert_eq!(stream.unwrap().peer_addr().unwrap(), addr, "{}", case.label);
+            case.check(true);
         }
     }
 
