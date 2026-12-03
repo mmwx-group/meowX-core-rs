@@ -178,7 +178,8 @@ pub(crate) async fn dial_host(
         Ok(ips)=>match dial_any(net,&endpoints(&mut ips.into_iter().map(std::net::IpAddr::V4)),cfg.tcp_concurrent).await{Ok(s)=>return Ok(s),Err(e)=>last=e},
         Err(e)=>last=e,
     }
-    if cfg.ipv6 {if let Ok(ips)=net.resolve6(cfg.hosts.alias(host).unwrap_or(host)).await{
+    // AAAA：命中节点策略 / 写了 proxy-server-nameserver 时也走节点解析，否则照旧系统解析（dns::resolve_node_server6）
+    if cfg.ipv6 {if let Ok(ips)=crate::dns::resolve_node_server6(cfg,cfg.hosts.alias(host).unwrap_or(host),net).await{
         match dial_any(net,&endpoints(&mut ips.into_iter().map(std::net::IpAddr::V6)),cfg.tcp_concurrent).await{Ok(s)=>return Ok(s),Err(e)=>last=e}
     }}
     Err(last)
@@ -541,7 +542,8 @@ pub(crate) fn forward<'a, N: Network>(
                         } else {
                             let ips = match ips {
                                 Some(v) => v,
-                                None => network.resolve(&p.server).await?,
+                                // 前置节点带不了域名，出口节点的域名只能在本地解析：与别的节点一样走节点解析
+                                None => crate::dns::resolve_node_server(config, &p.server, network).await?,
                             };
                             (
                                 SocketAddrV4::new(
@@ -599,9 +601,9 @@ async fn xhttp_dial(
                 if matches!(parent,Target::Direct) {
                     let ip = match ip {
                         Some(ip) => ip,
-                        None => match network.resolve(&server).await.unwrap_or_default().first() {
+                        None => match crate::dns::resolve_node_server(config, &server, network).await.unwrap_or_default().first() {
                             Some(ip) => (*ip).into(),
-                            None if config.ipv6 => network.resolve6(&server).await?.into_iter().next().ok_or(invalid("missing XHTTP/3 address"))?.into(),
+                            None if config.ipv6 => crate::dns::resolve_node_server6(config, &server, network).await?.into_iter().next().ok_or(invalid("missing XHTTP/3 address"))?.into(),
                             None => return Err(invalid("missing XHTTP/3 address")),
                         }
                     };
@@ -641,7 +643,8 @@ async fn xhttp_dial(
         } else if let Some(ips) = config.hosts.ipv4(&req.server) {
             ips
         } else {
-            network.resolve(&req.server).await?
+            // 上行与 download-settings 的地址都从这里连，各按自己的域名走节点解析
+            crate::dns::resolve_node_server(config, &req.server, network).await?
         };
         let dst = SocketAddrV4::new(*ips.first().ok_or(invalid("no XHTTP endpoint"))?, req.port);
         if let Target::Proxy(i) = parent {
@@ -1063,6 +1066,95 @@ async fn direct_copy(mut client: crate::observe::Metered, remote: BoxStream) -> 
         to_app.shutdown().await
     };
     join_half_closed(session, upload, download).await
+}
+
+/// relay 里原来用系统解析的三处节点地址——XHTTP 的 TCP 连接、XHTTP/3 的 UDP、前置节点带不了域名时的 dialer-proxy 出口节点——
+/// 用哪个解析器
+#[cfg(test)]
+mod node_dns_tests {
+    use super::*;
+    use crate::dns::node_fixture::{scenarios, HOST};
+
+    fn flow() -> Flow {
+        Flow { src: "10.0.0.2:40000".parse().unwrap(), dst: "198.51.100.1:443".parse().unwrap() }
+    }
+    fn plain_node() -> serde_json::Value {
+        serde_json::json!([{"name":"node","type":"socks5","server":"127.0.0.1","port":1080}])
+    }
+
+    /// XHTTP 每条 TCP 连接（上行与 download-settings 的地址都发同一种请求）：连到节点解析给的地址
+    #[tokio::test]
+    async fn xhttp_tcp_endpoint_resolves_through_the_node_resolver() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        for case in scenarios(Some(Ipv4Addr::LOCALHOST), None).await {
+            let cfg = case.config(plain_node());
+            let (reply, opened) = tokio::sync::oneshot::channel();
+            let open = crate::xhttp::Open::Tcp(crate::xhttp::Dial { server: HOST.into(), port: addr.port(), ech: None, reply });
+            // 解析错了会去连文档保留地址：限时，别让测试挂住
+            let dialed = timeout(Duration::from_secs(5), async {
+                xhttp_dial(open, &cfg.proxies[0], flow(), &cfg, &case.net, vec![0]).await.unwrap();
+                assert!(opened.await.unwrap().is_ok(), "{}", case.label);
+                listener.accept().await.unwrap().1
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{}：没连到节点解析给的地址", case.label));
+            assert!(dialed.ip().is_loopback());
+            case.check(false);
+        }
+    }
+
+    /// XHTTP/3：UDP 的目的地址是节点解析给的；没有 A 记录时退到 AAAA，同一个解析器
+    #[tokio::test]
+    async fn xhttp3_endpoint_resolves_through_the_node_resolver() {
+        let (v4, v6) = (Ipv4Addr::new(10, 0, 8, 1), "fd00::81".parse::<std::net::Ipv6Addr>().unwrap());
+        for (good4, good6) in [(Some(v4), None), (None, Some(v6))] {
+            if good6.is_some() && std::net::UdpSocket::bind("[::]:0").is_err() {
+                continue;
+            }
+            for case in scenarios(good4, good6).await {
+                let cfg = case.config(plain_node());
+                let (reply, opened) = tokio::sync::oneshot::channel();
+                let open = crate::xhttp::Open::Packet { server: HOST.into(), port: 8443, ech: None, reply };
+                xhttp_dial(open, &cfg.proxies[0], flow(), &cfg, &case.net, vec![0]).await.unwrap();
+                let (_socket, peer, _bridge, _ech) = opened.await.unwrap().unwrap();
+                let expected: std::net::IpAddr = match good4 {
+                    Some(ip) => ip.into(),
+                    None => v6.into(),
+                };
+                assert_eq!(peer, std::net::SocketAddr::new(expected, 8443), "{}", case.label);
+                case.check(false);
+                if good6.is_some() {
+                    case.check(true);
+                }
+            }
+        }
+    }
+
+    /// dialer-proxy：前置节点（这里是 SS）带不了域名时出口节点的域名在本地解析，走节点解析。
+    /// 前置节点的端口没人听，解析完连不上就结束——只验解析这一步问的是谁
+    #[tokio::test]
+    async fn dialer_proxy_exit_resolves_through_the_node_resolver() {
+        let closed = {
+            let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            spare.local_addr().unwrap().port()
+        };
+        for case in scenarios(Some(Ipv4Addr::new(10, 0, 8, 2)), None).await {
+            let cfg = case.config(serde_json::json!([
+                {"name":"front","type":"ss","server":"127.0.0.1","port":closed,"cipher":"aes-128-gcm","password":"p"},
+                {"name":"exit","type":"socks5","server":HOST,"port":1080,"dialer-proxy":"front"}
+            ]));
+            let (_app, inner) = tokio::io::duplex(1024);
+            let relayed = timeout(
+                Duration::from_secs(5),
+                forward(crate::observe::Metered::hop(inner), flow(), &cfg, &case.net, Target::Proxy(1), Command::Tcp(None), Vec::new()),
+            )
+            .await
+            .expect("连不上前置节点应当立刻结束");
+            assert!(relayed.is_err(), "{}", case.label);
+            case.check(false);
+        }
+    }
 }
 
 #[cfg(test)]
