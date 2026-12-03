@@ -3,6 +3,7 @@ use std::net::SocketAddrV4;
 use std::sync::Arc;
 mod stream;
 mod quic;
+mod arc;
 #[cfg(test)]
 mod policy_tests;
 #[cfg(test)]
@@ -81,7 +82,7 @@ impl Hosts {
 // Cache wire answers before fake-IP rewriting so policy changes still apply on a hit.
 #[derive(Default)]
 pub struct Cache {
-    entries: std::sync::Mutex<HashMap<(Vec<String>, Vec<u8>), Cached>>,
+    entries: std::sync::Mutex<Store>,
     streams: stream::Pool,
     identity: std::sync::OnceLock<u64>,
     flights: std::sync::Mutex<HashMap<Vec<u8>, std::sync::Weak<tokio::sync::OnceCell<Answer>>>>,
@@ -94,6 +95,8 @@ struct Answer {
 pub struct Policy {
     rules: Vec<response::Rule>,
     names: crate::provider_dns::NameserverPolicy,
+    /// proxy-server-nameserver-policy：只在解析节点服务器的域名时看（见 proxy_server_upstreams），普通查询不看
+    proxy_names: crate::provider_dns::NameserverPolicy,
     lazy: bool,
     respect_rules: bool,
     prefer_h3: bool,
@@ -118,8 +121,12 @@ impl Policy {
         };
         for value in ["default-nameserver", "nameserver", "fallback", "direct-nameserver", "proxy-server-nameserver"]
             .iter().map(|k| &dns[*k])
-            .chain(dns["nameserver-policy"].as_object().into_iter().flat_map(|m| m.values())) {
+            .chain(dns["nameserver-policy"].as_object().into_iter().flat_map(|m| m.values()))
+            .chain(dns["proxy-server-nameserver-policy"].as_object().into_iter().flat_map(|m| m.values())) {
             for endpoint in strings(value) { response::Params::parse(&endpoint)?; }
+        }
+        if crate::provider_dns::proxy_server_policy_lacks_nameserver(dns) {
+            crate::observe::log("warning", crate::provider_dns::PROXY_SERVER_POLICY_LACKS_NAMESERVER);
         }
         let mut domains = strings(&filter["domain"]);
         domains.extend(
@@ -130,6 +137,7 @@ impl Policy {
         Ok(Self {
             rules: response::Rule::parse(dns)?,
             names: crate::provider_dns::NameserverPolicy::new(dns),
+            proxy_names: crate::provider_dns::NameserverPolicy::proxy_server(dns),
             lazy: dns["fallback-lazy-query"].as_bool().unwrap_or(false),
             prefer_h3: dns["prefer-h3"].as_bool().unwrap_or(false),
             respect_rules: dns["respect-rules"].as_bool().unwrap_or(false),
@@ -165,7 +173,83 @@ impl Policy {
             })
     }
 }
+type CacheKey = (Vec<String>, Vec<u8>);
+const CACHE_CAPACITY: usize = 512;
+/// 应答放在哪、满了丢谁：缺省是一张表（先清掉过了旧值期限的，还满就丢最早存的）；
+/// `dns.cache-algorithm: arc` 换成同样容量的 ARC。两种都照 TTL 过期（见 Cache::get）
+enum Store {
+    Map(HashMap<CacheKey, Cached>),
+    Arc(arc::ArcCache<CacheKey, Cached>),
+}
+impl Default for Store {
+    fn default() -> Self {
+        Self::Map(HashMap::new())
+    }
+}
+impl Store {
+    fn get_mut(&mut self, key: &CacheKey) -> Option<&mut Cached> {
+        match self {
+            Self::Map(map) => map.get_mut(key),
+            Self::Arc(arc) => arc.get_mut(key),
+        }
+    }
+    fn remove(&mut self, key: &CacheKey) {
+        match self {
+            Self::Map(map) => {
+                map.remove(key);
+            }
+            Self::Arc(arc) => arc.remove(key),
+        }
+    }
+    fn insert(&mut self, key: CacheKey, value: Cached) {
+        let entries = match self {
+            Self::Map(map) => map,
+            Self::Arc(arc) => return arc.insert(key, value),
+        };
+        if entries.len() >= CACHE_CAPACITY {
+            entries.retain(|_, v| v.stored.elapsed() < v.life + STALE_MAX);
+            if entries.len() >= CACHE_CAPACITY {
+                if let Some(oldest) = entries
+                    .iter()
+                    .min_by_key(|(_, v)| v.stored)
+                    .map(|(k, _)| k.clone())
+                {
+                    entries.remove(&oldest);
+                }
+            }
+        }
+        entries.insert(key, value);
+    }
+    fn clear(&mut self) {
+        match self {
+            Self::Map(map) => map.clear(),
+            Self::Arc(arc) => arc.clear(),
+        }
+    }
+    #[cfg(test)]
+    fn values(&self) -> Box<dyn Iterator<Item = &Cached> + '_> {
+        match self {
+            Self::Map(map) => Box::new(map.values()),
+            Self::Arc(arc) => Box::new(arc.values()),
+        }
+    }
+    #[cfg(test)]
+    fn values_mut(&mut self) -> Box<dyn Iterator<Item = &mut Cached> + '_> {
+        match self {
+            Self::Map(map) => Box::new(map.values_mut()),
+            Self::Arc(arc) => Box::new(arc.values_mut()),
+        }
+    }
+}
 impl Cache {
+    /// `dns.cache-algorithm`：只有写 `arc` 才换 ARC，没写或写别的（lru）照旧（同 mihomo）
+    pub fn new(dns: &serde_json::Value) -> Self {
+        let cache = Self::default();
+        if dns["cache-algorithm"] == "arc" {
+            *cache.entries.lock().unwrap() = Store::Arc(arc::ArcCache::new(CACHE_CAPACITY));
+        }
+        cache
+    }
     pub fn clear(&self) {
         self.streams.clear();
         self.entries.lock().unwrap().clear();
@@ -266,20 +350,7 @@ impl Cache {
         if (wire[3] & 15 == 3 || !has_type) && negative_ttl.is_none() { return }
         let ttl = ttls.iter().map(|v| v.1).min().unwrap_or(0).min(3600);
         if ttl == 0 || pos != wire.len() { return }
-        let mut entries = self.entries.lock().unwrap();
-        if entries.len() >= 512 {
-            entries.retain(|_, v| v.stored.elapsed() < v.life + STALE_MAX);
-            if entries.len() >= 512 {
-                if let Some(oldest) = entries
-                    .iter()
-                    .min_by_key(|(_, v)| v.stored)
-                    .map(|(k, _)| k.clone())
-                {
-                    entries.remove(&oldest);
-                }
-            }
-        }
-        entries.insert(
+        self.entries.lock().unwrap().insert(
             (upstreams.to_vec(), q[2..].to_vec()),
             Cached {
                 source:source.to_owned(),
@@ -571,6 +642,7 @@ static BOOTSTRAP: LazyLock<
 pub fn clear_bootstrap() {
     BOOTSTRAP.lock().unwrap().clear();
     RESOLVED.lock().unwrap().clear();
+    RESOLVED6.lock().unwrap().clear();
 }
 
 /// 只问写成 IP 的明文 UDP / TCP 上游（default-nameserver 按 mihomo 约定就该是 IP）。不经出站、不递归
@@ -776,10 +848,24 @@ async fn resolve_with(
     Err(invalid("no IPv4 address"))
 }
 
-/// 直连要拨的域名：direct-nameserver → default-nameserver → nameserver（不套 nameserver-policy），都没写用系统解析
+/// 直连要拨的域名用哪组上游：direct-nameserver → default-nameserver → nameserver，缺省不套 nameserver-policy。
+/// 写了 direct-nameserver 又开了 `direct-nameserver-follow-policy` 时先看 nameserver-policy（按 hosts 别名指向的名字），
+/// 命中就用它点名的那组（同 mihomo；没写 direct-nameserver 时这个开关不起作用）
+fn direct_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    let (servers, policy) = (&cfg.dns_servers, &cfg.dns_policy);
+    if servers.direct_follow_policy && !servers.direct.is_empty() {
+        let host = cfg.hosts.alias(host).unwrap_or(host);
+        if let Some(matched) = policy.names.select(&policy.sets, host) {
+            return matched;
+        }
+    }
+    servers.direct_chain()
+}
+
+/// 直连要拨的域名：上游见 direct_servers，都没写用系统解析
 pub(crate) async fn resolve_rule(cfg:&Config,host:&str,net:&impl Network)->io::Result<Vec<Ipv4Addr>>{
     crate::dns_trace::start("分流规则解析");
-    resolve_with(cfg,cfg.dns_servers.direct_chain(),host,net).await
+    resolve_with(cfg,direct_servers(cfg,host),host,net).await
 }
 pub async fn resolve_direct(
     cfg: &Config,
@@ -787,17 +873,147 @@ pub async fn resolve_direct(
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("直连解析");
-    resolve_with(cfg, cfg.dns_servers.direct_chain(), host, net).await
+    resolve_with(cfg, direct_servers(cfg, host), host, net).await
 }
 
-/// 节点服务器的域名：proxy-server-nameserver → direct → default → nameserver，都没写用系统解析
+/// 节点服务器的域名用哪组上游：先看 proxy-server-nameserver-policy（按 hosts 别名指向的名字；域名 / geosite: / rule-set:
+/// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；没写、没命中、或那组里没有一个
+/// 认得的上游时，照旧 proxy-server-nameserver → direct → default → nameserver。普通查询与直连解析不看这份策略
+fn proxy_server_upstreams<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    proxy_server_policy_match(cfg, host).unwrap_or(cfg.dns_servers.proxy_server_chain())
+}
+
+/// proxy-server-nameserver-policy 对这个域名点名的那组上游；没写、没命中、或那组里没有一个认得的上游时是 None
+fn proxy_server_policy_match<'a>(cfg: &'a Config, host: &str) -> Option<&'a [String]> {
+    let policy = &cfg.dns_policy;
+    if policy.proxy_names.is_empty() {
+        return None;
+    }
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    policy
+        .proxy_names
+        .select(&policy.sets, host)
+        .filter(|matched| matched.iter().any(|entry| supported(entry)))
+}
+
+/// 以前一直用系统解析的那几处节点地址——hysteria2、WireGuard、走 UDP 的节点（SS / SOCKS5 / Mieru 的 UDP）、XHTTP、
+/// 前置节点带不了域名时的 dialer-proxy 出口节点，以及各处节点域名的 AAAA——用哪组上游：命中 proxy-server-nameserver-policy
+/// 用它点名的那组，否则写了 proxy-server-nameserver 就用它；两样都没有是 None，调用处照旧系统解析。
+/// 不像 proxy_server_upstreams 那样再退到 direct / default / nameserver：这几处以前不看 dns 段，nameserver 又常写成经代理查
+/// （#组名），退过去会让没写这两个键的配置换一种解析结果、甚至成环（节点靠自己解析自己）
+fn node_upstreams<'a>(cfg: &'a Config, host: &str) -> Option<&'a [String]> {
+    proxy_server_policy_match(cfg, host).or_else(|| {
+        let written = &cfg.dns_servers.proxy_server;
+        (!written.is_empty()).then_some(written.as_slice())
+    })
+}
+
+/// 上面那几处解析节点服务器域名的 IPv4：上游见 node_upstreams，没有就是原来的系统解析（`net.resolve`，一个字节不变）。
+/// 装箱是为了断开「解析 → 经出站查 DNS → 连节点 → 解析」的类型递归
+pub(crate) fn resolve_node_server<'a>(
+    cfg: &'a Config,
+    host: &'a str,
+    net: &'a impl Network,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<Ipv4Addr>>> + Send + 'a>> {
+    Box::pin(async move {
+        match node_upstreams(cfg, host) {
+            Some(servers) => {
+                crate::dns_trace::start("代理节点解析");
+                resolve_with(cfg, servers, host, net).await
+            }
+            None => net.resolve(host).await,
+        }
+    })
+}
+
+/// 节点服务器域名的 IPv6（拨号处在 v4 不通或没有时才问）：同样只在 node_upstreams 有结果时走节点解析，否则原来的 `net.resolve6`
+pub(crate) fn resolve_node_server6<'a>(
+    cfg: &'a Config,
+    host: &'a str,
+    net: &'a impl Network,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Vec<std::net::Ipv6Addr>>> + Send + 'a>> {
+    Box::pin(async move {
+        match node_upstreams(cfg, host) {
+            Some(servers) => {
+                crate::dns_trace::start("代理节点解析");
+                resolve_with6(cfg, servers, host, net).await
+            }
+            None => net.resolve6(host).await,
+        }
+    })
+}
+
+type Resolved6 = HashMap<ResolvedKey, (Vec<std::net::Ipv6Addr>, Instant)>;
+static RESOLVED6: LazyLock<std::sync::Mutex<Resolved6>> = LazyLock::new(Default::default);
+
+/// resolve_with 的 AAAA 版：用指定的一组上游解析 IPv6（并发问，取第一个有 AAAA 记录的应答）；这组展开后为空时用系统解析
+async fn resolve_with6(
+    cfg: &Config,
+    configured: &[String],
+    host: &str,
+    net: &impl Network,
+) -> io::Result<Vec<std::net::Ipv6Addr>> {
+    use std::net::Ipv6Addr;
+    if let Ok(ip) = host.trim_matches(['[', ']']).parse::<Ipv6Addr>() {
+        return Ok(vec![ip]);
+    }
+    let v6 = |ips: &[IpAddr]| -> Vec<Ipv6Addr> {
+        ips.iter().filter_map(|ip| if let IpAddr::V6(v) = ip { Some(*v) } else { None }).collect()
+    };
+    if let Some(ips) = cfg.hosts.get(host).map(v6).filter(|v| !v.is_empty()) {
+        return Ok(ips);
+    }
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    let servers = expand(configured);
+    if servers.is_empty() {
+        return net.resolve6(host).await;
+    }
+    let key = (*NETWORK_EPOCH.borrow(), servers.clone(), host.to_ascii_lowercase());
+    if let Some((ips, until)) = RESOLVED6.lock().unwrap().get(&key) {
+        if *until > Instant::now() {
+            return Ok(ips.clone());
+        }
+    }
+    let q = build_query(host, 28).ok_or(invalid("invalid hostname"))?;
+    use futures_util::stream::{self, StreamExt};
+    let attempts = stream::iter(servers)
+        .map(|endpoint| {
+            let q = &q;
+            async move { tokio::time::timeout(Duration::from_secs(4), exchange(&endpoint, q, net, cfg, None)).await }
+        })
+        .buffer_unordered(8);
+    tokio::pin!(attempts);
+    while let Some(attempt) = attempts.next().await {
+        let Ok(Ok(reply)) = attempt else { continue };
+        if !matches_question(&reply, &q) || reply[3] & 15 != 0 {
+            continue;
+        }
+        let found: Vec<_> = answer_records(&reply, q.len())
+            .filter_map(|(ip, ttl)| if let IpAddr::V6(v) = ip { Some((v, ttl)) } else { None })
+            .collect();
+        if found.is_empty() {
+            continue;
+        }
+        let ttl = found.iter().map(|v| v.1).min().unwrap_or(60).clamp(30, 600);
+        let ips: Vec<_> = found.into_iter().map(|v| v.0).collect();
+        let mut cache = RESOLVED6.lock().unwrap();
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, (ips.clone(), Instant::now() + Duration::from_secs(ttl.into())));
+        return Ok(ips);
+    }
+    Err(invalid("no IPv6 address"))
+}
+
+/// 节点服务器的域名：上游见 proxy_server_upstreams，都没写用系统解析
 pub async fn resolve_proxy_server(
     cfg: &Config,
     host: &str,
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("代理节点解析");
-    resolve_with(cfg, cfg.dns_servers.proxy_server_chain(), host, net).await
+    resolve_with(cfg, proxy_server_upstreams(cfg, host), host, net).await
 }
 
 /// mihomo 写法 `地址#出站&参数=值`：`#` 之后按 `&` 分段，不带 `=` 的那段是出站名，带 `=` 的是参数（ecs / h3 等，这里不认、忽略）。
@@ -1572,7 +1788,7 @@ pub(crate) async fn direct6(
 ) -> io::Result<std::net::Ipv6Addr> {
     let host = cfg.hosts.alias(host).unwrap_or(host);
     let query = build_query(host, 28).ok_or(invalid("invalid IPv6 query"))?;
-    let configured = cfg.dns_servers.direct_chain();
+    let configured = direct_servers(cfg, host);
     let mut servers = expand(configured);
     if servers.is_empty() && configured.is_empty() {
         servers = SERVERS
@@ -1773,6 +1989,155 @@ mod outbound_tests {
             ),
             Some("节点A")
         );
+    }
+}
+
+/// 各处「节点服务器域名怎么解析」的测试共用的夹具：三种配置（命中节点策略 / 只写了 proxy-server-nameserver / 两样都没写）
+/// 各配一组本机假上游与一个「系统解析」替身，该用的那个回调用方给的地址，其余回文档保留地址，事后核对谁被问过
+#[cfg(test)]
+pub(crate) mod node_fixture {
+    use super::*;
+    use std::net::Ipv6Addr;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub(crate) const HOST: &str = "node.airport.example";
+    const WRONG4: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 66);
+    const WRONG6: Ipv6Addr = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x66);
+
+    /// 「系统解析」的替身：记下被问过什么，回给定的地址
+    #[derive(Clone, Default)]
+    pub(crate) struct System {
+        asked: Arc<std::sync::Mutex<Vec<String>>>,
+        v4: Vec<Ipv4Addr>,
+        v6: Vec<Ipv6Addr>,
+    }
+    impl Network for System {
+        fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+            Ok(())
+        }
+        async fn resolve(&self, host: &str) -> io::Result<Vec<Ipv4Addr>> {
+            self.asked.lock().unwrap().push(format!("A {host}"));
+            Ok(self.v4.clone())
+        }
+        async fn resolve6(&self, host: &str) -> io::Result<Vec<Ipv6Addr>> {
+            self.asked.lock().unwrap().push(format!("AAAA {host}"));
+            Ok(self.v6.clone())
+        }
+    }
+
+    /// 只回固定 A / AAAA（没给就回空应答）的本机 UDP DNS，按查询类型计数
+    struct Upstream {
+        addr: std::net::SocketAddr,
+        asked: [Arc<AtomicUsize>; 2],
+    }
+    async fn upstream(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Upstream {
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = udp.local_addr().unwrap();
+        let asked = [Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0))];
+        let counts = asked.clone();
+        tokio::spawn(async move {
+            let mut buf = [0; 512];
+            while let Ok((n, from)) = udp.recv_from(&mut buf).await {
+                let Some((_, end, kind)) = crate::mesh_dns::question(&buf[..n]) else { continue };
+                let data = match kind {
+                    1 => {
+                        counts[0].fetch_add(1, Ordering::Relaxed);
+                        v4.map(|ip| ip.octets().to_vec())
+                    }
+                    28 => {
+                        counts[1].fetch_add(1, Ordering::Relaxed);
+                        v6.map(|ip| ip.octets().to_vec())
+                    }
+                    _ => None,
+                };
+                let mut reply = header_reply(&buf[..n], end, 0);
+                if let Some(data) = data {
+                    reply[7] = 1;
+                    reply.extend([0xc0, 12]);
+                    reply.extend(kind.to_be_bytes());
+                    reply.extend([0, 1, 0, 0, 0, 60]);
+                    reply.extend((data.len() as u16).to_be_bytes());
+                    reply.extend(data);
+                }
+                let _ = udp.send_to(&reply, from).await;
+            }
+        });
+        Upstream { addr, asked }
+    }
+
+    pub(crate) struct Scenario {
+        pub label: &'static str,
+        /// 配置里的 dns 段（Null = 整段不写）
+        pub dns: serde_json::Value,
+        pub net: System,
+        right: Option<Upstream>,
+        wrong: Vec<Upstream>,
+    }
+    impl Scenario {
+        /// 带上给定节点的完整配置
+        pub(crate) fn config(&self, proxies: serde_json::Value) -> Arc<Config> {
+            let mut raw = serde_json::json!({"proxies": proxies, "rules": ["MATCH,DIRECT"]});
+            if !self.dns.is_null() {
+                raw["dns"] = self.dns.clone();
+            }
+            Arc::new(Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap())
+        }
+        /// 核对这一种记录（A 或 AAAA）是谁答的：该问的上游问过，别的上游一个没问；
+        /// 两样都没写时问的是系统解析，否则系统解析没被碰过
+        pub(crate) fn check(&self, v6: bool) {
+            let kind = usize::from(v6);
+            let system = format!("{} {HOST}", if v6 { "AAAA" } else { "A" });
+            let asked_system = self.net.asked.lock().unwrap().contains(&system);
+            match &self.right {
+                Some(right) => {
+                    assert!(right.asked[kind].load(Ordering::Relaxed) >= 1, "{}：该用的上游没被问", self.label);
+                    assert!(!asked_system, "{}：不该用系统解析", self.label);
+                }
+                None => assert!(asked_system, "{}：该用系统解析", self.label),
+            }
+            for wrong in &self.wrong {
+                assert_eq!(wrong.asked[kind].load(Ordering::Relaxed), 0, "{}：问了不该问的上游", self.label);
+            }
+        }
+    }
+
+    /// 四种配置。`v4` / `v6` 是「该用的那个解析器」回的地址（None = 这一种记录回空），别的解析器在同一种记录上回文档保留地址
+    pub(crate) async fn scenarios(v4: Option<Ipv4Addr>, v6: Option<Ipv6Addr>) -> Vec<Scenario> {
+        let (wrong4, wrong6) = (v4.map(|_| WRONG4), v6.map(|_| WRONG6));
+        let good_system = System { v4: v4.into_iter().collect(), v6: v6.into_iter().collect(), ..System::default() };
+        let wrong_system = || System { v4: wrong4.into_iter().collect(), v6: wrong6.into_iter().collect(), ..System::default() };
+        let url = |u: &Upstream| format!("udp://{}", u.addr);
+
+        let (right, a, b) = (upstream(v4, v6).await, upstream(wrong4, wrong6).await, upstream(wrong4, wrong6).await);
+        let policy = Scenario {
+            label: "命中节点策略",
+            dns: serde_json::json!({"nameserver":[url(&a)], "proxy-server-nameserver":[url(&b)],
+                "proxy-server-nameserver-policy":{"+.airport.example": url(&right)}}),
+            net: wrong_system(),
+            right: Some(right),
+            wrong: vec![a, b],
+        };
+        let (right, a, b) = (upstream(v4, v6).await, upstream(wrong4, wrong6).await, upstream(wrong4, wrong6).await);
+        let proxy_server = Scenario {
+            label: "只写了 proxy-server-nameserver",
+            dns: serde_json::json!({"nameserver":[url(&a)], "proxy-server-nameserver":[url(&right)],
+                "proxy-server-nameserver-policy":{"+.other.example": url(&b)}}),
+            net: wrong_system(),
+            right: Some(right),
+            wrong: vec![a, b],
+        };
+        // 两样都没写：别的键写得再全（nameserver / direct-nameserver / default-nameserver / nameserver-policy），这几处也照旧用系统解析
+        let a = upstream(wrong4, wrong6).await;
+        let neither = Scenario {
+            label: "策略与 proxy-server-nameserver 都没写",
+            dns: serde_json::json!({"nameserver":[url(&a)], "direct-nameserver":[url(&a)], "default-nameserver":[url(&a)],
+                "nameserver-policy":{"+.airport.example": url(&a)}}),
+            net: good_system.clone(),
+            right: None,
+            wrong: vec![a],
+        };
+        let bare = Scenario { label: "没写 dns 段", dns: serde_json::Value::Null, net: good_system, right: None, wrong: vec![] };
+        vec![policy, proxy_server, neither, bare]
     }
 }
 
@@ -2136,6 +2501,233 @@ mod parity_tests {
                 .unwrap(),
             vec![Ipv4Addr::new(10, 0, 0, 2)]
         );
+    }
+
+    /// direct-nameserver-follow-policy：缺省直连解析不看 nameserver-policy；打开后命中策略的域名用策略点名的上游，
+    /// 没命中的仍用 direct-nameserver；没写 direct-nameserver 时开关不起作用
+    #[tokio::test]
+    async fn direct_resolution_follows_nameserver_policy_only_when_asked() {
+        let direct = fake_dns(Ipv4Addr::new(10, 0, 1, 1)).await;
+        let policy = fake_dns(Ipv4Addr::new(10, 0, 1, 2)).await;
+        let main = fake_dns(Ipv4Addr::new(10, 0, 1, 3)).await;
+        let config = |extra: &str| {
+            let yaml = format!(
+                "hosts: {{'alias.test': 'www.policy.example'}}\ndns: {{nameserver: ['udp://{main}'], nameserver-policy: {{'+.policy.example': 'udp://{policy}'}}{extra}}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let with_direct = |follow: &str| config(&format!(", direct-nameserver: ['udp://{direct}']{follow}"));
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 1, d)];
+
+        let off = with_direct("");
+        assert!(!off.dns_servers.direct_follow_policy);
+        assert_eq!(direct_servers(&off, "www.policy.example"), [format!("udp://{direct}")]);
+        assert_eq!(resolve_direct(&off, "www.policy.example", &NoNet).await.unwrap(), v4(1));
+        assert_eq!(resolve_rule(&off, "www.policy.example", &NoNet).await.unwrap(), v4(1));
+        let explicit_off = with_direct(", direct-nameserver-follow-policy: false");
+        assert_eq!(direct_servers(&explicit_off, "www.policy.example"), [format!("udp://{direct}")]);
+
+        let on = with_direct(", direct-nameserver-follow-policy: true");
+        assert!(on.dns_servers.direct_follow_policy);
+        assert_eq!(direct_servers(&on, "www.policy.example"), [format!("udp://{policy}")]);
+        assert_eq!(direct_servers(&on, "alias.test"), [format!("udp://{policy}")]);
+        assert_eq!(direct_servers(&on, "www.other.example"), [format!("udp://{direct}")]);
+        assert_eq!(resolve_direct(&on, "www.policy.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_rule(&on, "www.policy.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_direct(&on, "www.other.example", &NoNet).await.unwrap(), v4(1));
+
+        // 没写 direct-nameserver：开关不起作用，直连解析照旧用 nameserver、不看策略
+        let no_direct = config(", direct-nameserver-follow-policy: true");
+        assert_eq!(direct_servers(&no_direct, "www.policy.example"), [format!("udp://{main}")]);
+        assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(3));
+    }
+
+    /// proxy-server-nameserver-policy：节点服务器的域名命中策略就用策略点名的上游（值是一个或一组，按 hosts 别名指向的名字匹配），
+    /// 没命中用 proxy-server-nameserver；普通查询与直连解析不看这份策略，节点解析也不看 nameserver-policy
+    #[tokio::test]
+    async fn proxy_server_names_follow_their_own_policy() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::fake_ip::configure(&serde_json::Value::Null).unwrap();
+        let main = fake_dns(Ipv4Addr::new(10, 0, 2, 1)).await;
+        let node = fake_dns(Ipv4Addr::new(10, 0, 2, 2)).await;
+        let airport = fake_dns(Ipv4Addr::new(10, 0, 2, 3)).await;
+        let plain = fake_dns(Ipv4Addr::new(10, 0, 2, 4)).await;
+        let yaml = format!(
+            "hosts: {{'alias.test': 'hk.airport.example'}}\ndns: {{nameserver: ['udp://{main}'], nameserver-policy: {{'+.plain.example': 'udp://{plain}'}}, proxy-server-nameserver: ['udp://{node}'], proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}', 'pair.self.example': ['udp://{airport}', 'udp://{plain}'], 'tagged.self.example': 'udp://{airport}#DIRECT'}}}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 2, d)];
+
+        assert_eq!(proxy_server_upstreams(&cfg, "hk.airport.example"), [format!("udp://{airport}")]);
+        assert_eq!(proxy_server_upstreams(&cfg, "HK.Airport.Example."), [format!("udp://{airport}")]);
+        assert_eq!(proxy_server_upstreams(&cfg, "alias.test"), [format!("udp://{airport}")]);
+        assert_eq!(
+            proxy_server_upstreams(&cfg, "pair.self.example"),
+            [format!("udp://{airport}"), format!("udp://{plain}")]
+        );
+        assert_eq!(proxy_server_upstreams(&cfg, "node.self.example"), [format!("udp://{node}")]);
+        // nameserver-policy 里的域名：节点解析不看它
+        assert_eq!(proxy_server_upstreams(&cfg, "www.plain.example"), [format!("udp://{node}")]);
+        assert_eq!(resolve_proxy_server(&cfg, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&cfg, "node.self.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_proxy_server(&cfg, "www.plain.example", &NoNet).await.unwrap(), v4(2));
+        // 上游带 `#出站` 的写法与别处一样认（经代理组查要有生效中的配置，这里只验 #DIRECT）
+        assert_eq!(resolve_proxy_server(&cfg, "tagged.self.example", &NoNet).await.unwrap(), v4(3));
+
+        // 同一个域名走直连解析 / 普通查询时：照旧 nameserver 与 nameserver-policy，不受节点策略影响
+        assert_eq!(resolve_direct(&cfg, "hk.airport.example", &NoNet).await.unwrap(), v4(1));
+        for (host, upstream) in [("hk.airport.example", main), ("www.plain.example", plain)] {
+            let reply = lookup_answer(&cfg, None, &query(host, 1), &NoNet).await.unwrap();
+            assert!(reply.source.contains(&upstream.to_string()), "{host}: {}", reply.source);
+        }
+    }
+
+    /// 域名键逗号并列（从 YAML 一路进来）：节点策略与 nameserver-policy 都按逗号拆成多个模式
+    #[test]
+    fn comma_separated_policy_keys_reach_both_resolvers() {
+        let cfg = Config::parse(
+            b"dns: {nameserver: ['10.0.5.1'], direct-nameserver: ['10.0.5.2'], direct-nameserver-follow-policy: true, proxy-server-nameserver: ['10.0.5.3'], nameserver-policy: {'www.one.example, +.two.example': '10.0.5.4'}, proxy-server-nameserver-policy: {'hk.one.example,+.three.example': ['10.0.5.5']}}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        for (host, upstream) in [
+            ("hk.one.example", "10.0.5.5"),
+            ("a.three.example", "10.0.5.5"),
+            ("three.example", "10.0.5.5"),
+            ("www.one.example", "10.0.5.3"),
+            ("a.two.example", "10.0.5.3"),
+        ] {
+            assert_eq!(proxy_server_upstreams(&cfg, host), [upstream], "{host}");
+        }
+        for (host, upstream) in [
+            ("www.one.example", "10.0.5.4"),
+            ("a.two.example", "10.0.5.4"),
+            ("hk.one.example", "10.0.5.2"),
+            ("a.three.example", "10.0.5.2"),
+        ] {
+            assert_eq!(direct_servers(&cfg, host), [upstream], "{host}");
+        }
+    }
+
+    /// 以前用系统解析的那几处共用的入口：命中节点策略用策略上游，写了 proxy-server-nameserver 用它，
+    /// 两样都没写（哪怕 nameserver 等写得再全）照旧系统解析；A 与 AAAA 同一套
+    #[tokio::test]
+    async fn node_server_resolution_only_leaves_the_system_resolver_when_asked() {
+        use super::node_fixture::{scenarios, HOST};
+        let (v4, v6) = (Ipv4Addr::new(10, 0, 6, 1), "fd00::61".parse::<std::net::Ipv6Addr>().unwrap());
+        for case in scenarios(Some(v4), Some(v6)).await {
+            let cfg = case.config(serde_json::json!([]));
+            assert_eq!(resolve_node_server(&cfg, HOST, &case.net).await.unwrap(), [v4], "{}", case.label);
+            case.check(false);
+            assert_eq!(resolve_node_server6(&cfg, HOST, &case.net).await.unwrap(), [v6], "{}", case.label);
+            case.check(true);
+        }
+        // hosts 里写死的地址先于上游；IPv6 字面量不问任何人
+        let cfg = Config::parse(b"hosts: {'node.airport.example': ['10.0.6.9', 'fd00::69']}\ndns: {proxy-server-nameserver: ['udp://127.0.0.1:9']}\nrules: ['MATCH,DIRECT']\n").unwrap();
+        assert_eq!(resolve_node_server(&cfg, HOST, &NoNet).await.unwrap(), [Ipv4Addr::new(10, 0, 6, 9)]);
+        assert_eq!(resolve_node_server6(&cfg, HOST, &NoNet).await.unwrap(), ["fd00::69".parse::<std::net::Ipv6Addr>().unwrap()]);
+        assert_eq!(resolve_node_server6(&cfg, "[fd00::1]", &NoNet).await.unwrap(), ["fd00::1".parse::<std::net::Ipv6Addr>().unwrap()]);
+    }
+
+    /// relay::dial_host 的 AAAA（v4 解析不出地址时才问）：同样只在命中策略 / 写了 proxy-server-nameserver 时走节点解析
+    #[tokio::test]
+    async fn dialing_a_proxy_server_over_ipv6_uses_the_node_resolver() {
+        use super::node_fixture::{scenarios, HOST};
+        let Ok(listener) = tokio::net::TcpListener::bind("[::1]:0").await else { return };
+        let addr = listener.local_addr().unwrap();
+        for case in scenarios(None, Some(std::net::Ipv6Addr::LOCALHOST)).await {
+            let cfg = case.config(serde_json::json!([]));
+            let stream = crate::relay::dial_host(&cfg, &case.net, HOST, addr.port()).await;
+            assert_eq!(stream.unwrap().peer_addr().unwrap(), addr, "{}", case.label);
+            case.check(true);
+        }
+    }
+
+    /// 真正拨节点的那条路径（relay::dial_host）解析节点域名时走这份策略：策略上游给的是本机地址，连得上；
+    /// 没命中的域名用 proxy-server-nameserver 给的地址（文档保留段，连不上）
+    #[tokio::test]
+    async fn dialing_a_proxy_server_resolves_through_the_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let airport = fake_dns(Ipv4Addr::LOCALHOST).await;
+        let node = fake_dns(Ipv4Addr::new(192, 0, 2, 1)).await;
+        let yaml = format!(
+            "dns: {{nameserver: ['udp://127.0.0.1:9'], proxy-server-nameserver: ['udp://{node}'], proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}'}}}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let stream = crate::relay::dial_host(&cfg, &NoNet, "hk.airport.example", port).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+        assert_eq!(
+            resolve_proxy_server(&cfg, "node.self.example", &NoNet).await.unwrap(),
+            vec![Ipv4Addr::new(192, 0, 2, 1)]
+        );
+    }
+
+    /// 写了 proxy-server-nameserver-policy 却没写 proxy-server-nameserver（mihomo 整份配置报错）：配置照常载入，策略照样生效，
+    /// 没命中的走原来的回退（direct → default → nameserver）；策略点名的那组没有一个认得的上游时当作没命中
+    #[tokio::test]
+    async fn proxy_server_policy_works_without_proxy_server_nameserver() {
+        let main = fake_dns(Ipv4Addr::new(10, 0, 3, 1)).await;
+        let direct = fake_dns(Ipv4Addr::new(10, 0, 3, 2)).await;
+        let airport = fake_dns(Ipv4Addr::new(10, 0, 3, 3)).await;
+        let config = |extra: &str| {
+            let yaml = format!(
+                "dns: {{nameserver: ['udp://{main}']{extra}, proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}', 'dhcp.example': 'dhcp://en0', 'blocked.example': 'rcode://name_error'}}}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let doc: serde_json::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(crate::provider_dns::proxy_server_policy_lacks_nameserver(&doc["dns"]));
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 3, d)];
+
+        let only_main = config("");
+        assert_eq!(resolve_proxy_server(&only_main, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&only_main, "node.self.example", &NoNet).await.unwrap(), v4(1));
+        // dhcp:// 不认得：这一条当作没命中，不退成系统解析
+        assert_eq!(proxy_server_upstreams(&only_main, "dhcp.example"), [format!("udp://{main}")]);
+        // rcode:// 是认得的上游：命中后照它回的应答码，解析不出地址
+        assert_eq!(proxy_server_upstreams(&only_main, "blocked.example"), ["rcode://name_error"]);
+        assert!(resolve_proxy_server(&only_main, "blocked.example", &NoNet).await.is_err());
+
+        let with_direct = config(&format!(", direct-nameserver: ['udp://{direct}']"));
+        assert_eq!(resolve_proxy_server(&with_direct, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&with_direct, "node.self.example", &NoNet).await.unwrap(), v4(2));
+
+        // 没写这个字段：策略是空的，节点解析就是原来那条链；写了 proxy-server-nameserver 就不算「缺」
+        let plain = Config::parse(format!("dns: {{nameserver: ['udp://{main}']}}\nrules: ['MATCH,DIRECT']\n").as_bytes()).unwrap();
+        assert!(plain.dns_policy.proxy_names.is_empty());
+        assert_eq!(proxy_server_upstreams(&plain, "hk.airport.example"), plain.dns_servers.proxy_server_chain());
+        for dns in [
+            serde_json::json!({"nameserver":["1.1.1.1"]}),
+            serde_json::json!({"proxy-server-nameserver-policy":{}}),
+            serde_json::json!({"proxy-server-nameserver":"1.1.1.1","proxy-server-nameserver-policy":{"+.a.example":"8.8.8.8"}}),
+        ] {
+            assert!(!crate::provider_dns::proxy_server_policy_lacks_nameserver(&dns));
+        }
+        // 参数写错与 nameserver-policy 一样报错（同 mihomo），不是悄悄忽略
+        assert!(Config::parse(b"dns: {proxy-server-nameserver-policy: {'x.test': 'system#ecs=invalid'}}\nrules: ['MATCH,DIRECT']\n").is_err());
+    }
+
+    /// proxy-server-nameserver-policy 的 `geosite:` 条目（可逗号并列多个类别），与前后的域名条目按书写顺序分段
+    #[test]
+    fn proxy_server_policy_matches_geosite_categories() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = crate::geodata::home();
+        crate::geodata::set_home(&crate::geodata::test_data_dir());
+        let cfg = Config::parse(
+            b"dns: {proxy-server-nameserver: ['10.0.4.1'], proxy-server-nameserver-policy: {'first.localhost': '10.0.4.2', 'geosite:no-such-category-xyz,private': ['10.0.4.3'], '+.localhost': '10.0.4.4'}}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let picked = [
+            proxy_server_upstreams(&cfg, "first.localhost").to_vec(),
+            proxy_server_upstreams(&cfg, "localhost").to_vec(),
+            proxy_server_upstreams(&cfg, "node.example.com").to_vec(),
+        ];
+        crate::geodata::set_home(&before);
+        assert_eq!(picked, [vec!["10.0.4.2".to_owned()], vec!["10.0.4.3".to_owned()], vec!["10.0.4.1".to_owned()]]);
     }
 
     #[tokio::test]

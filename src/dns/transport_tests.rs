@@ -185,15 +185,80 @@ fn negative_cache_uses_soa_minimum_and_excludes_errors_and_referrals() {
     }
 }
 
-/// 过期的应答在一小时内仍可当旧值用（TTL 写成 1）并提示刷新；同一条 10 秒内只提示一次；超过一小时才丢
+/// dns.cache-algorithm：只有 arc 换成 ARC，没写、lru 或别的写法都是原来那张表
+#[test]
+fn cache_algorithm_arc_selects_the_arc_store() {
+    let algorithm = |dns: serde_json::Value| {
+        let cache = Cache::new(&dns);
+        let arc = matches!(*cache.entries.lock().unwrap(), Store::Arc(_));
+        arc
+    };
+    assert!(algorithm(serde_json::json!({"cache-algorithm":"arc"})));
+    for dns in [
+        serde_json::json!({}),
+        serde_json::Value::Null,
+        serde_json::json!({"cache-algorithm":"lru"}),
+        serde_json::json!({"cache-algorithm":"ARC"}),
+        serde_json::json!({"cache-algorithm":true}),
+    ] {
+        assert!(!algorithm(dns));
+    }
+    let parsed = |dns: &str| {
+        let cfg = Config::parse(format!("dns: {{{dns}}}\nrules: ['MATCH,DIRECT']\n").as_bytes()).unwrap();
+        let arc = matches!(*cfg.dns_cache.entries.lock().unwrap(), Store::Arc(_));
+        arc
+    };
+    assert!(parsed("cache-algorithm: arc"));
+    assert!(!parsed("cache-algorithm: lru"));
+    assert!(!parsed("enable: true"));
+}
+
+/// ARC 缓存：带值的条目不超过容量；被冲掉的应答查不到，再写回来又查得到
+#[test]
+fn arc_cache_stays_within_capacity_and_readmits_evicted_answers() {
+    let cache = Cache::new(&serde_json::json!({"cache-algorithm":"arc"}));
+    let entry = |i: usize| {
+        let q = build_query(&format!("n{i}.arc.example"), 1).unwrap();
+        let mut wire = header_reply(&q, q.len(), 0);
+        wire[7] = 1;
+        wire.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 7]);
+        (q, wire)
+    };
+    let put = |i: usize| {
+        let (q, wire) = entry(i);
+        cache.put(&[], &q, &wire, q.len(), "qa");
+    };
+    let hit = |i: usize| matches!(cache.get(&[], &entry(i).0), Some(Hit::Fresh(..)));
+    put(0);
+    assert!(hit(0)); // 用过两次，进 T2
+    for i in 1..=CACHE_CAPACITY + 100 {
+        put(i);
+        assert!(cache.entries.lock().unwrap().values().count() <= CACHE_CAPACITY);
+    }
+    assert_eq!(cache.entries.lock().unwrap().values().count(), CACHE_CAPACITY);
+    // 反复用过的那条还在，只来过一次的最早那条被冲掉了
+    assert!(hit(0) && !hit(1) && hit(CACHE_CAPACITY + 100));
+    put(1);
+    assert!(hit(1));
+    assert_eq!(cache.entries.lock().unwrap().values().count(), CACHE_CAPACITY);
+    cache.clear();
+    assert!(!hit(0) && cache.entries.lock().unwrap().values().next().is_none());
+}
+
+/// 过期的应答在一小时内仍可当旧值用（TTL 写成 1）并提示刷新；同一条 10 秒内只提示一次；超过一小时才丢。
+/// 缺省的表与 ARC 都照 TTL 过期
 #[test]
 fn expired_answers_are_served_stale_with_ttl_one_until_the_limit() {
+    for algorithm in ["lru", "arc"] {
+        expired_answers_follow_ttl(Cache::new(&serde_json::json!({"cache-algorithm":algorithm})));
+    }
+}
+fn expired_answers_follow_ttl(cache: Cache) {
     let q = build_query("stale.example", 1).unwrap();
     // 一条 A 记录，TTL 30
     let mut wire = header_reply(&q, q.len(), 0);
     wire[7] = 1;
     wire.extend_from_slice(&[192, 12, 0, 1, 0, 1, 0, 0, 0, 30, 0, 4, 192, 0, 2, 7]);
-    let cache = Cache::default();
     cache.put(&[], &q, &wire, q.len(), "qa");
     let ttl = |b: &[u8]| u32::from_be_bytes(b[q.len() + 6..q.len() + 10].try_into().unwrap());
     let age = |by: Duration| {
@@ -212,7 +277,8 @@ fn expired_answers_are_served_stale_with_ttl_one_until_the_limit() {
     // 新的应答写回后恢复正常
     cache.put(&[], &q, &wire, q.len(), "qa");
     assert!(matches!(cache.get(&[], &q), Some(Hit::Fresh(..))));
-    // 超过旧值期限：当作没有
+    // 超过旧值期限：当作没有，条目也拿掉
     age(Duration::from_secs(30) + STALE_MAX);
     assert!(cache.get(&[], &q).is_none());
+    assert!(cache.entries.lock().unwrap().values().next().is_none());
 }
