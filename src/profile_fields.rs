@@ -26,12 +26,6 @@ pub fn inspect(raw: &Value) -> Vec<Value> {
             let unsupported = match (s.0, key.as_str()) {
                 ("顶层", "listeners") => value[key].as_array().is_some_and(|l| !l.is_empty()),
                 ("顶层", "ntp") => value[key]["enable"] == true,
-                (
-                    "dns",
-                    "cache-algorithm"
-                    | "direct-nameserver-follow-policy"
-                    | "proxy-server-nameserver-policy",
-                ) => true,
                 _ => false,
             };
             let known = |s: &Section| s.1.split_ascii_whitespace().any(|k| k == key);
@@ -99,5 +93,14 @@ mod tests {
             inspect(&json!({"ntp":{"enable":true}}))[0]["code"],
             "unsupported-key"
         );
+    }
+    #[test]
+    fn implemented_dns_keys_are_not_reported() {
+        assert!(inspect(&json!({"dns":{
+            "cache-algorithm":"arc", "direct-nameserver":["system"],
+            "direct-nameserver-follow-policy":true,
+            "proxy-server-nameserver-policy":{"+.airport.example":"https://doh.airport.example/dns-query"}
+        }}))
+        .is_empty());
     }
 }

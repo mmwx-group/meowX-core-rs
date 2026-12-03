@@ -211,6 +211,44 @@ fn dns_policy_keeps_declared_order_and_uses_rule_provider() {
         &c.rules
     ));
 }
+/// proxy-server-nameserver-policy 与 nameserver-policy 同一套写法：按书写顺序分段、值是一个或一组、可引用 rule-set；
+/// 两份策略互不相干，没写时是空的
+#[test]
+fn proxy_server_dns_policy_keeps_declared_order_and_uses_rule_provider() {
+    use crate::provider_dns::NameserverPolicy;
+    let raw = json!({"rule-providers":{"Office":{"type":"inline","behavior":"domain","payload":["+.office.test"]}}});
+    let c = Catalog::new(&raw, Path::new("")).unwrap();
+    c.load(Load::Cached);
+    let dns = json!({
+        "nameserver-policy":{"+.test":"tcp://127.0.0.1:59"},
+        "proxy-server-nameserver-policy":{
+            "exact.office.test":"tcp://127.0.0.1:51",
+            "rule-set:Missing,Office":["tcp://127.0.0.1:52","tcp://127.0.0.1:54"],
+            "+.office.test":"tcp://127.0.0.1:53",
+            "*":"tcp://127.0.0.1:55"}});
+    let policy = NameserverPolicy::proxy_server(&dns);
+    assert!(!policy.is_empty());
+    for (name, expected) in [
+        ("exact.office.test", &["tcp://127.0.0.1:51"][..]),
+        ("a.office.test", &["tcp://127.0.0.1:52", "tcp://127.0.0.1:54"]),
+        ("unrelated.invalid", &["tcp://127.0.0.1:55"]),
+    ] {
+        assert_eq!(policy.select(&c.rules, name).unwrap(), expected, "{name}");
+    }
+    // 规则集还没载入（或没定义）时那一条不命中，落到后面的域名条目
+    assert_eq!(
+        policy.select(&Default::default(), "a.office.test").unwrap(),
+        ["tcp://127.0.0.1:53"]
+    );
+    // 普通策略不读这个键，节点策略也不读 nameserver-policy
+    assert_eq!(
+        NameserverPolicy::new(&dns).select(&c.rules, "a.office.test").unwrap(),
+        ["tcp://127.0.0.1:59"]
+    );
+    let absent = NameserverPolicy::proxy_server(&json!({"nameserver-policy":{"+.test":"tcp://127.0.0.1:59"}}));
+    assert!(absent.is_empty());
+    assert!(absent.select(&c.rules, "a.office.test").is_none());
+}
 #[tokio::test]
 async fn fallback_tests_provider_members_and_switches_actual_route() {
     let _guard = crate::CONNECTION_TEST.lock().unwrap();
@@ -562,6 +600,27 @@ fn subscription_diagnostics_cover_policy_upstreams_and_hide_field_values() {
     let text = warnings.to_string();
     assert!(text.contains("unknown-param"));
     assert!(!text.contains("private-value") && !text.contains("private.internal"));
+}
+
+/// 订阅告警：proxy-server-nameserver-policy 不再报「未实现」，里面不认得的上游照样点名；
+/// 写了它却没写 proxy-server-nameserver 时提示一条（不让配置失败）
+#[test]
+fn subscription_diagnostics_cover_proxy_server_policy() {
+    let warnings = |dns: Value| {
+        let raw = json!({"dns":dns});
+        let view = Catalog::new(&raw, Path::new("")).unwrap().expand(&raw).unwrap().0;
+        view["profile-warnings"].as_array().unwrap().clone()
+    };
+    let lacking = warnings(json!({"nameserver":"system",
+        "proxy-server-nameserver-policy":{"+.airport.example":"https://1.1.1.1/dns-query","odd.test":"unknown://x"}}));
+    assert!(lacking.iter().any(|w| w["code"] == "dns-transport"
+        && w["node"] == "dns.proxy-server-nameserver-policy · odd.test"));
+    assert!(lacking.iter().any(|w| w["code"] == "dns-proxy-server-policy"));
+    assert!(!lacking.iter().any(|w| w["code"] == "unsupported-key"));
+    let complete = warnings(json!({"nameserver":"system","proxy-server-nameserver":["223.5.5.5"],
+        "proxy-server-nameserver-policy":{"+.airport.example":"https://1.1.1.1/dns-query"}}));
+    assert!(complete.is_empty(), "{complete:?}");
+    assert!(warnings(json!({"nameserver":"system"})).is_empty());
 }
 
 #[test]

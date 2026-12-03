@@ -523,10 +523,11 @@ pub(crate) async fn run_peer<N: Network>(
 
 async fn udp_link(cfg: &Arc<Config>, node: &crate::config::Proxy, net: &impl Network) -> io::Result<Link> {
     let host = node.server.trim_start_matches('[').trim_end_matches(']');
+    // 对端域名：命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）。
+    // 换网重连每次都重新进这个函数，所以重握手换地址也走同一条路
     let ip = if let Ok(ip) = host.parse::<IpAddr>() {
         ip
-    } else if let Some(v) = net
-        .resolve(host)
+    } else if let Some(v) = crate::dns::resolve_node_server(cfg, host, net)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -535,7 +536,7 @@ async fn udp_link(cfg: &Arc<Config>, node: &crate::config::Proxy, net: &impl Net
         IpAddr::V4(v)
     } else {
         IpAddr::V6(
-            net.resolve6(host)
+            crate::dns::resolve_node_server6(cfg, host, net)
                 .await?
                 .into_iter()
                 .next()
@@ -1436,6 +1437,47 @@ pub(crate) async fn transfer_session(
                 _ => break,
             }
             result = tunnel.decapsulate(None, &[], &mut output);
+        }
+    }
+}
+
+/// WireGuard 对端域名用哪个解析器（每次建链 / 换网重连都从 udp_link 走）
+#[cfg(test)]
+mod endpoint_dns_tests {
+    use super::*;
+    use crate::dns::node_fixture::{scenarios, HOST};
+
+    fn peer() -> serde_json::Value {
+        serde_json::json!([{"name":"wg","type":"wireguard","server":HOST,"port":51820,"ip":"172.16.0.2","udp":true,
+            "private-key":"eCtXsJZ27+4PbhDkHnB923tkUn2Gj59wZw5wFA75MnU=","public-key":"Cr8hWlKvtDt7nrvf+f0brNQQzabAqrjfBvas9pmowjo="}])
+    }
+
+    #[tokio::test]
+    async fn wireguard_endpoint_resolves_through_the_node_resolver() {
+        for case in scenarios(Some(Ipv4Addr::LOCALHOST), None).await {
+            let cfg = case.config(peer());
+            let Ok(Link::Udp(_, ip)) = udp_link(&cfg, &cfg.proxies[0], &case.net).await else {
+                panic!("{}：没建出直连的 UDP 链路", case.label)
+            };
+            assert_eq!(ip, IpAddr::V4(Ipv4Addr::LOCALHOST), "{}", case.label);
+            case.check(false);
+        }
+    }
+
+    /// 没有 A 记录时退到 AAAA，同样走节点解析
+    #[tokio::test]
+    async fn wireguard_endpoint_falls_back_to_aaaa_through_the_node_resolver() {
+        if std::net::UdpSocket::bind("[::1]:0").is_err() {
+            return;
+        }
+        for case in scenarios(None, Some(Ipv6Addr::LOCALHOST)).await {
+            let cfg = case.config(peer());
+            let Ok(Link::Udp(_, ip)) = udp_link(&cfg, &cfg.proxies[0], &case.net).await else {
+                panic!("{}：没建出直连的 UDP 链路", case.label)
+            };
+            assert_eq!(ip, IpAddr::V6(Ipv6Addr::LOCALHOST), "{}", case.label);
+            case.check(false);
+            case.check(true);
         }
     }
 }

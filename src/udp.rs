@@ -340,7 +340,8 @@ pub(crate) async fn node_address(
     let ip = match (ips, node.server.parse()) {
         (Some(ips), _) => ips.into_iter().next(),
         (None, Ok(ip)) => Some(ip),
-        (None, Err(_)) => net.resolve(&node.server).await?.into_iter().next(),
+        // 命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）
+        (None, Err(_)) => crate::dns::resolve_node_server(cfg, &node.server, net).await?.into_iter().next(),
     }
     .ok_or(invalid("no IPv4 proxy endpoint"))?;
     Ok(SocketAddrV4::new(ip, port))
@@ -1031,6 +1032,26 @@ async fn socks5(
         }
     }
     Ok(())
+}
+
+/// 走 UDP 的节点（SS / SOCKS5 / Mieru 的 UDP 都从 node_address 拿地址）解析节点域名用哪个解析器
+#[cfg(test)]
+mod node_address_tests {
+    use super::*;
+    use crate::dns::node_fixture::{scenarios, HOST};
+
+    #[tokio::test]
+    async fn udp_node_address_resolves_through_the_node_resolver() {
+        let good = Ipv4Addr::new(10, 0, 7, 1);
+        for case in scenarios(Some(good), None).await {
+            let cfg = case.config(serde_json::json!([
+                {"name":"udp-node","type":"socks5","udp":true,"server":HOST,"port":1080}
+            ]));
+            let addr = node_address(&cfg, &cfg.proxies[0], &case.net).await.unwrap();
+            assert_eq!(addr, SocketAddrV4::new(good, 1080), "{}", case.label);
+            case.check(false);
+        }
+    }
 }
 
 #[cfg(test)]

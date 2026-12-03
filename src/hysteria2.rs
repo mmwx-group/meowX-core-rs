@@ -62,8 +62,9 @@ impl Pool {
             .ok_or(invalid("Hysteria2 requires TLS"))?;
         let ip = match node.server.parse::<Ipv4Addr>() {
             Ok(ip) => ip,
-            Err(_) => net
-                .resolve(&node.server)
+            // 节点域名：命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）。
+            // 端口跳跃沿用这里解析出的地址，重连（会话断了重拨）会再走一遍
+            Err(_) => crate::dns::resolve_node_server(cfg, &node.server, net)
                 .await?
                 .into_iter()
                 .next()
@@ -279,4 +280,35 @@ async fn discard_field(r: &mut quinn::RecvStream) -> io::Result<()> {
         return Err(invalid("truncated Hysteria2 response"));
     }
     Ok(())
+}
+
+/// Hysteria2 节点域名用哪个解析器。不做真握手：解析出的地址上收到 QUIC 首包就说明拨的是它
+/// （会话断了重拨、UDP 会话另开连接都从 Pool::dial 走；端口跳跃沿用这次解析出的地址）
+#[cfg(test)]
+mod endpoint_dns_tests {
+    use super::*;
+    use crate::dns::node_fixture::{scenarios, HOST};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn hysteria2_endpoint_resolves_through_the_node_resolver() {
+        for case in scenarios(Some(Ipv4Addr::LOCALHOST), None).await {
+            let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let port = server.local_addr().unwrap().port();
+            let cfg = case.config(serde_json::json!([
+                {"name":"hy2","type":"hysteria2","server":HOST,"port":port,"password":"p","sni":HOST,"skip-cert-verify":true}
+            ]));
+            let dial = Pool::dial(&cfg, crate::config::Target::Direct, &cfg.proxies[0], &case.net, false);
+            let first = async {
+                let mut buf = [0; 2048];
+                server.recv_from(&mut buf).await.map(|(n, _)| n)
+            };
+            tokio::select! {
+                got = timeout(Duration::from_secs(5), first) => {
+                    assert!(got.expect("解析出的地址上没收到 QUIC 首包").unwrap() >= 1200, "{}", case.label);
+                }
+                done = dial => panic!("{}：没人应答的握手不该先结束（{:?}）", case.label, done.err()),
+            }
+            case.check(false);
+        }
+    }
 }

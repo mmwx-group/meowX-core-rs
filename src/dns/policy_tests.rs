@@ -75,6 +75,26 @@ async fn empty_primary_wildcard_specificity_and_non_address_fallback() {
     assert_eq!(count.load(Ordering::Relaxed), 2);
 }
 
+/// cache-algorithm: arc 时应答照样进缓存：同一个问题第二次不再问上游
+#[tokio::test]
+async fn arc_cache_answers_a_repeated_question_without_asking_upstream() {
+    let _guard = crate::CONNECTION_TEST
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::fake_ip::configure(&serde_json::Value::Null).unwrap();
+    let (primary, count) = dns_server(|kind| Some((kind, vec![192, 0, 2, 10]))).await;
+    let cfg = config(serde_json::json!({"nameserver":[primary],"cache-algorithm":"arc"}));
+    assert!(matches!(*cfg.dns_cache.entries.lock().unwrap(), Store::Arc(_)));
+    for cached in [false, true] {
+        let reply = lookup_answer(&cfg, None, &query("arc.test", 1), &NoNet)
+            .await
+            .unwrap();
+        assert_eq!(reply.wire[reply.wire.len() - 4..], [192, 0, 2, 10]);
+        assert_eq!(reply.source.starts_with("缓存"), cached, "{}", reply.source);
+    }
+    assert_eq!(count.load(Ordering::Relaxed), 1);
+}
+
 #[tokio::test]
 async fn eager_fallback_starts_early_but_a_healthy_primary_wins() {
     let _guard = crate::CONNECTION_TEST

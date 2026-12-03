@@ -788,8 +788,13 @@ impl Catalog {
         ] {
             check_dns(format!("dns.{key}"), &dns[key]);
         }
-        for (pattern, entries) in dns["nameserver-policy"].as_object().into_iter().flatten() {
-            check_dns(format!("dns.nameserver-policy · {pattern}"), entries);
+        for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+            for (pattern, entries) in dns[key].as_object().into_iter().flatten() {
+                check_dns(format!("dns.{key} · {pattern}"), entries);
+            }
+        }
+        if warnings.len() < 128 && crate::provider_dns::proxy_server_policy_lacks_nameserver(dns) {
+            warnings.push(json!({"code":"dns-proxy-server-policy","node":"dns.proxy-server-nameserver-policy","message":crate::provider_dns::PROXY_SERVER_POLICY_LACKS_NAMESERVER}));
         }
         for g in &expanded {
             if g["type"] == "smart"
