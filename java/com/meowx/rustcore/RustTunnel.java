@@ -47,6 +47,22 @@ public final class RustTunnel implements Closeable {
         if(caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_ETHERNET)) return "以太网";
         return "其他网络";
     }
+    /** 记进本机事件的网络说明：类型 · 网卡 · 网络编号；网络已断开、系统没验证能上网时注明 */
+    private String networkDetail() {
+        Network current = underlying;
+        if (current == null) return "没有可用的物理网络";
+        android.net.ConnectivityManager cm = service.getSystemService(android.net.ConnectivityManager.class);
+        if (cm == null) return "#" + current;
+        android.net.NetworkCapabilities caps = cm.getNetworkCapabilities(current);
+        android.net.LinkProperties links = cm.getLinkProperties(current);
+        StringBuilder out = new StringBuilder(caps == null ? "已断开的网络" : networkLabel());
+        if (links != null && links.getInterfaceName() != null) out.append(" · ").append(links.getInterfaceName());
+        out.append(" · #").append(current);
+        if (caps != null && !caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)) {
+            out.append(" · 系统未验证可上网");
+        }
+        return out.toString();
+    }
     private byte[] resolve6(String host) throws IOException {
         Network current = underlying;
         if (current == null) throw new IOException("A physical Network is required for proxy DNS");

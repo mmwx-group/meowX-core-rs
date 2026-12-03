@@ -93,7 +93,7 @@ fn label(raw: &str) -> String {
     if raw.contains("://") || raw.contains('@') || raw.contains('?') || raw.contains('/') {
         return "已隐藏名称".into();
     }
-    raw.chars().filter(|c| !c.is_control()).take(80).collect()
+    raw.chars().filter(|c| !c.is_control()).take(120).collect()
 }
 pub fn record(kind: &'static str, subject: &str) {
     let Some(home) = HOME.read().unwrap().clone() else {
@@ -101,6 +101,103 @@ pub fn record(kind: &'static str, subject: &str) {
     };
     let _ = WRITER.try_send(Job::Event { home, kind, subject: subject.to_owned() });
 }
+const FAILURE: &str = "连接节点失败";
+/// 频繁的几类事件各自最多留这么多行（留新的），免得挤掉「上次运行未正常结束」这类事件（总共只留 128 条）
+fn kind_cap(kind: &str) -> Option<usize> {
+    match kind {
+        FAILURE => Some(48),
+        "网络已切换" => Some(24),
+        "隧道已启动" => Some(16),
+        _ => None,
+    }
+}
+/// 一小时里「连接节点失败」最多记这么多种不同的（节点, 协议, 阶段, 错误）；再来的按（阶段, 错误）合成「其它节点」一行，
+/// 免得所有节点一起失败时把 128 条的上限挤满、冲掉别的事件
+const FAILURE_KINDS_PER_HOUR: usize = 16;
+/// 同一项失败这么多秒内只记一次：所有连接一起失败时每秒可能几十条，每条都要重写一次事件文件
+const FAILURE_QUIET: i64 = 10;
+/// （这一小时从何时算起, 每项最后一次记下的时间）
+type Seen = (i64, std::collections::HashMap<String, i64>);
+static FAILURE_KINDS: LazyLock<std::sync::Mutex<Seen>> = LazyLock::new(Default::default);
+
+/// 错误的说明：常见的连接错误写中文并带上 os error 编号（如「连接被重置（os error 104）」），其余取错误原文的前 60 个字
+pub fn describe_error(err: &io::Error) -> String {
+    use io::ErrorKind::*;
+    let zh = match err.kind() {
+        ConnectionReset => Some("连接被重置"),
+        ConnectionRefused => Some("连接被拒绝"),
+        ConnectionAborted => Some("连接被中止"),
+        TimedOut => Some("超时"),
+        NetworkUnreachable => Some("网络不可达"),
+        HostUnreachable => Some("主机不可达"),
+        NetworkDown => Some("网络已断开"),
+        NotConnected => Some("未连接"),
+        BrokenPipe => Some("连接已断开（管道破裂）"),
+        AddrNotAvailable => Some("本机地址不可用"),
+        UnexpectedEof => Some("对方提前关闭连接"),
+        _ => None,
+    };
+    match (zh, err.raw_os_error()) {
+        (Some(zh), Some(code)) => format!("{zh}（os error {code}）"),
+        (Some(zh), None) => zh.to_owned(),
+        (None, _) => err.to_string().chars().take(60).collect(),
+    }
+}
+
+/// 事件名称里不能有链接、账号这类东西（`label` 见到 / @ ? 就整条隐藏）：错误原文与节点名里的这几个字符换掉
+fn plain(text: &str) -> String {
+    text.split_whitespace()
+        .filter(|w| !w.contains("://"))
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('/', "／")
+        .replace(['@', '?'], "")
+}
+
+/// 连节点失败（应用的连接、测延迟）：节点名（协议）· 阶段 · 错误 · 当时的网络。同一项一小时内合并计数，
+/// 计的是记下的次数（同一项 10 秒内只记一次），不是失败的连接数
+pub fn connection_failed(node: &str, protocol: &str, stage: &str, err: &io::Error) {
+    let now = OffsetDateTime::now_utc().unix_timestamp();
+    let subject = failure_subject(&mut FAILURE_KINDS.lock().unwrap(), node, protocol, stage, err, now);
+    if let Some(subject) = subject {
+        // 网络放在节流之后才取：安卓上要经 JNI 问系统
+        let network = network_now();
+        let subject = if network.is_empty() { subject } else { format!("{subject} · {}", plain(&network)) };
+        record(FAILURE, &subject);
+    }
+}
+
+/// 出站连接现在绑着的网络：安卓上是类型 · 网卡 · 网络编号（已断开 / 系统没验证能上网时注明），别处是记账用的网络名
+fn network_now() -> String {
+    #[cfg(target_os = "android")]
+    {
+        let detail = crate::android::network_detail();
+        if !detail.is_empty() {
+            return detail;
+        }
+    }
+    crate::observe::ledger::current_network()
+}
+
+/// 该记的事件名称（不含网络）；`None`：同一项刚记过
+fn failure_subject(seen: &mut Seen, node: &str, protocol: &str, stage: &str, err: &io::Error, now: i64) -> Option<String> {
+    let error = describe_error(err);
+    let mut subject = plain(&format!("{node}（{protocol}）· {stage} · {error}"));
+    if now - seen.0 >= MERGE {
+        *seen = (now, Default::default());
+    }
+    if !seen.1.contains_key(&subject) && seen.1.len() >= FAILURE_KINDS_PER_HOUR {
+        subject = plain(&format!("其它节点 · {stage} · {error}"));
+    }
+    match seen.1.get(&subject) {
+        Some(&last) if now - last < FAILURE_QUIET => None,
+        _ => {
+            seen.1.insert(subject.clone(), now);
+            Some(subject)
+        }
+    }
+}
+
 fn append(home: &Path, kind: &str, subject: &str) -> io::Result<()> {
     let lock = fs::OpenOptions::new()
         .read(true)
@@ -126,6 +223,16 @@ fn append(home: &Path, kind: &str, subject: &str) -> io::Result<()> {
         None => Event { at: now, kind: kind.into(), subject, count: 1 },
     };
     rows.insert(0, event);
+    if let Some(cap) = kind_cap(kind) {
+        let mut kept = 0;
+        rows.retain(|e| {
+            if e.kind != kind {
+                return true;
+            }
+            kept += 1;
+            kept <= cap
+        });
+    }
     rows.truncate(LIMIT);
     let mut file = tempfile::NamedTempFile::new_in(home)?;
     serde_json::to_writer(&mut file, &rows)?;
@@ -145,6 +252,56 @@ pub fn entries() -> io::Result<Vec<Event>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn connection_failures_read_in_chinese_and_hide_nothing_needed() {
+        // 安卓 / Linux 上 ECONNRESET 是 104（macOS 上是 54）
+        let reset = io::Error::from_raw_os_error(libc::ECONNRESET);
+        assert_eq!(describe_error(&reset), format!("连接被重置（os error {}）", libc::ECONNRESET));
+        assert_eq!(describe_error(&io::Error::from(io::ErrorKind::UnexpectedEof)), "对方提前关闭连接");
+        assert_eq!(describe_error(&io::Error::other("bad REALITY reply")), "bad REALITY reply");
+        // 节点名里的 / @ ? 换掉，免得 label() 把整条藏起来；错误原文里的链接去掉
+        let mut seen = Seen::default();
+        let subject = failure_subject(&mut seen, "香港/01@x", "miu · tls", "建立连接",
+            &io::Error::other("fetch https://a.invalid/x?k=1 failed"), 1_000).unwrap();
+        assert_eq!(subject, "香港／01x（miu · tls）· 建立连接 · fetch failed");
+        assert_eq!(label(&subject), subject);
+        let full = format!("{subject} · Wi-Fi · wlan0 · #105 · 系统未验证可上网");
+        assert_eq!(label(&full), full);
+    }
+    #[test]
+    fn frequent_kinds_do_not_push_out_other_events() {
+        let home = tempfile::tempdir().unwrap();
+        append(home.path(), "上次运行未正常结束", "").unwrap();
+        for i in 0..200 {
+            append(home.path(), FAILURE, &format!("N{i}")).unwrap();
+            append(home.path(), "网络已切换", &format!("Wi-Fi · wlan0 · #{i}")).unwrap();
+        }
+        let path = home.path().join("client-events.json");
+        let rows = load(&path, OffsetDateTime::now_utc().unix_timestamp()).unwrap();
+        let count = |kind: &str| rows.iter().filter(|e| e.kind == kind).count();
+        assert_eq!((count(FAILURE), count("网络已切换")), (48, 24));
+        assert_eq!(rows[0].subject, "Wi-Fi · wlan0 · #199");
+        assert_eq!(rows.last().unwrap().kind, "上次运行未正常结束");
+    }
+    #[test]
+    fn failure_storms_stay_small() {
+        let reset = io::Error::from(io::ErrorKind::ConnectionReset);
+        let mut seen = Seen::default();
+        // 同一项 10 秒内只记一次
+        assert!(failure_subject(&mut seen, "A", "vless", "建立连接", &reset, 1_000).is_some());
+        assert!(failure_subject(&mut seen, "A", "vless", "建立连接", &reset, 1_009).is_none());
+        assert!(failure_subject(&mut seen, "A", "vless", "建立连接", &reset, 1_010).is_some());
+        // 一小时里不同的项最多 16 种，再来的合成「其它节点」
+        for i in 1..FAILURE_KINDS_PER_HOUR {
+            assert!(failure_subject(&mut seen, &format!("N{i}"), "vless", "建立连接", &reset, 1_020).is_some());
+        }
+        let other = failure_subject(&mut seen, "N99", "vless", "建立连接", &reset, 1_020).unwrap();
+        assert_eq!(other, "其它节点 · 建立连接 · 连接被重置");
+        assert!(failure_subject(&mut seen, "N100", "vless", "建立连接", &reset, 1_021).is_none());
+        // 过了一小时重新计
+        let again = failure_subject(&mut seen, "N99", "vless", "建立连接", &reset, 1_000 + MERGE).unwrap();
+        assert!(again.starts_with("N99（vless）"));
+    }
     #[test]
     fn records_order_and_removes_sensitive_labels() {
         let home = tempfile::tempdir().unwrap();

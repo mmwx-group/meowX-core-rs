@@ -45,6 +45,20 @@ fn update_network_label() {
     })().unwrap_or_default();
     crate::observe::ledger::network(label);
 }
+/// 出站连接现在绑着的物理网络，记进本机事件用（Java 的 networkDetail）；隧道没在跑时为空
+pub(crate) fn network_detail() -> String {
+    let Some(platform) = underlying() else { return String::new() };
+    let Ok(mut env) = platform.vm.attach_current_thread_as_daemon() else { return String::new() };
+    let detail = env.with_local_frame(4, |env| -> jni::errors::Result<String> {
+        let value = env.call_method(platform.owner.as_obj(), "networkDetail", "()Ljava/lang/String;", &[])?.l()?;
+        Ok(env.get_string(&jni::objects::JString::from(value))?.into())
+    });
+    // Java 抛了异常要清掉，否则会带回调用方（rebind 是从 Java 进来的）
+    if env.exception_check().unwrap_or(false) {
+        let _ = env.exception_clear();
+    }
+    detail.unwrap_or_default()
+}
 pub(crate) fn flow_owner(key: crate::flow_context::Key) -> crate::flow_context::Owner {
     fn lookup(key: crate::flow_context::Key) -> Option<crate::flow_context::Owner> {
         let platform = underlying()?;
@@ -664,6 +678,7 @@ fn start_with(
     })?;
     *CURRENT.lock().unwrap() = Some(current_platform);
     update_network_label();
+    crate::event_log::record("隧道已启动", &network_detail());
     crate::control::started();
     Ok(Session { config, stop, worker, live_handover })
 }
@@ -699,6 +714,8 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_rebind(
     if s.worker.is_finished() { return 0; }
     // panic 不能穿出 JNI 边界
     if std::panic::catch_unwind(update_network_label).is_err() { return 0; }
+    // 换到了哪个网络记进本机事件：连不上节点时对照着看是不是绑在了不能用的网络上
+    let _ = std::panic::catch_unwind(|| crate::event_log::record("网络已切换", &network_detail()));
     if let Some(generation) = &s.live_handover {
         generation.send_modify(|n| *n = n.wrapping_add(1));
         return 1;
