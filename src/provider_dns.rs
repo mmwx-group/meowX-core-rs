@@ -106,7 +106,10 @@ impl NameserverPolicy {
                     .push(Segment::Domains(DomainNode::default()));
             }
             if let Some(Segment::Domains(tree)) = policy.segments.last_mut() {
-                tree.insert(key, index);
+                // 普通域名键可以逗号并列多个模式（'www.a.com,+.b.cn'，同 mihomo）：逐个插进当前这一段，共用同一组上游
+                for pattern in key.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                    tree.insert(pattern, index);
+                }
             }
         }
         policy
@@ -199,7 +202,53 @@ impl DnsServers {
 
 #[cfg(test)]
 mod chain_tests {
-    use super::DnsServers;
+    use super::{DnsServers, NameserverPolicy};
+
+    /// 普通域名键逗号并列：每个模式各自命中同一组上游，首尾空白去掉、空项丢掉；两份策略共用这套拆法。
+    /// 不带逗号的键、geosite: / rule-set: 键照旧（后两者的逗号是并列的类别 / 规则集名，不当域名拆）
+    #[test]
+    fn plain_domain_keys_split_on_commas() {
+        let sets = Default::default();
+        let map = serde_json::json!({
+            "www.a.test, +.b.test ,,*.c.test,": "10.0.0.1",
+            "single.test": ["10.0.0.2", "10.0.0.3"],
+            "x.c.test": "10.0.0.7",
+            "geosite:no-such-category-xyz,d.test": "10.0.0.4",
+            "rule-set:Missing,e.test": "10.0.0.5",
+            "+.d.test,.f.test": "10.0.0.6",
+            "late.b.test": "10.0.0.8"
+        });
+        for key in ["nameserver-policy", "proxy-server-nameserver-policy"] {
+            let dns = serde_json::json!({ key: map });
+            let policy = if key == "nameserver-policy" {
+                NameserverPolicy::new(&dns)
+            } else {
+                NameserverPolicy::proxy_server(&dns)
+            };
+            let pick = |host: &str| policy.select(&sets, host).map(<[String]>::to_vec);
+            let one = |ip: &str| Some(vec![ip.to_owned()]);
+            // 并列的每个模式各按自己的写法命中
+            assert_eq!(pick("www.a.test"), one("10.0.0.1"));
+            assert_eq!(pick("a.test"), None, "www.a.test 是精确匹配");
+            assert_eq!(pick("b.test"), one("10.0.0.1"));
+            assert_eq!(pick("deep.sub.b.test"), one("10.0.0.1"));
+            // 逗号拆出来的 *.c.test 与后面单独写的 x.c.test 在同一段里：精确的那条优先，与不并列时一样
+            assert_eq!(pick("y.c.test"), one("10.0.0.1"));
+            assert_eq!(pick("x.c.test"), one("10.0.0.7"));
+            // 分段顺序不变：隔着 geosite: / rule-set: 条目写在后面的，轮不到
+            assert_eq!(pick("late.b.test"), one("10.0.0.1"));
+            // 不带逗号的键照旧
+            assert_eq!(pick("single.test"), Some(vec!["10.0.0.2".to_owned(), "10.0.0.3".to_owned()]));
+            assert_eq!(pick("sub.single.test"), None);
+            // 带前缀的键整条是类别 / 规则集名单，逗号后面的不当域名：d.test / e.test 不因它们命中
+            assert_eq!(pick("e.test"), None);
+            assert_eq!(pick("d.test"), one("10.0.0.6"), "来自后面的 +.d.test，不是 geosite 那条");
+            assert_eq!(pick("sub.f.test"), one("10.0.0.6"));
+            assert_eq!(pick("f.test"), None, ".f.test 只含子域名");
+            // 整个带逗号的键不再被当成一个怪域名
+            assert_eq!(pick("www.a.test, +.b.test ,,*.c.test,"), None);
+        }
+    }
 
     #[test]
     fn direct_and_proxy_server_chains_follow_ios_priority() {

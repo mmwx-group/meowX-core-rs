@@ -2320,6 +2320,32 @@ mod parity_tests {
         }
     }
 
+    /// 域名键逗号并列（从 YAML 一路进来）：节点策略与 nameserver-policy 都按逗号拆成多个模式
+    #[test]
+    fn comma_separated_policy_keys_reach_both_resolvers() {
+        let cfg = Config::parse(
+            b"dns: {nameserver: ['10.0.5.1'], direct-nameserver: ['10.0.5.2'], direct-nameserver-follow-policy: true, proxy-server-nameserver: ['10.0.5.3'], nameserver-policy: {'www.one.example, +.two.example': '10.0.5.4'}, proxy-server-nameserver-policy: {'hk.one.example,+.three.example': ['10.0.5.5']}}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        for (host, upstream) in [
+            ("hk.one.example", "10.0.5.5"),
+            ("a.three.example", "10.0.5.5"),
+            ("three.example", "10.0.5.5"),
+            ("www.one.example", "10.0.5.3"),
+            ("a.two.example", "10.0.5.3"),
+        ] {
+            assert_eq!(proxy_server_upstreams(&cfg, host), [upstream], "{host}");
+        }
+        for (host, upstream) in [
+            ("www.one.example", "10.0.5.4"),
+            ("a.two.example", "10.0.5.4"),
+            ("hk.one.example", "10.0.5.2"),
+            ("a.three.example", "10.0.5.2"),
+        ] {
+            assert_eq!(direct_servers(&cfg, host), [upstream], "{host}");
+        }
+    }
+
     /// 真正拨节点的那条路径（relay::dial_host）解析节点域名时走这份策略：策略上游给的是本机地址，连得上；
     /// 没命中的域名用 proxy-server-nameserver 给的地址（文档保留段，连不上）
     #[tokio::test]
