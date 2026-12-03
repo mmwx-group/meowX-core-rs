@@ -95,6 +95,8 @@ struct Answer {
 pub struct Policy {
     rules: Vec<response::Rule>,
     names: crate::provider_dns::NameserverPolicy,
+    /// proxy-server-nameserver-policy：只在解析节点服务器的域名时看（见 proxy_server_upstreams），普通查询不看
+    proxy_names: crate::provider_dns::NameserverPolicy,
     lazy: bool,
     respect_rules: bool,
     prefer_h3: bool,
@@ -119,8 +121,12 @@ impl Policy {
         };
         for value in ["default-nameserver", "nameserver", "fallback", "direct-nameserver", "proxy-server-nameserver"]
             .iter().map(|k| &dns[*k])
-            .chain(dns["nameserver-policy"].as_object().into_iter().flat_map(|m| m.values())) {
+            .chain(dns["nameserver-policy"].as_object().into_iter().flat_map(|m| m.values()))
+            .chain(dns["proxy-server-nameserver-policy"].as_object().into_iter().flat_map(|m| m.values())) {
             for endpoint in strings(value) { response::Params::parse(&endpoint)?; }
+        }
+        if crate::provider_dns::proxy_server_policy_lacks_nameserver(dns) {
+            crate::observe::log("warning", crate::provider_dns::PROXY_SERVER_POLICY_LACKS_NAMESERVER);
         }
         let mut domains = strings(&filter["domain"]);
         domains.extend(
@@ -131,6 +137,7 @@ impl Policy {
         Ok(Self {
             rules: response::Rule::parse(dns)?,
             names: crate::provider_dns::NameserverPolicy::new(dns),
+            proxy_names: crate::provider_dns::NameserverPolicy::proxy_server(dns),
             lazy: dns["fallback-lazy-query"].as_bool().unwrap_or(false),
             prefer_h3: dns["prefer-h3"].as_bool().unwrap_or(false),
             respect_rules: dns["respect-rules"].as_bool().unwrap_or(false),
@@ -868,14 +875,30 @@ pub async fn resolve_direct(
     resolve_with(cfg, direct_servers(cfg, host), host, net).await
 }
 
-/// 节点服务器的域名：proxy-server-nameserver → direct → default → nameserver，都没写用系统解析
+/// 节点服务器的域名用哪组上游：先看 proxy-server-nameserver-policy（按 hosts 别名指向的名字；域名 / geosite: / rule-set:
+/// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；没写、没命中、或那组里没有一个
+/// 认得的上游时，照旧 proxy-server-nameserver → direct → default → nameserver。普通查询与直连解析不看这份策略
+fn proxy_server_upstreams<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    let policy = &cfg.dns_policy;
+    if !policy.proxy_names.is_empty() {
+        let host = cfg.hosts.alias(host).unwrap_or(host);
+        if let Some(matched) = policy.proxy_names.select(&policy.sets, host) {
+            if matched.iter().any(|entry| supported(entry)) {
+                return matched;
+            }
+        }
+    }
+    cfg.dns_servers.proxy_server_chain()
+}
+
+/// 节点服务器的域名：上游见 proxy_server_upstreams，都没写用系统解析
 pub async fn resolve_proxy_server(
     cfg: &Config,
     host: &str,
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("代理节点解析");
-    resolve_with(cfg, cfg.dns_servers.proxy_server_chain(), host, net).await
+    resolve_with(cfg, proxy_server_upstreams(cfg, host), host, net).await
 }
 
 /// mihomo 写法 `地址#出站&参数=值`：`#` 之后按 `&` 分段，不带 `=` 的那段是出站名，带 `=` 的是参数（ecs / h3 等，这里不认、忽略）。
@@ -2253,6 +2276,134 @@ mod parity_tests {
         let no_direct = config(", direct-nameserver-follow-policy: true");
         assert_eq!(direct_servers(&no_direct, "www.policy.example"), [format!("udp://{main}")]);
         assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(3));
+    }
+
+    /// proxy-server-nameserver-policy：节点服务器的域名命中策略就用策略点名的上游（值是一个或一组，按 hosts 别名指向的名字匹配），
+    /// 没命中用 proxy-server-nameserver；普通查询与直连解析不看这份策略，节点解析也不看 nameserver-policy
+    #[tokio::test]
+    async fn proxy_server_names_follow_their_own_policy() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::fake_ip::configure(&serde_json::Value::Null).unwrap();
+        let main = fake_dns(Ipv4Addr::new(10, 0, 2, 1)).await;
+        let node = fake_dns(Ipv4Addr::new(10, 0, 2, 2)).await;
+        let airport = fake_dns(Ipv4Addr::new(10, 0, 2, 3)).await;
+        let plain = fake_dns(Ipv4Addr::new(10, 0, 2, 4)).await;
+        let yaml = format!(
+            "hosts: {{'alias.test': 'hk.airport.example'}}\ndns: {{nameserver: ['udp://{main}'], nameserver-policy: {{'+.plain.example': 'udp://{plain}'}}, proxy-server-nameserver: ['udp://{node}'], proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}', 'pair.self.example': ['udp://{airport}', 'udp://{plain}'], 'tagged.self.example': 'udp://{airport}#DIRECT'}}}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 2, d)];
+
+        assert_eq!(proxy_server_upstreams(&cfg, "hk.airport.example"), [format!("udp://{airport}")]);
+        assert_eq!(proxy_server_upstreams(&cfg, "HK.Airport.Example."), [format!("udp://{airport}")]);
+        assert_eq!(proxy_server_upstreams(&cfg, "alias.test"), [format!("udp://{airport}")]);
+        assert_eq!(
+            proxy_server_upstreams(&cfg, "pair.self.example"),
+            [format!("udp://{airport}"), format!("udp://{plain}")]
+        );
+        assert_eq!(proxy_server_upstreams(&cfg, "node.self.example"), [format!("udp://{node}")]);
+        // nameserver-policy 里的域名：节点解析不看它
+        assert_eq!(proxy_server_upstreams(&cfg, "www.plain.example"), [format!("udp://{node}")]);
+        assert_eq!(resolve_proxy_server(&cfg, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&cfg, "node.self.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_proxy_server(&cfg, "www.plain.example", &NoNet).await.unwrap(), v4(2));
+        // 上游带 `#出站` 的写法与别处一样认（经代理组查要有生效中的配置，这里只验 #DIRECT）
+        assert_eq!(resolve_proxy_server(&cfg, "tagged.self.example", &NoNet).await.unwrap(), v4(3));
+
+        // 同一个域名走直连解析 / 普通查询时：照旧 nameserver 与 nameserver-policy，不受节点策略影响
+        assert_eq!(resolve_direct(&cfg, "hk.airport.example", &NoNet).await.unwrap(), v4(1));
+        for (host, upstream) in [("hk.airport.example", main), ("www.plain.example", plain)] {
+            let reply = lookup_answer(&cfg, None, &query(host, 1), &NoNet).await.unwrap();
+            assert!(reply.source.contains(&upstream.to_string()), "{host}: {}", reply.source);
+        }
+    }
+
+    /// 真正拨节点的那条路径（relay::dial_host）解析节点域名时走这份策略：策略上游给的是本机地址，连得上；
+    /// 没命中的域名用 proxy-server-nameserver 给的地址（文档保留段，连不上）
+    #[tokio::test]
+    async fn dialing_a_proxy_server_resolves_through_the_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let airport = fake_dns(Ipv4Addr::LOCALHOST).await;
+        let node = fake_dns(Ipv4Addr::new(192, 0, 2, 1)).await;
+        let yaml = format!(
+            "dns: {{nameserver: ['udp://127.0.0.1:9'], proxy-server-nameserver: ['udp://{node}'], proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}'}}}}\nrules: ['MATCH,DIRECT']\n"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let stream = crate::relay::dial_host(&cfg, &NoNet, "hk.airport.example", port).await.unwrap();
+        assert_eq!(stream.peer_addr().unwrap(), listener.local_addr().unwrap());
+        assert_eq!(
+            resolve_proxy_server(&cfg, "node.self.example", &NoNet).await.unwrap(),
+            vec![Ipv4Addr::new(192, 0, 2, 1)]
+        );
+    }
+
+    /// 写了 proxy-server-nameserver-policy 却没写 proxy-server-nameserver（mihomo 整份配置报错）：配置照常载入，策略照样生效，
+    /// 没命中的走原来的回退（direct → default → nameserver）；策略点名的那组没有一个认得的上游时当作没命中
+    #[tokio::test]
+    async fn proxy_server_policy_works_without_proxy_server_nameserver() {
+        let main = fake_dns(Ipv4Addr::new(10, 0, 3, 1)).await;
+        let direct = fake_dns(Ipv4Addr::new(10, 0, 3, 2)).await;
+        let airport = fake_dns(Ipv4Addr::new(10, 0, 3, 3)).await;
+        let config = |extra: &str| {
+            let yaml = format!(
+                "dns: {{nameserver: ['udp://{main}']{extra}, proxy-server-nameserver-policy: {{'+.airport.example': 'udp://{airport}', 'dhcp.example': 'dhcp://en0', 'blocked.example': 'rcode://name_error'}}}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            let doc: serde_json::Value = serde_yaml_ng::from_str(&yaml).unwrap();
+            assert!(crate::provider_dns::proxy_server_policy_lacks_nameserver(&doc["dns"]));
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 3, d)];
+
+        let only_main = config("");
+        assert_eq!(resolve_proxy_server(&only_main, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&only_main, "node.self.example", &NoNet).await.unwrap(), v4(1));
+        // dhcp:// 不认得：这一条当作没命中，不退成系统解析
+        assert_eq!(proxy_server_upstreams(&only_main, "dhcp.example"), [format!("udp://{main}")]);
+        // rcode:// 是认得的上游：命中后照它回的应答码，解析不出地址
+        assert_eq!(proxy_server_upstreams(&only_main, "blocked.example"), ["rcode://name_error"]);
+        assert!(resolve_proxy_server(&only_main, "blocked.example", &NoNet).await.is_err());
+
+        let with_direct = config(&format!(", direct-nameserver: ['udp://{direct}']"));
+        assert_eq!(resolve_proxy_server(&with_direct, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&with_direct, "node.self.example", &NoNet).await.unwrap(), v4(2));
+
+        // 没写这个字段：策略是空的，节点解析就是原来那条链；写了 proxy-server-nameserver 就不算「缺」
+        let plain = Config::parse(format!("dns: {{nameserver: ['udp://{main}']}}\nrules: ['MATCH,DIRECT']\n").as_bytes()).unwrap();
+        assert!(plain.dns_policy.proxy_names.is_empty());
+        assert_eq!(proxy_server_upstreams(&plain, "hk.airport.example"), plain.dns_servers.proxy_server_chain());
+        for dns in [
+            serde_json::json!({"nameserver":["1.1.1.1"]}),
+            serde_json::json!({"proxy-server-nameserver-policy":{}}),
+            serde_json::json!({"proxy-server-nameserver":"1.1.1.1","proxy-server-nameserver-policy":{"+.a.example":"8.8.8.8"}}),
+        ] {
+            assert!(!crate::provider_dns::proxy_server_policy_lacks_nameserver(&dns));
+        }
+        // 参数写错与 nameserver-policy 一样报错（同 mihomo），不是悄悄忽略
+        assert!(Config::parse(b"dns: {proxy-server-nameserver-policy: {'x.test': 'system#ecs=invalid'}}\nrules: ['MATCH,DIRECT']\n").is_err());
+    }
+
+    /// proxy-server-nameserver-policy 的 `geosite:` 条目（可逗号并列多个类别），与前后的域名条目按书写顺序分段
+    #[test]
+    fn proxy_server_policy_matches_geosite_categories() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let before = crate::geodata::home();
+        crate::geodata::set_home(&crate::geodata::test_data_dir());
+        let cfg = Config::parse(
+            b"dns: {proxy-server-nameserver: ['10.0.4.1'], proxy-server-nameserver-policy: {'first.localhost': '10.0.4.2', 'geosite:no-such-category-xyz,private': ['10.0.4.3'], '+.localhost': '10.0.4.4'}}\nrules: ['MATCH,DIRECT']\n",
+        )
+        .unwrap();
+        let picked = [
+            proxy_server_upstreams(&cfg, "first.localhost").to_vec(),
+            proxy_server_upstreams(&cfg, "localhost").to_vec(),
+            proxy_server_upstreams(&cfg, "node.example.com").to_vec(),
+        ];
+        crate::geodata::set_home(&before);
+        assert_eq!(picked, [vec!["10.0.4.2".to_owned()], vec!["10.0.4.3".to_owned()], vec!["10.0.4.1".to_owned()]]);
     }
 
     #[tokio::test]

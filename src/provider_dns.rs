@@ -78,8 +78,22 @@ pub struct NameserverPolicy {
 
 impl NameserverPolicy {
     pub fn new(dns: &Value) -> Self {
+        Self::from_map(&dns["nameserver-policy"])
+    }
+
+    /// `dns.proxy-server-nameserver-policy`：写法与 nameserver-policy 完全一样，只给「解析节点服务器域名」用
+    /// （见 dns::proxy_server_upstreams）。没写时是空的，select 一律不命中
+    pub fn proxy_server(dns: &Value) -> Self {
+        Self::from_map(&dns["proxy-server-nameserver-policy"])
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    fn from_map(map: &Value) -> Self {
         let mut policy = Self::default();
-        for (key, value) in dns["nameserver-policy"].as_object().into_iter().flatten() {
+        for (key, value) in map.as_object().into_iter().flatten() {
             let index = policy.servers.len();
             policy.servers.push(servers(value));
             if key.starts_with("geosite:") || key.starts_with("rule-set:") {
@@ -122,6 +136,16 @@ impl NameserverPolicy {
     }
 }
 
+/// 写了 proxy-server-nameserver-policy 却没写 proxy-server-nameserver：mihomo 整份配置报错；这里照常载入，策略照样生效，
+/// 没命中的节点域名走 DnsServers::proxy_server_chain 剩下的回退，只记一条告警（日志与订阅告警用同一句）
+pub fn proxy_server_policy_lacks_nameserver(dns: &Value) -> bool {
+    dns["proxy-server-nameserver-policy"]
+        .as_object()
+        .is_some_and(|map| !map.is_empty())
+        && servers(&dns["proxy-server-nameserver"]).is_empty()
+}
+pub const PROXY_SERVER_POLICY_LACKS_NAMESERVER: &str = "写了 proxy-server-nameserver-policy 但没写 proxy-server-nameserver：没命中策略的节点域名按 direct-nameserver → default-nameserver → nameserver 解析";
+
 pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
     NameserverPolicy::new(dns)
         .select(sets, name)
@@ -129,7 +153,8 @@ pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
         .unwrap_or_else(|| servers(&dns["nameserver"]))
 }
 
-/// dns 段里几组专用上游（同 iOS DNSConfig 的 directVariant / proxyServerVariant）。都不套 nameserver-policy
+/// dns 段里几组专用上游（同 iOS DNSConfig 的 directVariant / proxyServerVariant）。都不套 nameserver-policy；
+/// 节点服务器的域名另有自己的一份策略 proxy-server-nameserver-policy（NameserverPolicy::proxy_server）
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct DnsServers {
     pub nameserver: Vec<String>,
