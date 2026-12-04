@@ -165,7 +165,7 @@ impl Method {
     ) -> io::Result<()> {
         let endpoint = crate::udp::node_address(cfg, node, net).await?;
         let socket =
-            crate::udp::packet_socket(cfg, cfg.packet_parent(node)?, endpoint.into(), net).await?;
+            crate::udp::packet_socket(cfg, cfg.packet_parent(node)?, endpoint, net).await?;
         let mut id = [0; 8];
         fill(&mut id)?;
         let mut sequence = 0u64;

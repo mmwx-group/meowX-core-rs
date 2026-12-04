@@ -12,7 +12,7 @@ use crate::{
 use quinn::{crypto::rustls::QuicClientConfig, Connection, Endpoint};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::SocketAddrV4,
     sync::Arc,
     time::Duration,
 };
@@ -60,19 +60,12 @@ impl Pool {
             .transport
             .as_ref()
             .ok_or(invalid("Hysteria2 requires TLS"))?;
-        let ip = match node.server.parse::<Ipv4Addr>() {
-            Ok(ip) => ip,
-            // 节点域名：命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）。
-            // 端口跳跃沿用这里解析出的地址，重连（会话断了重拨）会再走一遍
-            Err(_) => crate::dns::resolve_node_server(cfg, &node.server, net)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or(invalid("missing Hysteria2 IPv4 endpoint"))?,
-        };
         let rate = Arc::<brutal::Rate>::default();
         let first = node.hy_options.choose(node.port)?;
-        let logical = SocketAddrV4::new(ip, first);
+        // 节点地址：入口覆盖 → hosts → 字面量 → 节点解析（命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析），
+        // IPv6 开着时 A 解析不出再用 AAAA（relay::node_ips）。端口跳跃沿用这里取到的地址，重连（会话断了重拨）会再走一遍
+        let ip = crate::relay::node_ip(cfg, &node.server, if node.port == 0 { first } else { node.port }, net).await?;
+        let logical = std::net::SocketAddr::new(ip, first);
         let io = io_worker::IoWorker::acquire()?;
         let mut ep = Endpoint::new_with_abstract_socket(
             Default::default(),
@@ -101,7 +94,7 @@ impl Pool {
         client.transport_config(Arc::new(transport));
         ep.set_default_client_config(client);
         let quic = ep
-            .connect(logical.into(), &tls.server_name())
+            .connect(logical, &tls.server_name())
             .map_err(io::Error::other)?
             .await
             .map_err(io::Error::other)?;
@@ -287,6 +280,7 @@ async fn discard_field(r: &mut quinn::RecvStream) -> io::Result<()> {
 #[cfg(test)]
 mod endpoint_dns_tests {
     use super::*;
+    use std::net::Ipv4Addr;
     use crate::dns::node_fixture::{scenarios, HOST};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -43,7 +43,7 @@ fn signed_panel_push_survives_restart_and_stale_ack() {
  let pending=panel::action(&json!({"op":"pending"}),None).unwrap();assert_eq!(pending["items"][0]["rev"],"c");
  for (rev,removed) in [("b",0),("c",1)]{assert_eq!(panel::action(&json!({"op":"ack","items":[{"base":c.base,"key":"sub","rev":rev}]}),None).unwrap()["removed"],removed)}
  let ack=panel::test_apply(&c,json!({"type":"entry_failover","rev":17,"chainId":4,"domain":"peer.test","ports":[8443],"healthyIPs":["192.0.2.9"]}),now()).unwrap();assert_eq!(ack[0]["rev"],17);
- assert!(panel::override_ips("peer.test",443).is_none());assert_eq!(panel::override_ips("PEER.test.",8443).unwrap()[0].to_string(),"192.0.2.9");
+ assert!(panel::override_ips("peer.test",443,true).is_none());assert_eq!(panel::override_ips("PEER.test.",8443,true).unwrap()[0].to_string(),"192.0.2.9");
  });
     panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
 }
@@ -150,7 +150,7 @@ fn entry_pin_resolve_fallback_and_persist() {
         {"server":"hk-entry2.test","chainId":7,"ips":["203.0.113.11"],"rev":100,"ports":[50521],"candidates":cands(false, true)},
         {"server":"plain.test","chainId":9,"ips":["192.0.2.1","192.0.2.2"],"rev":100,"ports":[443]}]});
     panel::test_apply(&c, snapshot.clone(), now()).unwrap();
-    let ip = |s: &str, p: u16| panel::override_ips(s, p).map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>());
+    let ip = |s: &str, p: u16| panel::override_ips(s, p, true).map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>());
     assert_eq!(ip("hk-entry.test", 50520).unwrap(), ["203.0.113.11"]);
     // 记录里带上了候选、组名、策略
     let entries = panel::action(&json!({"op":"entries"}), None).unwrap();
@@ -162,7 +162,6 @@ fn entry_pin_resolve_fallback_and_persist() {
         json!({"op":"pin","chainId":9,"ip":"192.0.2.1"}),
         json!({"op":"pin","chainId":7,"ip":"198.51.100.9"}),
         json!({"op":"pin","chainId":7,"ip":"192.0.2.77"}),
-        json!({"op":"pin","chainId":7,"ip":"2001:db8::1"}),
         json!({"op":"pin","ip":"198.51.100.7"}),
     ] {
         assert!(panel::action(&bad, None).is_err(), "{bad}");
@@ -177,7 +176,7 @@ fn entry_pin_resolve_fallback_and_persist() {
     // 落盘读回
     let empty = tempfile::tempdir().unwrap();
     panel::home(empty.path()).unwrap();
-    assert!(panel::override_ips("hk-entry.test", 50520).is_none());
+    assert!(panel::override_ips("hk-entry.test", 50520, true).is_none());
     panel::home(tmp.path()).unwrap();
     assert_eq!(ip("hk-entry.test", 50520).unwrap(), ["198.51.100.7"]);
     // 主控换入口（新 rev）：固定照旧，主控的覆盖照样换上
@@ -264,6 +263,153 @@ fn entry_probe_measures_healthy_candidates() {
         assert!(rows[1]["ms"].is_null(), "{r}");
         assert!(panel::test_probe(&json!({"op":"probe","chainId":6}), Duration::from_millis(500)).await.is_err());
         drop(net);
+    });
+    panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
+}
+
+/// 入口覆盖的 IPv6：主控推来的 IPv6 入口不丢、可以固定 IPv6 候选；IPv6 关着时去掉 IPv6 入口，
+/// 全是 IPv6 就当没有覆盖（退回 DNS / 原地址），固定的是 IPv6 时照旧用主控的集合、固定不清
+#[test]
+fn entry_ipv6_override_and_pin() {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    panel::running(false);
+    panel::home(tmp.path()).unwrap();
+    let c = Channel {
+        base: "https://v6-panel.test".into(),
+        token: "admin".into(),
+        ..Default::default()
+    };
+    panel::action(&json!({"op":"configure","activeSource":c.base,"channels":[&c]}), None).unwrap();
+    let cands = json!([
+        {"ip":"[2001:DB8::11]","name":"香港入口 A6","healthy":true},
+        {"ip":"203.0.113.11","name":"香港入口 A","healthy":true},
+        {"ip":"2001:db8::12","name":"香港入口 B6","healthy":true}]);
+    panel::test_apply(&c, json!({"type":"entry_snapshot","ready":true,"entries":[
+        {"server":"dual.test","chainId":3,"ips":["2001:db8::11","203.0.113.11"],"rev":1,"ports":[443],"candidates":cands},
+        {"server":"only6.test","chainId":4,"ips":["2001:db8::21"],"rev":1,"ports":[443]}]}), now()).unwrap();
+    let ip = |s: &str, v6: bool| panel::override_ips(s, 443, v6).map(|v| v.iter().map(ToString::to_string).collect::<Vec<_>>());
+    assert_eq!(ip("dual.test", true).unwrap(), ["2001:db8::11", "203.0.113.11"]);
+    assert_eq!(ip("dual.test", false).unwrap(), ["203.0.113.11"]);
+    assert_eq!(ip("only6.test", true).unwrap(), ["2001:db8::21"]);
+    assert!(ip("only6.test", false).is_none(), "全是 IPv6、IPv6 关着：当没有覆盖");
+    // 候选的 IPv6 写法规范化了（去方括号、小写）
+    let entries = panel::action(&json!({"op":"entries"}), None).unwrap();
+    let dual = entries["entries"].as_array().unwrap().iter().find(|e| e["server"] == "dual.test").unwrap().clone();
+    assert_eq!(dual["candidates"][0]["ip"], "2001:db8::11");
+    // 固定 IPv6：IPv6 关着时拒绝，开着时可以
+    let off = crate::config::Config::parse(br#"{"ipv6":false,"proxies":[],"rules":["MATCH,DIRECT"]}"#).unwrap();
+    let on = crate::config::Config::parse(br#"{"ipv6":true,"proxies":[],"rules":["MATCH,DIRECT"]}"#).unwrap();
+    let pin6 = json!({"op":"pin","chainId":3,"ip":"2001:db8::12"});
+    let err = panel::action(&pin6, Some(&off)).unwrap_err().to_string();
+    assert!(err.contains("IPv6 已关闭"), "{err}");
+    panel::action(&pin6, Some(&on)).unwrap();
+    assert_eq!(ip("dual.test", true).unwrap(), ["2001:db8::12"]);
+    // IPv6 关掉：照旧用主控集合里的 IPv4，固定留着
+    assert_eq!(ip("dual.test", false).unwrap(), ["203.0.113.11"]);
+    let entries = panel::action(&json!({"op":"entries"}), None).unwrap();
+    assert!(entries["entries"].as_array().unwrap().iter().any(|e| e["pinned"] == "2001:db8::12"));
+    panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
+}
+
+/// 自己拨号的路径（UDP 的 node_address / node_socket、链式第一跳、XHTTP 用的 node_ips）都取得到 IPv6 入口；
+/// 在 ::1 上真实做一次 TCP（relay::dial_host）与 UDP（udp::node_socket）往返；IPv6 关着时退回原地址的解析
+#[test]
+fn entry_ipv6_reaches_every_dial_path() {
+    use crate::relay::Network;
+    use tokio::io::AsyncReadExt;
+    #[derive(Clone)]
+    struct Local;
+    impl Network for Local {
+        fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+            Ok(())
+        }
+        async fn resolve(&self, _: &str) -> io::Result<Vec<std::net::Ipv4Addr>> {
+            Ok(vec![std::net::Ipv4Addr::LOCALHOST])
+        }
+        async fn resolve6(&self, _: &str) -> io::Result<Vec<std::net::Ipv6Addr>> {
+            Ok(vec![])
+        }
+    }
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    panel::running(false);
+    panel::home(tmp.path()).unwrap();
+    let c = Channel {
+        base: "https://v6-path.test".into(),
+        token: "admin".into(),
+        ..Default::default()
+    };
+    panel::action(&json!({"op":"configure","activeSource":c.base,"channels":[&c]}), None).unwrap();
+    RT.block_on(async {
+        let Ok(tcp) = TcpListener::bind("[::1]:0").await else {
+            eprintln!("本机没有 IPv6 回环，跳过");
+            return;
+        };
+        let port = tcp.local_addr().unwrap().port();
+        let udp = tokio::net::UdpSocket::bind(("::1", port)).await.unwrap();
+        panel::test_apply(&c, json!({"type":"entry_snapshot","ready":true,"entries":[
+            {"server":"v6-entry.test","chainId":8,"ips":["::1"],"rev":1,"ports":[port],
+             "candidates":[{"ip":"::1","healthy":true},{"ip":"127.0.0.1","healthy":true}]}]}), now()).unwrap();
+        let raw = |v6: bool| json!({"ipv6":v6,"rules":["MATCH,DIRECT"],"proxies":[
+            {"name":"entry","type":"socks5","server":"v6-entry.test","port":port,"udp":true},
+            {"name":"exit6","type":"socks5","server":"::1","port":port,"udp":true}]});
+        let cfg = std::sync::Arc::new(crate::config::Config::parse(&serde_json::to_vec(&raw(true)).unwrap()).unwrap());
+        let off = std::sync::Arc::new(crate::config::Config::parse(&serde_json::to_vec(&raw(false)).unwrap()).unwrap());
+        let v6: std::net::IpAddr = "::1".parse().unwrap();
+        // 各条路径取到的地址
+        assert_eq!(crate::relay::node_ips(&cfg, "v6-entry.test", port, &Local).await.unwrap(), [v6]);
+        assert_eq!(crate::udp::node_address(&cfg, &cfg.proxies[0], &Local).await.unwrap(), (v6, port).into());
+        assert_eq!(crate::udp::node_address(&cfg, &cfg.proxies[1], &Local).await.unwrap(), (v6, port).into());
+        // 链式第一跳（前置节点带不了域名时本地取地址；带得了域名但有入口覆盖时也用覆盖）：IPv6 以字面量交给前置节点
+        let expected = (std::net::SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, port), Some("::1".to_owned()));
+        assert_eq!(crate::relay::chain_exit(&cfg, &cfg.proxies[0], false, &Local).await.unwrap(), expected);
+        assert_eq!(crate::relay::chain_exit(&cfg, &cfg.proxies[0], true, &Local).await.unwrap(), expected);
+        assert_eq!(crate::relay::hop_target("203.0.113.1".parse().unwrap(), 80).1, None);
+        // IPv6 关着：覆盖全是 IPv6 → 退回原地址（这里的「系统解析」给 127.0.0.1）；IPv6 字面量的节点拨不了
+        assert_eq!(crate::relay::node_ips(&off, "v6-entry.test", port, &Local).await.unwrap(), [std::net::IpAddr::from([127, 0, 0, 1])]);
+        assert!(crate::udp::node_address(&off, &off.proxies[1], &Local).await.is_err());
+        // 固定 IPv6 候选：同样只用它
+        panel::action(&json!({"op":"pin","chainId":8,"ip":"::1"}), Some(&cfg)).unwrap();
+        assert_eq!(crate::relay::node_ips(&cfg, "v6-entry.test", port, &Local).await.unwrap(), [v6]);
+
+        // 探测 IPv6 候选（127.0.0.1 上同一端口没人听：连不上）
+        let r = panel::test_probe(&json!({"chainId":8}), Duration::from_millis(500)).await.unwrap();
+        let rows = r["results"].as_array().unwrap();
+        assert_eq!(rows[0]["ip"], "::1");
+        assert!(rows[0]["ms"].as_u64().is_some(), "{r}");
+        // 真实 TCP：按入口覆盖连到 [::1]
+        let accept = tokio::spawn(async move {
+            // 先前探测连过一次，取最后一个连接
+            let (mut s, peer) = loop {
+                let (s, peer) = tcp.accept().await.unwrap();
+                let mut probe = [0; 1];
+                match tokio::time::timeout(Duration::from_millis(200), s.peek(&mut probe)).await {
+                    Ok(Ok(0)) => continue,
+                    _ => break (s, peer),
+                }
+            };
+            assert!(peer.is_ipv6());
+            tokio::io::AsyncWriteExt::write_all(&mut s, b"hello6").await.unwrap();
+        });
+        let mut stream = crate::relay::dial_host(&cfg, &Local, "v6-entry.test", port).await.unwrap();
+        assert!(stream.peer_addr().unwrap().is_ipv6());
+        let mut buf = [0; 6];
+        stream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"hello6");
+        accept.await.unwrap();
+        // 真实 UDP：node_socket 开 v6 socket 连到 [::1]，往返一次
+        let echo = tokio::spawn(async move {
+            let mut b = [0; 64];
+            let (n, from) = udp.recv_from(&mut b).await.unwrap();
+            udp.send_to(&b[..n], from).await.unwrap();
+        });
+        let sock = crate::udp::node_socket(&cfg, &cfg.proxies[0], &Local).await.unwrap();
+        sock.send(b"ping6").await.unwrap();
+        let mut b = [0; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), sock.recv(&mut b)).await.unwrap().unwrap();
+        assert_eq!(&b[..n], b"ping6");
+        echo.await.unwrap();
     });
     panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
 }

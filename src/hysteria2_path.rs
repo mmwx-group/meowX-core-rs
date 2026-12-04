@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::{
     fmt,
     io::{self, IoSliceMut},
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::SocketAddr,
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -166,14 +166,14 @@ impl Options {
         net: &impl Network,
         cfg: &Arc<crate::config::Config>,
         parent: crate::config::Target,
-        logical: SocketAddrV4,
+        logical: SocketAddr,
         actual: u16,
         rate: Arc<Rate>,
         runtime: &super::io_worker::IoWorker,
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        let destination = SocketAddrV4::new(*logical.ip(), actual);
+        let destination = SocketAddr::new(logical.ip(), actual);
         let (s, actual, bridge) = if matches!(parent, crate::config::Target::Direct) {
-            let s = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+            let s = std::net::UdpSocket::bind(if logical.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
             // Give a burst of QUIC packets room while the reactor is processing a
             // previous batch. Keep a larger system default and respect OS limits.
             let socket = socket2::SockRef::from(&s);
@@ -185,16 +185,16 @@ impl Options {
                 }
             }
             s.set_nonblocking(true)?;
-            net.protect_to(crate::socket::handle(&s), (*logical.ip()).into())?;
+            net.protect_to(crate::socket::handle(&s), logical.ip())?;
             if self.ports.is_empty() && self.salt_key.is_none() && self.up == 0 {
                 #[cfg(target_os="macos")]
                 return super::macos::wrap(runtime,s);
                 #[cfg(not(target_os="macos"))]
                 return quinn::Runtime::wrap_udp_socket(runtime, s);
             }
-            (s, destination.into(), None)
+            (s, destination, None)
         } else {
-            let outer = crate::udp::packet_socket(cfg, parent, destination.into(), net).await?;
+            let outer = crate::udp::packet_socket(cfg, parent, destination, net).await?;
             let (s, addr, task) = crate::quic_path::bridge(outer).await?;
             (s, addr, Some(task))
         };
@@ -204,7 +204,7 @@ impl Options {
         };
         Ok(Arc::new(Path {
             udp,
-            logical: logical.into(),
+            logical,
             actual,
             bridge: bridge,
             key: self.salt_key.clone(),
@@ -218,7 +218,7 @@ impl Options {
         cfg: std::sync::Weak<crate::config::Config>,
         parent: crate::config::Target,
         ep: quinn::Endpoint,
-        logical: SocketAddrV4,
+        logical: SocketAddr,
         rate: Arc<Rate>,
         runtime: Arc<super::io_worker::IoWorker>,
     ) -> Option<tokio::task::JoinHandle<()>> {

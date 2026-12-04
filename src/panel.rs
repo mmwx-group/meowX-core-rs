@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr},
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex},
     time::Duration,
@@ -84,6 +84,8 @@ struct Hub {
     jobs: BTreeMap<Channel, (u64, JoinHandle<()>, bool)>,
     /// 主控通知的素材：apply 在锁里攒下，放锁之后由 take_notices 取走发给 Dart（查当前配置要拿 control 的锁，不能在这把锁里拿）
     notices: Vec<Value>,
+    /// 覆盖集合全是 IPv6 而 IPv6 关着、退回 DNS 时记过日志的（主控, 键, rev），同一份覆盖只记一次
+    warned: BTreeSet<String>,
 }
 static HUB: LazyLock<Mutex<Hub>> = LazyLock::new(Default::default);
 impl Hub {
@@ -622,8 +624,11 @@ fn eligible(e: &Value, server: &str, port: u16) -> bool {
         && number(&e["updatedAt"]).unwrap_or(0) > now() - WEEK
         && (e["ports"].is_null() || rows(e, "ports").iter().any(|v| v == port))
 }
-pub fn override_ips(server: &str, port: u16) -> Option<Vec<Ipv4Addr>> {
-    let h = HUB.lock().unwrap();
+/// 节点（server + 端口）现在生效的入口覆盖：主控指定的入口 IP（IPv4 与 IPv6 都有），本机固定了入口时只有固定的那个。
+/// [ipv6] = 配置的 `ipv6` 开关：关着时去掉 IPv6 入口；去掉之后一个都不剩就当没有覆盖（退回 DNS / 原地址），记一行日志，
+/// 免得拨号拿着空集合直接失败。固定的是 IPv6 而 IPv6 关着时不用固定，照旧用主控的集合（固定本身留着）。
+pub fn override_ips(server: &str, port: u16, ipv6: bool) -> Option<Vec<IpAddr>> {
+    let mut h = HUB.lock().unwrap();
     let key = host(server);
     let mut matches = h.disk.entries.iter().filter(|e| {
         h.disk.active_source.as_deref() == e["source"].as_str()
@@ -643,18 +648,34 @@ pub fn override_ips(server: &str, port: u16) -> Option<Vec<Ipv4Addr>> {
         }
     }
     // 本机固定（规格 §2）：同一条链的节点都只用固定的那个入口；不改主控的覆盖本身
-    if let Some(ip) = pinned_ip(&h.disk, best).and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
+    if let Some(ip) = pinned_ip(&h.disk, best)
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+        .filter(|ip| ipv6 || ip.is_ipv4())
+    {
         return Some(vec![ip]);
     }
-    if rows(best, "ips").is_empty() {
+    let all: Vec<IpAddr> = rows(best, "ips")
+        .iter()
+        .filter_map(|v| v.as_str()?.parse().ok())
+        .collect();
+    if all.is_empty() {
         return None;
     }
-    Some(
-        rows(best, "ips")
-            .iter()
-            .filter_map(|v| v.as_str()?.parse().ok())
-            .collect(),
-    )
+    let usable: Vec<IpAddr> = all.into_iter().filter(|ip| ipv6 || ip.is_ipv4()).collect();
+    if usable.is_empty() {
+        let mark = format!("{}|{}|{}", best["source"], key, best["rev"]);
+        if h.warned.len() > 256 {
+            h.warned.clear()
+        }
+        if h.warned.insert(mark) {
+            crate::observe::log(
+                "warning",
+                &format!("[Entry] {key}：主控指定的入口全是 IPv6，而 IPv6 已关闭，这个节点照旧按原地址连"),
+            );
+        }
+        return None;
+    }
+    Some(usable)
 }
 pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Value> {
     let mut h = HUB.lock().unwrap();
@@ -738,8 +759,8 @@ pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Valu
                 .filter(|c| *c > 0)
                 .ok_or(invalid("缺少 chainId"))?;
             let ip = canonical_ip(&v["ip"]).ok_or(invalid("无效的入口 IP"))?;
-            if !ip.is_ipv4() {
-                return Err(invalid("暂不支持固定 IPv6 入口"));
+            if ip.is_ipv6() && cfg.is_some_and(|c| !c.ipv6) {
+                return Err(invalid("IPv6 已关闭，不能固定 IPv6 入口"));
             }
             let ip = ip.to_string();
             let chain_v = json!(chain);
@@ -885,7 +906,7 @@ async fn connect_ms(addr: std::net::SocketAddr, limit: Duration) -> Option<u64> 
     }
     .ok()?;
     crate::ingress::SystemNet
-        .protect(crate::socket::handle(&s))
+        .protect_to(crate::socket::handle(&s), addr.ip())
         .ok()?;
     let start = std::time::Instant::now();
     tokio::time::timeout(limit, s.connect(addr))
