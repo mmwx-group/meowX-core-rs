@@ -102,16 +102,18 @@ pub fn record(kind: &'static str, subject: &str) {
     let _ = WRITER.try_send(Job::Event { home, kind, subject: subject.to_owned() });
 }
 const FAILURE: &str = "连接节点失败";
+const BROKEN: &str = "连接中途断开";
 /// 频繁的几类事件各自最多留这么多行（留新的），免得挤掉「上次运行未正常结束」这类事件（总共只留 128 条）
 fn kind_cap(kind: &str) -> Option<usize> {
     match kind {
         FAILURE => Some(48),
+        BROKEN => Some(32),
         "网络已切换" => Some(24),
         "隧道已启动" => Some(16),
         _ => None,
     }
 }
-/// 一小时里「连接节点失败」最多记这么多种不同的（节点, 协议, 阶段, 错误）；再来的按（阶段, 错误）合成「其它节点」一行，
+/// 一小时里「连接节点失败」「连接中途断开」各自最多记这么多种不同的（节点, 协议, 阶段, 错误）；再来的按（阶段, 错误）合成「其它节点」一行，
 /// 免得所有节点一起失败时把 128 条的上限挤满、冲掉别的事件
 const FAILURE_KINDS_PER_HOUR: usize = 16;
 /// 同一项失败这么多秒内只记一次：所有连接一起失败时每秒可能几十条，每条都要重写一次事件文件
@@ -119,6 +121,7 @@ const FAILURE_QUIET: i64 = 10;
 /// （这一小时从何时算起, 每项最后一次记下的时间）
 type Seen = (i64, std::collections::HashMap<String, i64>);
 static FAILURE_KINDS: LazyLock<std::sync::Mutex<Seen>> = LazyLock::new(Default::default);
+static BROKEN_KINDS: LazyLock<std::sync::Mutex<Seen>> = LazyLock::new(Default::default);
 
 /// 错误的说明：常见的连接错误写中文并带上 os error 编号（如「连接被重置（os error 104）」），其余取错误原文的前 60 个字
 pub fn describe_error(err: &io::Error) -> String {
@@ -157,13 +160,23 @@ fn plain(text: &str) -> String {
 /// 连节点失败（应用的连接、测延迟）：节点名（协议）· 阶段 · 错误 · 当时的网络。同一项一小时内合并计数，
 /// 计的是记下的次数（同一项 10 秒内只记一次），不是失败的连接数
 pub fn connection_failed(node: &str, protocol: &str, stage: &str, err: &io::Error) {
+    note(FAILURE, &FAILURE_KINDS, node, protocol, stage, err);
+}
+
+/// 已经收到过节点的数据、之后才断开的连接：节点名（协议）· 哪一头出的错（节点那头 / App 那头）· 错误 · 当时的网络。
+/// 节流与合并同「连接节点失败」
+pub fn connection_broken(node: &str, protocol: &str, side: &str, err: &io::Error) {
+    note(BROKEN, &BROKEN_KINDS, node, protocol, side, err);
+}
+
+fn note(kind: &'static str, seen: &std::sync::Mutex<Seen>, node: &str, protocol: &str, stage: &str, err: &io::Error) {
     let now = OffsetDateTime::now_utc().unix_timestamp();
-    let subject = failure_subject(&mut FAILURE_KINDS.lock().unwrap(), node, protocol, stage, err, now);
+    let subject = failure_subject(&mut seen.lock().unwrap(), node, protocol, stage, err, now);
     if let Some(subject) = subject {
         // 网络放在节流之后才取：安卓上要经 JNI 问系统
         let network = network_now();
         let subject = if network.is_empty() { subject } else { format!("{subject} · {}", plain(&network)) };
-        record(FAILURE, &subject);
+        record(kind, &subject);
     }
 }
 
@@ -274,12 +287,13 @@ mod tests {
         append(home.path(), "上次运行未正常结束", "").unwrap();
         for i in 0..200 {
             append(home.path(), FAILURE, &format!("N{i}")).unwrap();
+            append(home.path(), BROKEN, &format!("B{i}")).unwrap();
             append(home.path(), "网络已切换", &format!("Wi-Fi · wlan0 · #{i}")).unwrap();
         }
         let path = home.path().join("client-events.json");
         let rows = load(&path, OffsetDateTime::now_utc().unix_timestamp()).unwrap();
         let count = |kind: &str| rows.iter().filter(|e| e.kind == kind).count();
-        assert_eq!((count(FAILURE), count("网络已切换")), (48, 24));
+        assert_eq!((count(FAILURE), count(BROKEN), count("网络已切换")), (48, 32, 24));
         assert_eq!(rows[0].subject, "Wi-Fi · wlan0 · #199");
         assert_eq!(rows.last().unwrap().kind, "上次运行未正常结束");
     }

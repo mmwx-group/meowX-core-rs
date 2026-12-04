@@ -37,6 +37,8 @@ struct Connection {
     reason: Mutex<Option<String>>,
     note: Mutex<Option<(String, String)>>,
     counts: Counts,
+    /// 与 App 之间的读写出过错（App 那头断开 / 重置）；转发出错时用来分是哪一头
+    app_error: AtomicBool,
     accounted:Mutex<(u64,u64,bool)>,
     proxied: bool,
     keep_on_handover: bool,
@@ -331,6 +333,7 @@ impl Traffic {
             started:Instant::now(),transport_ms:AtomicU64::new(0),first_reply_ms:AtomicU64::new(0),reason:Default::default(),
             metadata: json!({"id":id.to_string(),"start":now(),"metadata":{"network":network,"uid":owner.uid.unwrap_or_default(),"process":owner.name,"processPath":owner.path,"sourceIP":src.ip().to_string(),"sourcePort":src.port().to_string(),"destinationIP":dst.ip().to_string(),"destinationPort":dst.port().to_string(),"host":host,"type":inbound},"chains":chains,"rule":rule,"rulePayload":payload}),
             counts: Counts::default(),
+            app_error: AtomicBool::new(false),
             accounted:Default::default(),
             proxied,
             keep_on_handover: matches!(inbound, "HTTP" | "Socks5") && network == "tcp"
@@ -365,8 +368,12 @@ impl Traffic {
     pub fn transferred(&self) -> u64 {
         self.entry.counts.up.load(Relaxed) + self.entry.counts.down.load(Relaxed)
     }
-    /// 应用已经往节点发过数据
-    pub fn sent(&self)->bool{self.entry.counts.up.load(Relaxed)>0}
+    /// （App 发出的, 收到节点回的）字节数
+    pub fn bytes(&self)->(u64,u64){(self.entry.counts.up.load(Relaxed),self.entry.counts.down.load(Relaxed))}
+    /// 连接开了多久
+    pub fn age(&self)->std::time::Duration{self.entry.started.elapsed()}
+    /// 与 App 之间的读写出过错：转发的错误出在 App 那头，而不是节点那头
+    pub fn app_failed(&self)->bool{self.entry.app_error.load(Relaxed)}
     pub fn outcome(&self,result:&io::Result<()>)->Option<bool>{
         if self.entry.counts.down.load(Relaxed)>0{return Some(true);}
         // 本机 fd / 缓冲区 / 内存耗尽不是节点的问题，不算它失败
@@ -511,6 +518,11 @@ impl Metered {
     ) {
         tokio::io::split(self)
     }
+    fn app_error(&self) {
+        if let Some(traffic) = &self.traffic {
+            traffic.entry.app_error.store(true, Relaxed);
+        }
+    }
     fn count(&self, n: usize, up: bool) {
         if n > 0 {
             if let Some(flags) = &self.hop_reply {
@@ -542,8 +554,10 @@ impl AsyncRead for Metered {
         }
         let before = out.filled().len();
         let res = Pin::new(&mut self.stream).poll_read(cx, out);
-        if let Poll::Ready(Ok(())) = &res {
-            self.count(out.filled().len() - before, true);
+        match &res {
+            Poll::Ready(Ok(())) => self.count(out.filled().len() - before, true),
+            Poll::Ready(Err(_)) => self.app_error(),
+            Poll::Pending => {}
         }
         res
     }
@@ -555,8 +569,10 @@ impl AsyncWrite for Metered {
         b: &[u8],
     ) -> Poll<io::Result<usize>> {
         let r = Pin::new(&mut self.stream).poll_write(cx, b);
-        if let Poll::Ready(Ok(n)) = &r {
-            self.count(*n, false);
+        match &r {
+            Poll::Ready(Ok(n)) => self.count(*n, false),
+            Poll::Ready(Err(_)) => self.app_error(),
+            Poll::Pending => {}
         }
         r
     }
@@ -566,8 +582,10 @@ impl AsyncWrite for Metered {
         b: &[IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let r = Pin::new(&mut self.stream).poll_write_vectored(cx, b);
-        if let Poll::Ready(Ok(n)) = &r {
-            self.count(*n, false);
+        match &r {
+            Poll::Ready(Ok(n)) => self.count(*n, false),
+            Poll::Ready(Err(_)) => self.app_error(),
+            Poll::Pending => {}
         }
         r
     }
@@ -575,10 +593,50 @@ impl AsyncWrite for Metered {
         self.stream.is_write_vectored()
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_flush(cx)
+        let r = Pin::new(&mut self.stream).poll_flush(cx);
+        if let Poll::Ready(Err(_)) = &r {
+            self.app_error();
+        }
+        r
     }
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.stream).poll_shutdown(cx)
+        let r = Pin::new(&mut self.stream).poll_shutdown(cx);
+        if let Poll::Ready(Err(_)) = &r {
+            self.app_error();
+        }
+        r
+    }
+}
+
+#[cfg(test)]
+mod side_tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[tokio::test]
+    async fn errors_talking_to_the_app_are_marked_as_app_side() {
+        let cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
+        let flow = Flow { src: "127.0.0.1:40002".parse().unwrap(), dst: "127.0.0.1:443".parse().unwrap() };
+        let (app, gone) = tokio::io::duplex(64);
+        drop(gone); // App 那头已经关了
+        let (mut client, _stop) = Metered::new(app, flow, &cfg, Target::Direct, "Tun", "side.test", vec![]);
+        let session = client.session().unwrap();
+        assert!(!session.app_failed());
+        assert!(client.write_all(b"reply").await.is_err());
+        assert!(session.app_failed());
+        assert_eq!(session.bytes(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn healthy_app_side_is_not_marked() {
+        let cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
+        let flow = Flow { src: "127.0.0.1:40003".parse().unwrap(), dst: "127.0.0.1:443".parse().unwrap() };
+        let (app, _peer) = tokio::io::duplex(64);
+        let (mut client, _stop) = Metered::new(app, flow, &cfg, Target::Direct, "Tun", "side.test", vec![]);
+        let session = client.session().unwrap();
+        client.write_all(b"reply").await.unwrap();
+        assert!(!session.app_failed());
+        assert_eq!(session.bytes(), (0, 5));
     }
 }
 
