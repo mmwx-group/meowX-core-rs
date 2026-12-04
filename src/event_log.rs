@@ -163,10 +163,10 @@ pub fn connection_failed(node: &str, protocol: &str, stage: &str, err: &io::Erro
     note(FAILURE, &FAILURE_KINDS, node, protocol, stage, err);
 }
 
-/// 已经收到过节点的数据、之后才断开的连接：节点名（协议）· 哪一头出的错（节点那头 / App 那头）· 错误 · 当时的网络。
+/// 已经收到过节点的数据、之后节点那头出错断开的连接：节点名（协议）· 节点那头 · 错误 · 当时的网络。
 /// 节流与合并同「连接节点失败」
-pub fn connection_broken(node: &str, protocol: &str, side: &str, err: &io::Error) {
-    note(BROKEN, &BROKEN_KINDS, node, protocol, side, err);
+pub fn connection_broken(node: &str, protocol: &str, err: &io::Error) {
+    note(BROKEN, &BROKEN_KINDS, node, protocol, "节点那头", err);
 }
 
 fn note(kind: &'static str, seen: &std::sync::Mutex<Seen>, node: &str, protocol: &str, stage: &str, err: &io::Error) {
