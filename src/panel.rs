@@ -72,6 +72,8 @@ struct Disk {
     items: Vec<Value>,
     subs: Vec<Value>,
     entries: Vec<Value>,
+    /// 管理员在本机固定的入口（规格 miaomiaowuC Design/entry-pick.md §2）：`{panel, chainId, ip, pinnedAt}`，一条链至多一个
+    pins: Vec<Value>,
 }
 #[derive(Default)]
 struct Hub {
@@ -94,6 +96,13 @@ impl Hub {
             .retain(|v| number(&v["at"]).unwrap_or(0) >= now() - WEEK);
         d.entries
             .retain(|v| number(&v["updatedAt"]).unwrap_or(0) >= now() - WEEK);
+        // 固定跟着它那条覆盖记录走：记录过期 / 被清（退出登录）就一起清，不提醒
+        let entries = &d.entries;
+        d.pins.retain(|p| {
+            entries
+                .iter()
+                .any(|e| e["source"] == p["panel"] && e["chainId"] == p["chainId"])
+        });
         let mut f = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer(&mut f, &d)?;
         f.flush()?;
@@ -262,6 +271,7 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
     let mut events = Vec::new();
     let mut acks = Vec::new();
     let mut notices = Vec::new();
+    let mut released = Vec::new();
     match kind {
         "sub_snapshot" | "subscription_changed" => {
             let fallback = json!({"key":"","rev":v["rev"]});
@@ -343,7 +353,9 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                 } else {
                     None
                 };
-                let e = json!({"source":c.base,"scope":scope,"server":server,"rev":r,"chainId":chain,"ips":ips,"ports":ports,"names":row["names"],"updatedAt":now()});
+                let same_rev = old.as_ref().is_some_and(|o| number(&o["rev"]) == Some(r));
+                let e = json!({"source":c.base,"scope":scope,"server":server,"rev":r,"chainId":chain,"ips":ips,"ports":ports,"names":row["names"],
+                    "candidates":candidates(row),"group":trimmed(row,"group"),"strategy":trimmed(row,"strategy"),"updatedAt":now()});
                 // 推送来的、rev 比手上大的（或第一次见的键）：交给 Dart 判断要不要通知
                 if !snapshot
                     && old
@@ -397,7 +409,8 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                 } else {
                     d.entries.push(e)
                 }
-                if row.get("rev").is_some() {
+                // 同一个 rev 的推送（主控补名称 / 候选入口健康变了，reason:"probe"）不算变更、不回执
+                if row.get("rev").is_some() && !(same_rev && !snapshot) {
                     acks.push(json!({"type":"entry_ack","chainId":chain,"rev":r}));
                 }
             }
@@ -409,6 +422,21 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                         || seen.contains(string(e, "server"))
                 });
             }
+            // 自动回退（规格 §2）：这个主控的更新之后，固定的入口不健康 / 移出入口组 / 链没了 → 清掉固定、日志、交给界面提醒。
+            // 清掉之后就不在表里了，同一个固定只回退一次
+            let entries = &d.entries;
+            d.pins.retain(|p| {
+                if p["panel"] != c.base.as_str() {
+                    return true;
+                }
+                match pin_check(entries, p) {
+                    None => true,
+                    Some(reason) => {
+                        released.push((p.clone(), reason));
+                        false
+                    }
+                }
+            });
         }
         _ => {
             // 不认识的 type：带标题的交给 Dart 发通知，其余照旧忽略
@@ -419,14 +447,175 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
             return Ok(acks);
         }
     }
-    if d.items != h.disk.items || d.entries != h.disk.entries {
+    // 回退提醒要用回退前的记录（链没了的那种，记录在 d 里已经删掉了，名称从旧表找）
+    let releases: Vec<Value> = released
+        .iter()
+        .map(|(p, reason)| release_event(&h.disk.entries, &d.entries, p, reason))
+        .collect();
+    if d.items != h.disk.items || d.entries != h.disk.entries || d.pins != h.disk.pins {
         h.commit(d)?
+    }
+    for ev in releases {
+        crate::observe::log(
+            "warning",
+            &format!(
+                "[Entry] chain {}：固定的入口 {} 不可用（{}），{}",
+                ev["chainId"],
+                label(string(&ev, "name"), string(&ev, "ip")),
+                match string(&ev, "reason") {
+                    "unhealthy" => "主控判定异常",
+                    "removed" => "已移出入口组",
+                    _ => "链已删除",
+                },
+                follow_text(&ev["follow"])
+            ),
+        );
+        crate::observe::push("meowEntryPinReleased", ev)
     }
     h.notices.extend(notices);
     for item in events {
         crate::observe::push("meowSubChanged", item)
     }
     Ok(acks)
+}
+fn trimmed(v: &Value, k: &str) -> Value {
+    match v[k].as_str().map(str::trim) {
+        Some(s) if !s.is_empty() => json!(s),
+        _ => Value::Null,
+    }
+}
+fn canonical_ip(v: &Value) -> Option<IpAddr> {
+    v.as_str()?
+        .trim()
+        .trim_matches(['[', ']'])
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+/// 候选入口（规格 §1，只有管理员的连接才有）：`[{ip, name?, healthy, exitMs?}]`，按主控给的顺序、IP 去重；
+/// 消息里没有这个字段 = null（普通用户、老主控、单台入口组）
+fn candidates(row: &Value) -> Value {
+    let Some(list) = row["candidates"].as_array() else {
+        return Value::Null;
+    };
+    let mut out: Vec<Value> = Vec::new();
+    for c in list {
+        let Some(ip) = canonical_ip(&c["ip"]) else {
+            continue;
+        };
+        let ip = ip.to_string();
+        if out.iter().any(|x| x["ip"] == ip.as_str()) {
+            continue;
+        }
+        let mut v = json!({"ip":ip,"healthy":c["healthy"] == true});
+        if let Value::String(name) = trimmed(c, "name") {
+            v["name"] = json!(name)
+        }
+        if let Some(ms) = number(&c["exitMs"]).filter(|m| *m >= 0) {
+            v["exitMs"] = json!(ms)
+        }
+        out.push(v)
+    }
+    json!(out)
+}
+/// 「名称（IP）」，没有名称只写 IP
+fn label(name: &str, ip: &str) -> String {
+    if name.is_empty() {
+        ip.to_owned()
+    } else {
+        format!("{name}（{ip}）")
+    }
+}
+/// 这条链（主控 panel + chainId）用来判固定的那条记录：带候选入口的里面 rev 最大的
+fn chain_record<'a>(entries: &'a [Value], panel: &Value, chain: &Value) -> Option<&'a Value> {
+    entries
+        .iter()
+        .filter(|e| &e["source"] == panel && &e["chainId"] == chain && e["candidates"].is_array())
+        .max_by_key(|e| number(&e["rev"]).unwrap_or(0))
+}
+/// 固定的入口还能不能用：None = 能用，否则回退原因（unhealthy / removed / deleted）
+fn pin_check(entries: &[Value], pin: &Value) -> Option<&'static str> {
+    if !entries
+        .iter()
+        .any(|e| e["source"] == pin["panel"] && e["chainId"] == pin["chainId"])
+    {
+        return Some("deleted");
+    }
+    let Some(rec) = chain_record(entries, &pin["panel"], &pin["chainId"]) else {
+        // 记录还在、但不再带候选（入口组只剩一台）= 移出入口组
+        return Some("removed");
+    };
+    match rows(rec, "candidates")
+        .iter()
+        .find(|c| c["ip"] == pin["ip"])
+    {
+        None => Some("removed"),
+        Some(c) if c["healthy"] != true => Some("unhealthy"),
+        _ => None,
+    }
+}
+/// 主控现在用的入口：「名称（IP）」列表（这条链最新那次决定的发布集合；同一条链有几个键时取 rev 最大的那几条）
+fn following(entries: &[Value], panel: &Value, chain: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let of_chain = || {
+        entries
+            .iter()
+            .filter(move |e| &e["source"] == panel && &e["chainId"] == chain)
+    };
+    let latest = of_chain().filter_map(|e| number(&e["rev"])).max();
+    for e in of_chain().filter(|e| number(&e["rev"]) == latest) {
+        for ip in rows(e, "ips").iter().filter_map(Value::as_str) {
+            let l = label(e["names"][ip].as_str().unwrap_or("").trim(), ip);
+            if !out.contains(&l) {
+                out.push(l)
+            }
+        }
+    }
+    out
+}
+fn follow_text(follow: &Value) -> String {
+    let list: Vec<&str> = rows_of(follow).iter().filter_map(Value::as_str).collect();
+    if list.is_empty() {
+        "回到跟随主控".into()
+    } else {
+        format!("回到跟随主控（{}）", list.join("、"))
+    }
+}
+fn rows_of(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+/// 交给界面的「入口固定已解除」事件（`meowEntryPinReleased`）
+fn release_event(before: &[Value], after: &[Value], pin: &Value, reason: &str) -> Value {
+    let name = before
+        .iter()
+        .chain(after)
+        .filter(|e| e["source"] == pin["panel"] && e["chainId"] == pin["chainId"])
+        .flat_map(|e| rows(e, "candidates"))
+        .filter(|c| c["ip"] == pin["ip"])
+        .find_map(|c| c["name"].as_str())
+        .unwrap_or("");
+    let group = before
+        .iter()
+        .chain(after)
+        .find(|e| {
+            e["source"] == pin["panel"] && e["chainId"] == pin["chainId"] && e["group"].is_string()
+        })
+        .map(|e| e["group"].clone())
+        .unwrap_or(Value::Null);
+    json!({"panel":pin["panel"],"chainId":pin["chainId"],"ip":pin["ip"],"name":name,"group":group,"reason":reason,
+        "follow":following(after,&pin["panel"],&pin["chainId"]),"at":now()})
+}
+/// 这条覆盖记录现在生效的固定 IP：有这条链的固定、且固定的 IP 是这条记录里健康的候选
+fn pinned_ip<'a>(d: &'a Disk, e: &Value) -> Option<&'a str> {
+    let pin = d
+        .pins
+        .iter()
+        .find(|p| p["panel"] == e["source"] && p["chainId"] == e["chainId"])?;
+    rows(e, "candidates")
+        .iter()
+        .any(|c| c["ip"] == pin["ip"] && c["healthy"] == true)
+        .then(|| pin["ip"].as_str())
+        .flatten()
 }
 fn eligible(e: &Value, server: &str, port: u16) -> bool {
     e["server"] == server
@@ -452,6 +641,10 @@ pub fn override_ips(server: &str, port: u16) -> Option<Vec<Ipv4Addr>> {
         if number(&e["rev"]) > number(&best["rev"]) {
             best = e
         }
+    }
+    // 本机固定（规格 §2）：同一条链的节点都只用固定的那个入口；不改主控的覆盖本身
+    if let Some(ip) = pinned_ip(&h.disk, best).and_then(|ip| ip.parse::<Ipv4Addr>().ok()) {
+        return Some(vec![ip]);
     }
     if rows(best, "ips").is_empty() {
         return None;
@@ -511,7 +704,8 @@ pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Valu
         ),
         "entries" => {
             let mut out = Vec::new();
-            for mut e in d.entries {
+            let pins = d.pins.clone();
+            for mut e in d.entries.clone() {
                 if number(&e["updatedAt"]).unwrap_or(0) < now() - WEEK || rows(&e, "ips").is_empty()
                 {
                     continue;
@@ -526,15 +720,95 @@ pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Valu
                         c.base == e["source"] && (c.scope() == e["scope"] || !c.token.is_empty())
                     });
                 e["active"] = json!(active);
+                // 这条链的本机固定（不论这条记录里它还健不健康，界面按候选的 healthy 自己画）
+                if let Some(p) = pins
+                    .iter()
+                    .find(|p| p["panel"] == e["source"] && p["chainId"] == e["chainId"])
+                {
+                    e["pinned"] = p["ip"].clone();
+                    e["pinnedAt"] = p["pinnedAt"].clone();
+                }
                 e.as_object_mut().unwrap().remove("scope");
                 out.push(e);
             }
             Ok(json!({"entries":out}))
         }
+        "pin" => {
+            let chain = number(&v["chainId"])
+                .filter(|c| *c > 0)
+                .ok_or(invalid("缺少 chainId"))?;
+            let ip = canonical_ip(&v["ip"]).ok_or(invalid("无效的入口 IP"))?;
+            if !ip.is_ipv4() {
+                return Err(invalid("暂不支持固定 IPv6 入口"));
+            }
+            let ip = ip.to_string();
+            let chain_v = json!(chain);
+            // 优先当前订阅的主控那份；只有带候选入口（管理员的连接）的记录才能选
+            let rec = d
+                .entries
+                .iter()
+                .filter(|e| e["chainId"] == chain_v && e["candidates"].is_array())
+                .max_by_key(|e| {
+                    (
+                        d.active_source.as_deref() == e["source"].as_str(),
+                        number(&e["rev"]).unwrap_or(0),
+                    )
+                })
+                .ok_or(invalid("这条链没有可选的入口"))?;
+            let cand = rows(rec, "candidates")
+                .iter()
+                .find(|c| c["ip"] == ip.as_str())
+                .ok_or(invalid("这个 IP 不是这条链的入口"))?;
+            if cand["healthy"] != true {
+                return Err(invalid("这个入口主控判定不可用"));
+            }
+            let name = string(cand, "name").to_owned();
+            let panel = rec["source"].clone();
+            d.pins
+                .retain(|p| !(p["panel"] == panel && p["chainId"] == chain_v));
+            d.pins
+                .push(json!({"panel":panel,"chainId":chain,"ip":ip,"pinnedAt":now()}));
+            h.commit(d)?;
+            crate::observe::log(
+                "info",
+                &format!(
+                    "[Entry] chain {chain}：固定入口 {}，只在这台设备",
+                    label(&name, &ip)
+                ),
+            );
+            Ok(json!({}))
+        }
+        "unpin" => {
+            let chain = json!(number(&v["chainId"]).ok_or(invalid("缺少 chainId"))?);
+            let n = d.pins.len();
+            d.pins.retain(|p| p["chainId"] != chain);
+            let removed = n - d.pins.len();
+            if removed > 0 {
+                let follow: Vec<String> = h
+                    .disk
+                    .pins
+                    .iter()
+                    .filter(|p| p["chainId"] == chain)
+                    .flat_map(|p| following(&d.entries, &p["panel"], &chain))
+                    .collect();
+                h.commit(d)?;
+                let tail = if follow.is_empty() {
+                    String::new()
+                } else {
+                    format!("（{}）", follow.join("、"))
+                };
+                crate::observe::log(
+                    "info",
+                    &format!("[Entry] chain {chain}：恢复跟随主控{tail}"),
+                );
+            }
+            Ok(json!({"removed":removed}))
+        }
         "clear" => {
             let b = base(string(v, "source")).ok_or(invalid("invalid panel source"))?;
             let n = d.entries.len();
             d.entries.retain(|x| x["source"] != b);
+            d.pins.retain(|x| x["panel"] != b.as_str());
             let cleared = n - d.entries.len();
             if cleared > 0 {
                 h.commit(d)?
@@ -545,6 +819,86 @@ pub fn action(v: &Value, cfg: Option<&crate::config::Config>) -> io::Result<Valu
     }
 }
 
+/// 本机到这条链各健康候选入口的 TCP 建连耗时（规格 §2「本机到入口的延迟」）：直连（不进自己的隧道、绑物理网卡，
+/// 同内核自己的出站）连 `ip:ports[0]`，2 秒超时、并发。回 `{"results":[{ip, ms?}]}`，ms 缺 = 超时 / 连不上。
+pub async fn probe(arg: &Value) -> io::Result<Value> {
+    probe_with(arg, Duration::from_secs(2)).await
+}
+async fn probe_with(arg: &Value, limit: Duration) -> io::Result<Value> {
+    let chain = json!(number(&arg["chainId"])
+        .filter(|c| *c > 0)
+        .ok_or(invalid("缺少 chainId"))?);
+    let (ips, port, server) = {
+        let h = HUB.lock().unwrap();
+        let rec = h
+            .disk
+            .entries
+            .iter()
+            .filter(|e| e["chainId"] == chain && e["candidates"].is_array())
+            .max_by_key(|e| {
+                (
+                    h.disk.active_source.as_deref() == e["source"].as_str(),
+                    number(&e["rev"]).unwrap_or(0),
+                )
+            })
+            .ok_or(invalid("这条链没有可选的入口"))?;
+        let ips: Vec<IpAddr> = rows(rec, "candidates")
+            .iter()
+            .filter(|c| c["healthy"] == true)
+            .filter_map(|c| canonical_ip(&c["ip"]))
+            .collect();
+        let port = rows(rec, "ports")
+            .first()
+            .and_then(number)
+            .filter(|p| (1..=65535).contains(p))
+            .map(|p| p as u16);
+        (ips, port, string(rec, "server").to_owned())
+    };
+    // 老主控没给入口端口：用当前配置里这个入口键的节点端口
+    let port = match port {
+        Some(p) => p,
+        None => crate::control::config()
+            .and_then(|cfg| {
+                cfg.proxies
+                    .iter()
+                    .find(|p| host(&p.server) == server)
+                    .map(|p| p.port)
+            })
+            .ok_or(invalid("不知道这条链的入口端口"))?,
+    };
+    let results = futures_util::future::join_all(ips.into_iter().map(|ip| async move {
+        let mut v = json!({"ip":ip.to_string()});
+        if let Some(ms) = connect_ms(std::net::SocketAddr::new(ip, port), limit).await {
+            v["ms"] = json!(ms)
+        }
+        v
+    }))
+    .await;
+    Ok(json!({"results":results}))
+}
+async fn connect_ms(addr: std::net::SocketAddr, limit: Duration) -> Option<u64> {
+    use crate::relay::Network;
+    let s = if addr.is_ipv4() {
+        tokio::net::TcpSocket::new_v4()
+    } else {
+        tokio::net::TcpSocket::new_v6()
+    }
+    .ok()?;
+    crate::ingress::SystemNet
+        .protect(crate::socket::handle(&s))
+        .ok()?;
+    let start = std::time::Instant::now();
+    tokio::time::timeout(limit, s.connect(addr))
+        .await
+        .ok()?
+        .ok()?;
+    Some((start.elapsed().as_millis() as u64).max(1))
+}
+
+#[cfg(test)]
+pub(super) async fn test_probe(arg: &Value, limit: Duration) -> io::Result<Value> {
+    probe_with(arg, limit).await
+}
 #[cfg(test)]
 pub(super) fn test_apply(c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> {
     apply(&mut HUB.lock().unwrap(), c, v, at)

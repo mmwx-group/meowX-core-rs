@@ -621,6 +621,12 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
     if m == "meowPo0Report" {
         return Ok(text(RT.block_on(crate::firewall::report(&arg))));
     }
+    // 测本机到入口的延迟要联网（每个入口至多 2 秒），在拿控制面的锁之前做
+    if m == "meowRealtime" && arg["op"] == "probe" {
+        return Ok(text(
+            RT.block_on(crate::panel::probe(&arg)).unwrap_or_else(|e| json!({"error":e.to_string()})),
+        ));
+    }
     if m == "meowAkile" {
         return Ok(text(RT.block_on(crate::akile::action(&arg))?));
     }
