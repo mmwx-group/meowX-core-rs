@@ -396,19 +396,71 @@ pub async fn relay_selected(
     tokio::select! {
         result = forward(client,flow,config,network,target,Command::Tcp(remote_name), Vec::new()) => {
             if let (Target::Proxy(i),Some(outcome))=(target,session.as_ref().and_then(|s|s.outcome(&result))) { config.groups.site_feedback(&groups,&config.proxies[i].name,Some(host),outcome); }
-            // 算作节点失败的（没收到节点的任何回应）记进本机事件，重启后还查得到
-            if let (Target::Proxy(i),Err(err))=(target,&result) {
-                if session.as_ref().and_then(|s|s.outcome(&result))==Some(false) {
-                    let p=&config.proxies[i];
-                    let stage=if session.as_ref().is_some_and(|s|s.sent()) {"已发出、没有应答"} else {"建立连接"};
-                    crate::event_log::connection_failed(&p.name,&p.describe(),stage,err);
-                }
-            }
             if let Some(s)=&session{s.finish(&result);}
-            if let Err(err)=&result {crate::observe::log("warning",&format!("{} {}",flow.dst,err));}
+            note_outcome(config,target,flow,session.as_deref(),&result);
             result
         },
         _ = &mut stop => Ok(())
+    }
+}
+
+/// 转发结束后记一笔，排查「连不上 / 用着用着断」用：
+/// - 出错的写进日志：经哪个节点、错在哪一头（节点那头 / App 那头）、收发了多少、连接开了多久
+/// - 经节点的连接再记进本机事件（重启后还查得到）：节点一点没回应的记「连接节点失败」（分建立连接 / 已发出没回应 /
+///   App 先断开 / 没收到回应就结束），收到过数据后才出错的记「连接中途断开」
+fn note_outcome(config: &Config, target: Target, flow: Flow, session: Option<&crate::observe::Traffic>, result: &io::Result<()>) {
+    let proxy = match target {
+        Target::Proxy(i) => Some(&config.proxies[i]),
+        _ => None,
+    };
+    let Some(s) = session else {
+        if let Err(err) = result {
+            crate::observe::log("warning", &format!("{} {}", flow.dst, err));
+        }
+        return;
+    };
+    let (up, down) = s.bytes();
+    let side = match (s.app_failed(), proxy) {
+        (true, _) => "App 那头",
+        (false, Some(_)) => "节点那头",
+        (false, None) => "目标那头",
+    };
+    if let Err(err) = result {
+        let via = proxy.map_or("直连".to_owned(), |p| format!("经 {}", p.name));
+        crate::observe::log("warning", &format!("{} {via} · {side} · {err} · 收 {} / 发 {} · {}",
+            flow.dst, bytes_text(down), bytes_text(up), age_text(s.age())));
+    }
+    let Some(p) = proxy else { return };
+    let (name, protocol) = (&p.name, p.describe());
+    match result {
+        Err(err) if crate::socket::local_exhaustion(err) => {}
+        Err(err) if down > 0 => crate::event_log::connection_broken(name, &protocol, side, err),
+        Err(err) if s.app_failed() => crate::event_log::connection_failed(name, &protocol, "节点没回应、App 先断开", err),
+        Err(err) => {
+            let stage = if up > 0 { "已发出、没有应答" } else { "建立连接" };
+            crate::event_log::connection_failed(name, &protocol, stage, err)
+        }
+        Ok(()) if up > 0 && down == 0 => {
+            crate::event_log::connection_failed(name, &protocol, "已发出、没有应答", &io::Error::other("没收到任何回应就结束"))
+        }
+        Ok(()) => {}
+    }
+}
+
+fn bytes_text(n: u64) -> String {
+    match n {
+        0..1024 => format!("{n} B"),
+        1024..1_048_576 => format!("{:.1} KB", n as f64 / 1024.0),
+        _ => format!("{:.1} MB", n as f64 / 1_048_576.0),
+    }
+}
+
+fn age_text(d: Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..60 => format!("{}.{} 秒", s, d.subsec_millis() / 100),
+        60..3600 => format!("{} 分 {} 秒", s / 60, s % 60),
+        _ => format!("{} 时 {} 分", s / 3600, s % 3600 / 60),
     }
 }
 
@@ -1285,4 +1337,20 @@ pub(crate) async fn socks(
     s.read_exact(&mut bound[..len + 2]).await?;
     let ip = (reply[3] == 1).then(|| Ipv4Addr::new(bound[0], bound[1], bound[2], bound[3]));
     Ok((ip, u16::from_be_bytes([bound[len], bound[len + 1]])))
+}
+
+#[cfg(test)]
+mod outcome_text_tests {
+    use super::*;
+
+    #[test]
+    fn sizes_and_ages_read_naturally() {
+        assert_eq!(bytes_text(0), "0 B");
+        assert_eq!(bytes_text(1023), "1023 B");
+        assert_eq!(bytes_text(1536), "1.5 KB");
+        assert_eq!(bytes_text(3 * 1_048_576), "3.0 MB");
+        assert_eq!(age_text(Duration::from_millis(1_250)), "1.2 秒");
+        assert_eq!(age_text(Duration::from_secs(556)), "9 分 16 秒");
+        assert_eq!(age_text(Duration::from_secs(3 * 3600 + 5 * 60)), "3 时 5 分");
+    }
 }
