@@ -1,5 +1,7 @@
 //! Dual-stack Tailscale outbound. The Android TUN and WireGuard dataplane share the same
 //! flow checks; only the control session and the peer's DERP transport differ.
+mod map_update;
+
 use crate::{
     config::{invalid, Config},
     relay::Network,
@@ -41,6 +43,26 @@ struct ActiveRoutes {
 static STATUS: std::sync::LazyLock<
     std::sync::Mutex<HashMap<String, std::sync::Weak<ActiveRoutes>>>,
 > = std::sync::LazyLock::new(Default::default);
+/// The control session stays registered while replacing a peer map. Only the
+/// local identity survives that transition. Forwarding still requires ActiveRoutes.
+struct Registration {
+    own: Value,
+    expires: i64,
+}
+static REGISTERED: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, std::sync::Weak<Registration>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+impl Registration {
+    fn publish(node: &Node, own: Value, expires: i64) -> Arc<Self> {
+        let registration = Arc::new(Self { own, expires });
+        let mut registered = REGISTERED.lock().unwrap();
+        registered.retain(|_, entry| entry.strong_count() > 0);
+        registered.insert(node.storage_id.clone(), Arc::downgrade(&registration));
+        registration
+    }
+}
+
 pub fn status(node: &Node) -> Value {
     let mut maps = STATUS.lock().unwrap();
     maps.retain(|_, v| v.strong_count() != 0);
@@ -82,6 +104,12 @@ pub fn status(node: &Node) -> Value {
                 }
             }
             status
+        })
+        .or_else(|| {
+            let registration = REGISTERED.lock().unwrap().get(&node.storage_id)?.upgrade()?;
+            (registration.expires > now()).then(|| {
+                serde_json::json!({"state":"Running", "self":registration.own, "peers":[]})
+            })
         })
         .unwrap_or_else(|| serde_json::json!({"state":"NotStarted"}))
 }
@@ -1421,13 +1449,17 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
     rx: &mut mpsc::Receiver<Vec<u8>>,
     replies: &mpsc::Sender<Vec<u8>>,
     local: Ipv4Addr,
-    full: FullMap,
+    full: &mut FullMap,
+    registration: &mut Option<Arc<Registration>>,
     resuming: bool,
     bank: &mut SessionBank,
     hints: &LiveHints,
-) -> io::Result<()> {
-    let (mut stream, map, home, warm) = full;
-    let until = authorized(node, &map, resuming)?;
+) -> io::Result<Option<Value>> {
+    let (stream, map, home, warm) = full;
+    let map = &*map;
+    let home = *home;
+    let warm = std::mem::take(warm);
+    let until = authorized(node, map, resuming)?;
     let own = &map["Node"];
     let mut overlay = [None, None];
     for n in prefixes(&own["Addresses"]).filter(host_route) {
@@ -1437,11 +1469,11 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         return Err(invalid("missing local mesh address"));
     }
     let mobile = net.network_changes().is_some();
-    bank.authorize(&map, until, mobile)?;
+    bank.authorize(map, until, mobile)?;
     let _pause = PauseOnDrop(&mut bank.paused_at);
     let sessions = &mut bank.peers;
     let (incoming, mut encrypted) = mpsc::channel::<Datagram>(128);
-    let approved = routes(node, &map);
+    let approved = routes(node, map);
     sessions
         .retain(|key, state| state.overlay == overlay && approved.iter().any(|r| &r.peer == key));
     let existing: Vec<_> = sessions
@@ -1475,7 +1507,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         jobs: JoinSet::new(),
         workers: HashMap::new(),
         relays: HashMap::new(),
-        peer_relays: PeerRelays::from_map(&map),
+        peer_relays: PeerRelays::from_map(map),
     };
     let _current_map = mobile.then(|| {
         let (lifetime, live) = tokio::sync::watch::channel(());
@@ -1484,7 +1516,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
             live,
             until,
             home,
-            policy: map_policy(&map),
+            policy: map_policy(map),
             paths: mesh.paths.clone(),
             routes: mesh.routes.clone(),
             relay_endpoints: mesh
@@ -1550,6 +1582,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         maps.retain(|_, v| v.strong_count() != 0);
         maps.insert(node.storage_id.clone(), Arc::downgrade(&_status));
     }
+    *registration = Some(Registration::publish(node, summarize(own), until));
     node.directory.publish(Some(names));
     // Withdrawing the map also withdraws DNS answers when the worker is cancelled.
     struct ActiveMap<'a>(&'a crate::mesh_dns::Directory);
@@ -1588,15 +1621,16 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
             change=stream.next()=>{
                 let change=change?;
                 deadline=tokio::time::Instant::now()+Duration::from_secs(150);
-                // Fetch a full map before granting the updated routes to any worker.
-                if node.exit.is_some() && change.get("OnlineChange").is_some() {return Ok(());}
-                if change.as_object().is_none_or(|obj|obj.keys().any(|k|!matches!(k.as_str(),"KeepAlive"|"ControlTime"|"PingRequest"|"OnlineChange"|"PeerSeenChange"))) {return Ok(());}
+                if change["KeepAlive"] == true { continue; }
+                // Withdraw this snapshot before installing a changed peer map.
+                if node.exit.is_some() && change.get("OnlineChange").is_some() {return Ok(Some(change));}
+                if change.as_object().is_none_or(|obj|obj.keys().any(|k|!matches!(k.as_str(),"KeepAlive"|"ControlTime"|"PingRequest"|"OnlineChange"|"PeerSeenChange"))) {return Ok(Some(change));}
             }
             _=tokio::time::sleep_until(deadline)=>return Err(invalid("network map timed out")),
             Some(_)=mesh.jobs.join_next()=>{
                 mesh.workers.retain(|_,v|!v.outgoing.is_closed());
                 mesh.sessions.retain(|key,_|mesh.workers.contains_key(key));
-                if mesh.relays.values().any(|tx|tx.packets.is_closed()){return Ok(());}
+                if mesh.relays.values().any(|tx|tx.packets.is_closed()){return Ok(None);}
             }
             Some((key,packet))=encrypted.recv()=>mesh.inbound(key,packet,home).await,
             _=relay_tick.tick()=>mesh.discover_relays(home).await,
@@ -1777,7 +1811,7 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
     while !rx.is_closed() {
         let attempt_resume = resume;
         let serving = async {
-            let (mut session, mut first) = match prepared.take() {
+            let (mut session, first) = match prepared.take() {
                 Some((session, map)) => (session, Some(map)),
                 None => (
                     timeout(Duration::from_secs(25), node.open(net.as_ref())).await??,
@@ -1815,18 +1849,20 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
                 )
                 .await??;
             }
+            let mut registration = None;
+            let mut map = match first {
+                Some(map) => map,
+                None => fetch_map(node, &mut session).await?,
+            };
             loop {
-                let map = match first.take() {
-                    Some(map) => map,
-                    None => fetch_map(node, &mut session).await?,
-                };
-                snapshot(
+                let delta = snapshot(
                     node,
                     net.clone(),
                     &mut rx,
                     &replies,
                     local,
-                    map,
+                    &mut map,
+                    &mut registration,
                     attempt_resume,
                     &mut sessions,
                     &hints,
@@ -1835,6 +1871,9 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
                 delay = 1;
                 if rx.is_closed() {
                     return Ok::<(), io::Error>(());
+                }
+                if !delta.is_some_and(|delta| map_update::apply(&mut map.1, &delta).is_some()) {
+                    map = fetch_map(node, &mut session).await?;
                 }
             }
         };
@@ -2222,6 +2261,53 @@ mod route_tests {
         assert_eq!(relays.servers.iter().map(|s| s.node).collect::<Vec<_>>(), [b_key], "{}", map["PacketFilter"]);
         assert_eq!(relays.names.get(&b_key).map(String::as_str), Some("relay-b"));
         assert_eq!(region_codes(&map["DERPMap"]["Regions"]).get(&900).map(String::as_str), Some("meowx-900"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a local Headscale server and a reusable preauth key"]
+    async fn headscale_keeps_registered_node_online() {
+        let url = std::env::var("MEOW_TEST_HEADSCALE_URL").unwrap();
+        let key = std::env::var("MEOW_TEST_HEADSCALE_KEY").unwrap();
+        let start = |name: &str| {
+            let config = serde_json::json!({
+                "proxies": [{"name":name, "type":"tailscale", "control-url":url,
+                             "state-dir":name, "auth-key":key, "hostname":name}]
+            });
+            let cfg = Arc::new(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap());
+            let index = cfg.proxies.iter().position(|p| p.tailscale.is_some()).unwrap();
+            let (mut hub, replies) = wireguard::Hub::new();
+            hub.start(index, Ipv4Addr::LOCALHOST, &cfg, &Arc::new(crate::ingress::SystemNet));
+            (hub, replies, cfg, index)
+        };
+        let (hub, _replies, cfg, index) = start("mesh-observer");
+        let observer = cfg.proxies[index].tailscale.as_ref().unwrap();
+        timeout(Duration::from_secs(20), async {
+            while status(observer)["state"] != "Running" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("first node never registered");
+        let (_peer, _peer_replies, peer_cfg, peer_index) = start("mesh-arrival");
+        let arrival = peer_cfg.proxies[peer_index].tailscale.as_ref().unwrap();
+        timeout(Duration::from_secs(20), async {
+            loop {
+                let current = status(observer);
+                assert_eq!(current["state"], "Running");
+                if let Some(id) = status(arrival)["self"]["id"].as_u64() {
+                    if current["peers"].as_array().is_some_and(|list| {
+                        list.iter().any(|p| p["id"].as_u64() == Some(id))
+                    }) {
+                        break;
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("peer update never arrived");
+        drop(hub);
+        timeout(Duration::from_secs(2), async {
+            while status(observer)["state"] != "NotStarted" {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("stopped worker still reported connected");
     }
 
     #[tokio::test]
