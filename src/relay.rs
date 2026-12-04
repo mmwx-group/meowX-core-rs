@@ -404,10 +404,15 @@ pub async fn relay_selected(
     }
 }
 
+/// App 自己这么快就放弃 / 关掉的连接不记进本机事件：常是 App 取消请求、竞速连接（实测隧道刚起来时
+/// 就有 0.2 秒被 App 重置的），说明不了节点有问题；日志照写
+const PATIENT: Duration = Duration::from_secs(3);
+
 /// 转发结束后记一笔，排查「连不上 / 用着用着断」用：
 /// - 出错的写进日志：经哪个节点、错在哪一头（节点那头 / App 那头）、收发了多少、连接开了多久
 /// - 经节点的连接再记进本机事件（重启后还查得到）：节点一点没回应的记「连接节点失败」（分建立连接 / 已发出没回应 /
-///   App 先断开 / 没收到回应就结束），收到过数据后才出错的记「连接中途断开」
+///   等了 3 秒以上 App 先断开 / 等了 3 秒以上没回应就结束），收到过数据后节点那头出错的记「连接中途断开」。
+///   App 那头的中途断开（App 关连接时常直接重置）只写日志
 fn note_outcome(config: &Config, target: Target, flow: Flow, session: Option<&crate::observe::Traffic>, result: &io::Result<()>) {
     let proxy = match target {
         Target::Proxy(i) => Some(&config.proxies[i]),
@@ -432,17 +437,26 @@ fn note_outcome(config: &Config, target: Target, flow: Flow, session: Option<&cr
     }
     let Some(p) = proxy else { return };
     let (name, protocol) = (&p.name, p.describe());
+    let patient = s.age() >= PATIENT;
     match result {
         Err(err) if crate::socket::local_exhaustion(err) => {}
-        Err(err) if down > 0 => crate::event_log::connection_broken(name, &protocol, side, err),
-        Err(err) if s.app_failed() => crate::event_log::connection_failed(name, &protocol, "节点没回应、App 先断开", err),
+        Err(_) if down > 0 && s.app_failed() => {}
+        Err(err) if down > 0 => crate::event_log::connection_broken(name, &protocol, err),
+        Err(err) if s.app_failed() => {
+            if patient {
+                crate::event_log::connection_failed(name, &protocol, "等了 3 秒以上节点没回应、App 先断开", err)
+            }
+        }
         Err(err) => {
             let stage = if up > 0 { "已发出、没有应答" } else { "建立连接" };
             crate::event_log::connection_failed(name, &protocol, stage, err)
         }
-        Ok(()) if up > 0 && down == 0 => {
-            crate::event_log::connection_failed(name, &protocol, "已发出、没有应答", &io::Error::other("没收到任何回应就结束"))
-        }
+        Ok(()) if up > 0 && down == 0 && patient => crate::event_log::connection_failed(
+            name,
+            &protocol,
+            "已发出、等了 3 秒以上没回应就结束",
+            &io::Error::other("没收到任何回应"),
+        ),
         Ok(()) => {}
     }
 }
