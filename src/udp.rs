@@ -329,30 +329,23 @@ impl Idle {
         }
     }
 }
+/// 走 UDP 的节点的地址：入口覆盖 → hosts → 字面量 → 节点解析，IPv6 开着时也可能是 IPv6（见 relay::node_ips）
 pub(crate) async fn node_address(
     cfg: &Config,
     node: &Proxy,
     net: &impl Network,
-) -> io::Result<SocketAddrV4> {
+) -> io::Result<std::net::SocketAddr> {
     let port = node.dial_port()?;
-    let ips =
-        crate::panel::override_ips(&node.server, port).or_else(|| cfg.hosts.ipv4(&node.server));
-    let ip = match (ips, node.server.parse()) {
-        (Some(ips), _) => ips.into_iter().next(),
-        (None, Ok(ip)) => Some(ip),
-        // 命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）
-        (None, Err(_)) => crate::dns::resolve_node_server(cfg, &node.server, net).await?.into_iter().next(),
-    }
-    .ok_or(invalid("no IPv4 proxy endpoint"))?;
-    Ok(SocketAddrV4::new(ip, port))
+    Ok((crate::relay::node_ip(cfg, &node.server, port, net).await?, port).into())
 }
 pub(crate) async fn node_socket(
     cfg: &Config,
     node: &Proxy,
     net: &impl Network,
 ) -> io::Result<UdpSocket> {
-    let socket = protected_socket(net)?;
-    socket.connect(node_address(cfg, node, net).await?).await?;
+    let addr = node_address(cfg, node, net).await?;
+    let socket = protected_socket_to(net, addr.ip())?;
+    socket.connect(addr).await?;
     Ok(socket)
 }
 pub(crate) enum PacketSocket {
@@ -471,6 +464,13 @@ pub(crate) fn packet_channel<'a, N: Network>(
             job,
         })
     })
+}
+/// 发往 [ip] 的直连 UDP socket：按地址族开 v4 / v6，绑物理网卡
+fn protected_socket_to(net: &impl Network, ip: std::net::IpAddr) -> io::Result<UdpSocket> {
+    let raw = std::net::UdpSocket::bind(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
+    raw.set_nonblocking(true)?;
+    net.protect_to(crate::socket::handle(&raw), ip)?;
+    UdpSocket::from_std(raw)
 }
 fn protected_socket(net: &impl Network) -> io::Result<UdpSocket> {
     let raw = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
@@ -962,14 +962,15 @@ async fn socks5(
         let parent=cfg.packet_parent(node)?;
         let dial = || async {
             if let Target::Proxy(_)=parent{
-                let (cfg,net)=(cfg.clone(),net.clone());let flow=Flow{src:assoc.flow.src,dst:addr};
+                let (dst,literal)=crate::relay::hop_target(addr.ip(),addr.port());
+                let (cfg,net)=(cfg.clone(),net.clone());let flow=Flow{src:assoc.flow.src,dst};
                 return Ok(crate::carrier::pipe(move|inner|async move{
-                    crate::relay::forward(crate::observe::Metered::hop(inner),flow,&cfg,&net,parent,crate::relay::Command::Tcp(None),Vec::new()).await
+                    crate::relay::forward(crate::observe::Metered::hop(inner),flow,&cfg,&net,parent,crate::relay::Command::Tcp(literal.as_deref()),Vec::new()).await
                 }));
             }
-            let tcp = tokio::net::TcpSocket::new_v4()?;
-            net.protect(crate::socket::handle(&tcp))?;
-            Ok::<crate::transport::BoxStream, io::Error>(Box::new(tcp.connect(addr.into()).await?))
+            let tcp = if addr.is_ipv6() { tokio::net::TcpSocket::new_v6()? } else { tokio::net::TcpSocket::new_v4()? };
+            net.protect_to(crate::socket::handle(&tcp), addr.ip())?;
+            Ok::<crate::transport::BoxStream, io::Error>(Box::new(tcp.connect(addr).await?))
         };
         let mut wire = dial().await?;
         if let Some(tls) = &node.transport {
@@ -1003,8 +1004,9 @@ async fn socks5(
         }
         let ip = address
             .filter(|ip| !ip.is_unspecified())
-            .unwrap_or(*addr.ip());
-        let socket = packet_socket(cfg, parent, SocketAddrV4::new(ip, port).into(), net).await?;
+            .map(std::net::IpAddr::V4)
+            .unwrap_or(addr.ip());
+        let socket = packet_socket(cfg, parent, (ip, port).into(), net).await?;
         Ok::<_, io::Error>((control, socket))
     })
     .await??;
@@ -1048,7 +1050,7 @@ mod node_address_tests {
                 {"name":"udp-node","type":"socks5","udp":true,"server":HOST,"port":1080}
             ]));
             let addr = node_address(&cfg, &cfg.proxies[0], &case.net).await.unwrap();
-            assert_eq!(addr, SocketAddrV4::new(good, 1080), "{}", case.label);
+            assert_eq!(addr, SocketAddrV4::new(good, 1080).into(), "{}", case.label);
             case.check(false);
         }
     }

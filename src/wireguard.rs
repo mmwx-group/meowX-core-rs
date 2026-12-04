@@ -522,27 +522,9 @@ pub(crate) async fn run_peer<N: Network>(
 }
 
 async fn udp_link(cfg: &Arc<Config>, node: &crate::config::Proxy, net: &impl Network) -> io::Result<Link> {
-    let host = node.server.trim_start_matches('[').trim_end_matches(']');
-    // 对端域名：命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析（dns::resolve_node_server）。
-    // 换网重连每次都重新进这个函数，所以重握手换地址也走同一条路
-    let ip = if let Ok(ip) = host.parse::<IpAddr>() {
-        ip
-    } else if let Some(v) = crate::dns::resolve_node_server(cfg, host, net)
-        .await
-        .unwrap_or_default()
-        .into_iter()
-        .next()
-    {
-        IpAddr::V4(v)
-    } else {
-        IpAddr::V6(
-            crate::dns::resolve_node_server6(cfg, host, net)
-                .await?
-                .into_iter()
-                .next()
-                .ok_or(invalid("no WireGuard endpoint"))?,
-        )
-    };
+    // 对端地址：入口覆盖 → hosts → 字面量 → 节点解析（命中节点策略 / 写了 proxy-server-nameserver 走节点解析，否则照旧系统解析；
+    // IPv6 开着时 A 解析不出再用 AAAA，relay::node_ips）。换网重连每次都重新进这个函数，所以重握手换地址也走同一条路
+    let ip = crate::relay::node_ip(cfg, &node.server, node.port, net).await?;
     let parent = cfg.packet_parent(node)?;
     if !matches!(parent,Target::Direct) {
         return Ok(Link::Routed(crate::udp::packet_socket(cfg,parent,(ip,node.port).into(),net).await?, ip));

@@ -155,6 +155,77 @@ where
     }
     Err(last)
 }
+/// 节点的地址（UDP、QUIC、WireGuard、链式第一跳、XHTTP 这些自己拨号的路径都从这里取）：主控指定的入口（本机固定）→
+/// hosts → IP 字面量 → 节点解析（A；IPv6 开着时 A 解析不出再问 AAAA，同 [dial_host] 的 v4 优先）。IPv6 关着时只留 IPv4，
+/// 字面量是 IPv6 时报错。顺序就是该先试的顺序，只取一个地址的路径取第一个。
+pub(crate) async fn node_ips(
+    cfg: &Config,
+    server: &str,
+    port: u16,
+    net: &impl Network,
+) -> io::Result<Vec<std::net::IpAddr>> {
+    let host = server.trim_start_matches('[').trim_end_matches(']');
+    if let Some(ips) = crate::panel::override_ips(host, port, cfg.ipv6) {
+        return Ok(ips);
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if ip.is_ipv6() && !cfg.ipv6 {
+            return Err(invalid("IPv6 disabled"));
+        }
+        return Ok(vec![ip]);
+    }
+    if let Some(ips) = cfg.hosts.get(host) {
+        let ips: Vec<_> = ips.iter().copied().filter(|ip| ip.is_ipv4() || cfg.ipv6).collect();
+        if !ips.is_empty() {
+            return Ok(ips);
+        }
+    }
+    let v4 = crate::dns::resolve_node_server(cfg, host, net).await;
+    if let Ok(ips) = &v4 {
+        if !ips.is_empty() {
+            return Ok(ips.iter().copied().map(Into::into).collect());
+        }
+    }
+    if cfg.ipv6 {
+        let ips = crate::dns::resolve_node_server6(cfg, cfg.hosts.alias(host).unwrap_or(host), net).await?;
+        if !ips.is_empty() {
+            return Ok(ips.into_iter().map(Into::into).collect());
+        }
+    }
+    v4?;
+    Err(invalid("no proxy endpoint"))
+}
+pub(crate) async fn node_ip(cfg: &Config, server: &str, port: u16, net: &impl Network) -> io::Result<std::net::IpAddr> {
+    node_ips(cfg, server, port, net).await?.into_iter().next().ok_or(invalid("no proxy endpoint"))
+}
+/// dialer-proxy 链式代理第一跳要连的出口节点地址（交给前置节点）：能带域名的前置节点（HTTP / SOCKS5 / SSH）把出口节点的
+/// 域名原样交过去，由前置节点解析；有入口覆盖 / hosts / 字面量的，或前置节点带不了域名的，在本地取地址（与别的节点一样
+/// 走 [node_ips]，IPv6 地址按 [hop_target] 的约定交过去）
+pub(crate) async fn chain_exit(
+    config: &Config,
+    exit: &Proxy,
+    name_capable: bool,
+    network: &impl Network,
+) -> io::Result<(SocketAddrV4, Option<String>)> {
+    let port = exit.dial_port()?;
+    let server = exit.server.trim_start_matches('[').trim_end_matches(']');
+    let named = name_capable
+        && server.parse::<std::net::IpAddr>().is_err()
+        && crate::panel::override_ips(server, port, config.ipv6).is_none()
+        && config.hosts.get(server).is_none();
+    if named {
+        return Ok((SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), Some(exit.server.clone())));
+    }
+    Ok(hop_target(node_ip(config, &exit.server, port, network).await?, port))
+}
+/// 链式代理（dialer-proxy / XHTTP / UDP 经节点）里把一个地址交给前一跳：IPv4 放在 Flow 的目标里；IPv6 照内核的老约定，
+/// 目标是端口 + 未指定的 IPv4，IPv6 字面量当作目标名随连接交给线路边界（同 relay6）
+pub(crate) fn hop_target(ip: std::net::IpAddr, port: u16) -> (SocketAddrV4, Option<String>) {
+    match ip {
+        std::net::IpAddr::V4(v4) => (SocketAddrV4::new(v4, port), None),
+        std::net::IpAddr::V6(v6) => (SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port), Some(v6.to_string())),
+    }
+}
 pub(crate) async fn dial_host(
     cfg: &Config,
     net: &impl Network,
@@ -167,7 +238,7 @@ pub(crate) async fn dial_host(
         return dial_address(net,(ip,port).into()).await;
     }
     let endpoints=|ips:&mut dyn Iterator<Item=std::net::IpAddr>|ips.map(|ip|(ip,port).into()).collect::<Vec<std::net::SocketAddr>>();
-    let override_ips=crate::panel::override_ips(host,port).map(|v|v.into_iter().map(std::net::IpAddr::V4).collect::<Vec<_>>());
+    let override_ips=crate::panel::override_ips(host,port,cfg.ipv6);
     let specified=override_ips.as_deref().or_else(||cfg.hosts.get(host));
     if let Some(ips)=specified{
         return dial_any(net,&endpoints(&mut ips.iter().copied().filter(|ip|ip.is_ipv4()||cfg.ipv6)),cfg.tcp_concurrent).await;
@@ -600,40 +671,14 @@ pub(crate) fn forward<'a, N: Network>(
                 Target::Proxy(i) => {
                     let first = &config.proxies[i];
                     let name_capable = first.kind.resolves_names();
-                    let port = p.dial_port()?;
-                    let ips = crate::panel::override_ips(&p.server, port)
-                        .or_else(|| config.hosts.ipv4(&p.server));
-                    let (dst, name) =
-                        if let Some(ip) = ips.as_ref().and_then(|v| v.first()).copied() {
-                            (SocketAddrV4::new(ip, port), None)
-                        } else if let Ok(ip) = p.server.parse() {
-                            (SocketAddrV4::new(ip, port), None)
-                        } else if name_capable && ips.is_none() {
-                            (
-                                SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port),
-                                Some(p.server.as_str()),
-                            )
-                        } else {
-                            let ips = match ips {
-                                Some(v) => v,
-                                // 前置节点带不了域名，出口节点的域名只能在本地解析：与别的节点一样走节点解析
-                                None => crate::dns::resolve_node_server(config, &p.server, network).await?,
-                            };
-                            (
-                                SocketAddrV4::new(
-                                    *ips.first().ok_or(invalid("no IPv4 proxy endpoint"))?,
-                                    port,
-                                ),
-                                None,
-                            )
-                        };
+                    let (dst, name) = chain_exit(config, p, name_capable, network).await?;
                     let trace = client.trace();
                     if let Some(t) = &trace { t.record(path.len()-1, &first.name); }
                     let hop = WireSource::Hop {
                         trace,
                         target: parent,
                         flow: Flow { src: flow.src, dst },
-                        host: name.map(str::to_owned),
+                        host: name,
                         path,
                     };
                     return stream_relay(client, flow, config, network, proxy, command, hop).await;
@@ -669,7 +714,8 @@ async fn xhttp_dial(
         crate::xhttp::Open::Tcp(req) => req,
         crate::xhttp::Open::Packet{server,port,ech,reply} => {
             let result = async {
-                let ip = server.trim_matches(['[',']']).parse::<std::net::IpAddr>().ok()
+                let ip = crate::panel::override_ips(server.trim_matches(['[',']']), port, config.ipv6).and_then(|v| v.first().copied())
+                    .or_else(|| server.trim_matches(['[',']']).parse::<std::net::IpAddr>().ok())
                     .or_else(||config.hosts.get(&server)?.iter().copied().find(|ip| ip.is_ipv4() || config.ipv6));
                 let mode = match ech {Some(e)=>Some(e.mode(config,network).await?),None=>None};
                 if matches!(parent,Target::Direct) {
@@ -710,20 +756,12 @@ async fn xhttp_dial(
         if parent.rejects() {
             return Err(invalid("XHTTP dialer rejected"));
         }
-        let ips = if let Some(ips) = crate::panel::override_ips(&req.server, req.port) {
-            ips
-        } else if let Ok(ip) = req.server.parse() {
-            vec![ip]
-        } else if let Some(ips) = config.hosts.ipv4(&req.server) {
-            ips
-        } else {
-            // 上行与 download-settings 的地址都从这里连，各按自己的域名走节点解析
-            crate::dns::resolve_node_server(config, &req.server, network).await?
-        };
-        let dst = SocketAddrV4::new(*ips.first().ok_or(invalid("no XHTTP endpoint"))?, req.port);
+        // 上行与 download-settings 的地址都从这里连，各按自己的域名走节点解析（入口覆盖、IPv6 同别的节点）
+        let ips = node_ips(config, &req.server, req.port, network).await?;
+        let (dst, literal) = hop_target(*ips.first().ok_or(invalid("no XHTTP endpoint"))?, req.port);
         if let Target::Proxy(i) = parent {
             if config.proxies[i].kind.is_mesh() {
-                let (wire, guard) = overlay(config,i,dst).await?;
+                let (wire, guard) = connect_mesh(config, i, network, Flow { src: flow.src, dst }, literal.as_deref()).await?;
                 let stream = crate::carrier::pipe(move |mut socket| async move {
                     let _guard = guard;
                     let mut wire = wire;
@@ -737,9 +775,9 @@ async fn xhttp_dial(
         }
         let mut err = invalid("no XHTTP endpoint");
         for ip in ips {
-            let socket = TcpSocket::new_v4()?;
-            network.protect(crate::socket::handle(&socket))?;
-            match socket.connect(SocketAddrV4::new(ip, req.port).into()).await {
+            let socket = if ip.is_ipv4() { TcpSocket::new_v4()? } else { TcpSocket::new_v6()? };
+            network.protect_to(crate::socket::handle(&socket), ip)?;
+            match socket.connect((ip, req.port).into()).await {
                 Ok(s) => {
                     s.set_nodelay(true)?;
                     return Ok((Box::new(s) as BoxStream, None));
@@ -763,7 +801,7 @@ async fn xhttp_dial(
                         config,
                         network,
                         parent,
-                        Command::Tcp(Some(&req.server)),
+                        Command::Tcp(Some(req.server.trim_start_matches('[').trim_end_matches(']'))),
                         path,
                     ))
                     .await?;
@@ -831,7 +869,7 @@ impl WireSource {
         };
         let p = &config.proxies[*i];
         if p.kind.is_mesh() {
-            let (mut stream, owner) = overlay(config,*i, flow.dst).await?;
+            let (mut stream, owner) = connect_mesh(config, *i, network, *flow, host.as_deref()).await?;
             return Ok(Some(crate::carrier::pipe(move |mut inner| async move {
                 let _keep = owner;
                 tokio::io::copy_bidirectional(&mut stream, &mut inner).await?;
