@@ -88,26 +88,27 @@ fn peer(cfg: &Arc<Config>, index: usize, inbound: bool) -> Arc<Peer> {
     pool.insert(key, Arc::downgrade(&p));
     p
 }
-/// Own mixed-mode receivers even when the host has no outbound mesh connections.
-/// Cancelling the worker also tears down already admitted host connections.
+/// Keep requested mixed-mode sessions online between flows. Inbound listeners also
+/// need a session before the first status query or outbound connection.
 #[cfg(any(target_os = "linux", windows, test))]
 #[derive(Default)]
-pub(crate) struct InboundOwners(Vec<Arc<Peer>>);
+pub(crate) struct MixedMeshSessions(HashMap<String, Arc<Peer>>);
 
 #[cfg(any(target_os = "linux", windows, test))]
-impl InboundOwners {
+impl MixedMeshSessions {
     pub fn replace(&mut self, cfg: &Arc<Config>, enabled: bool) {
-        let mut next = Vec::new();
+        let mut next = HashMap::new();
         if enabled {
             let _entered = crate::control::RT.enter();
-            for (i, node) in cfg.proxies.iter().enumerate() {
-                if node.tailscale.as_ref().is_some_and(|n| n.accept_inbound) {
-                    next.push(peer(cfg, i, true));
+            for (i, proxy) in cfg.proxies.iter().enumerate() {
+                let Some(node) = &proxy.tailscale else { continue };
+                if node.accept_inbound || self.0.contains_key(&proxy.name) {
+                    next.insert(proxy.name.clone(), peer(cfg, i, node.accept_inbound));
                 }
             }
         }
-        for old in self.0.drain(..) {
-            if !next.iter().any(|p| Arc::ptr_eq(p, &old)) {
+        for (name, old) in self.0.drain() {
+            if !next.get(&name).is_some_and(|p| Arc::ptr_eq(p, &old)) {
                 old.stopped
                     .store(true, std::sync::atomic::Ordering::Release);
                 old.worker.abort();
@@ -115,17 +116,60 @@ impl InboundOwners {
         }
         self.0 = next;
     }
+
+    pub fn wake(&mut self, cfg: &Arc<Config>, index: usize) {
+        let proxy = &cfg.proxies[index];
+        if let Some(node) = &proxy.tailscale {
+            let _entered = crate::control::RT.enter();
+            self.0.insert(proxy.name.clone(), peer(cfg, index, node.accept_inbound));
+        }
+    }
 }
 
 #[cfg(any(target_os = "linux", windows, test))]
-impl Drop for InboundOwners {
+impl Drop for MixedMeshSessions {
     fn drop(&mut self) {
-        for p in &self.0 {
+        for p in self.0.values() {
             p.stopped.store(true, std::sync::atomic::Ordering::Release);
             p.worker.abort();
         }
     }
 }
+
+#[cfg(test)]
+mod session_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn status_wakes_only_the_requested_outbound_and_owns_it_until_stopped() {
+        let raw = json!({"proxies":[
+            {"name":"喵窝","type":"tailscale","control-url":"http://127.0.0.1:1"},
+            {"name":"other","type":"tailscale","control-url":"http://127.0.0.1:1"}
+        ],"rules":["MATCH,DIRECT"]});
+        let config = || Arc::new(Config::parse(raw.to_string().as_bytes()).unwrap());
+        let first = config();
+        let mut sessions = MixedMeshSessions::default();
+        sessions.replace(&first, true);
+        assert!(sessions.0.is_empty());
+        sessions.wake(&first, 0);
+        let peer = sessions.0["喵窝"].clone();
+        assert!(!peer.inbound);
+        sessions.wake(&first, 0);
+        assert!(Arc::ptr_eq(&sessions.0["喵窝"], &peer));
+        assert!(!sessions.0.contains_key("other"));
+        let second = config();
+        sessions.replace(&second, true);
+        assert!(peer.stopped.load(std::sync::atomic::Ordering::Acquire));
+        let reloaded = sessions.0["喵窝"].clone();
+        assert!(!reloaded.inbound);
+        assert!(!sessions.0.contains_key("other"));
+        sessions.replace(&second, false);
+        assert!(sessions.0.is_empty());
+        assert!(reloaded.stopped.load(std::sync::atomic::Ordering::Acquire));
+    }
+}
+
 struct Port {
     p: Arc<Peer>,
     num: u16,
