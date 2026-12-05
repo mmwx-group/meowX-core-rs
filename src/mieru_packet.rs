@@ -15,11 +15,11 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UdpSocket,
     time::Instant,
 };
 
@@ -51,7 +51,7 @@ struct Received {
     bytes: Vec<u8>,
 }
 struct Wire<'a> {
-    socket: UdpSocket,
+    socket: crate::udp::PacketSocket,
     cipher: XChaCha20Poly1305,
     user: &'a str,
     id: u32,
@@ -175,7 +175,7 @@ impl Rtt {
 pub(crate) async fn relay(
     mut app: Metered,
     node: &Proxy,
-    cfg: &Config,
+    cfg: &Arc<Config>,
     net: &impl Network,
     flow: Flow,
     command: Command<'_>,
