@@ -583,6 +583,15 @@ impl Catalog {
                     continue;
                 }
                 crate::provider_nodes::apply_override(&mut node, &p.cfg["override"])?;
+                // Local bindings use the provider's original name, before rename/deduplication.
+                // Apply them on every expansion, including a background provider refresh.
+                if let Some(via) = p.cfg["x-meowx-dialers"].get(&original).and_then(V::as_str) {
+                    if via.is_empty() {
+                        node.as_object_mut().unwrap().remove("dialer-proxy");
+                    } else {
+                        node["dialer-proxy"] = json!(via);
+                    }
+                }
                 let name = node["name"].as_str().unwrap_or("").to_owned();
                 let mut unique = name.clone();
                 let mut seq = 1;
