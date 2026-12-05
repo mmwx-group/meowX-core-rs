@@ -44,7 +44,7 @@ struct State {
     checks: crate::providers_health::Checks,
     config: Option<Arc<Config>>,
     #[cfg(any(target_os="linux", windows))] desktop: Option<crate::desktop::Session>,
-    #[cfg(any(target_os="linux", windows))] inbound: crate::mesh_socket::InboundOwners,
+    #[cfg(any(target_os="linux", windows))] mixed_mesh: crate::mesh_socket::MixedMeshSessions,
     listening: bool,
     listener: Option<Listener>,
 }
@@ -454,7 +454,7 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     };
     let cfg = Arc::new(cfg);
     #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
-    #[cfg(any(target_os="linux", windows))] s.inbound.replace(&cfg, s.listening && s.desktop.is_none());
+    #[cfg(any(target_os="linux", windows))] s.mixed_mesh.replace(&cfg, s.listening && s.desktop.is_none());
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
     s.checks.update(&cfg,&catalog,&view);
     if let Some(old) = &s.config {
@@ -833,11 +833,18 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             read(&p, string(&arg, "age-secret-key"))?
         }
         "validateConfig" => {
-            let raw = profile(
+            let mut raw = profile(
                 string(&arg, "data").as_bytes(),
                 string(&arg, "age-secret-key"),
             )?;
+            // The client validates the original subscription before converting this
+            // top-level node marker to dialer-proxy (or removing the node) at runtime.
             if arg["with-warnings"] == true {
+                if let Some(nodes) = raw.get_mut("proxies").and_then(V::as_array_mut) {
+                    for fields in nodes.iter_mut().filter_map(V::as_object_mut) {
+                        fields.remove("_mmwx-mesh");
+                    }
+                }
                 let catalog=Catalog::new(&raw,&crate::geodata::home())?;
                 catalog.load(Load::Cached);
                 let (_,view)=compiled(&raw,&V::Null,&catalog)?;
@@ -905,7 +912,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                     return Err(e);
                 }
                 let mixed = s.desktop.is_none();
-                s.inbound.replace(&cfg, mixed);
+                s.mixed_mesh.replace(&cfg, mixed);
             }
             #[cfg(not(target_os = "android"))]
             if s.config.is_some() {
@@ -914,7 +921,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             json!(true)
         }
         "stopListener" => {
-            #[cfg(any(target_os="linux", windows))] {s.desktop.take(); s.inbound = Default::default();}
+            #[cfg(any(target_os="linux", windows))] {s.desktop.take(); s.mixed_mesh = Default::default();}
             s.listening = false;
             if let Some(l) = s.listener.take() {
                 l.task.abort();
@@ -993,12 +1000,16 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 .unwrap_or_else(|e| json!({"error":e.to_string()})),
         ),
         "meowTailscaleStatus" => {
-            let node = s
-                .config
-                .as_ref()
-                .and_then(|c| c.proxies.iter().find(|p| p.name == string(&arg, "name")))
-                .and_then(|p| p.tailscale.as_ref());
-            text(json!({"status":node.map(crate::tailscale::status)}))
+            let status = s.config.clone().and_then(|cfg| {
+                let index = cfg.proxies.iter().position(|p| p.name == string(&arg, "name"))?;
+                let node = cfg.proxies[index].tailscale.as_ref()?;
+                #[cfg(any(target_os = "linux", windows))]
+                if s.listening && s.desktop.is_none() {
+                    s.mixed_mesh.wake(&cfg, index);
+                }
+                Some(crate::tailscale::status(node))
+            });
+            text(json!({"status":status}))
         }
         _ => return Err(io::Error::other(format!("当前 Rust 内核未实现 {m}"))),
     };
@@ -1104,6 +1115,25 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn subscription_validation_recognizes_only_the_client_mesh_marker() {
+        let mut raw = json!({
+            "proxies":[{"name":"PO0 · 喵窝", "type":"socks5", "server":"127.0.0.1",
+                "port":1080, "_mmwx-mesh":true, "future-hint":true}],
+            "rules":["MATCH,DIRECT"]
+        });
+        let result = dispatch("validateConfig", &json!({"data":raw.to_string(),"with-warnings":true})).unwrap();
+        let warnings: Vec<V> = serde_json::from_str(result.as_str().unwrap()).unwrap();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0]["node"], "PO0 · 喵窝");
+        assert_eq!(warnings[0]["code"], "ignored-key");
+        let message = warnings[0]["message"].as_str().unwrap();
+        assert!(message.contains("future-hint"));
+        assert!(!message.contains("_mmwx-mesh"));
+        raw["proxies"][0]["future-opts"] = json!({});
+        assert!(dispatch("validateConfig", &json!({"data":raw.to_string(),"with-warnings":true})).is_err());
+    }
 
     /// 停止代理时内核先关掉手上的连接，这些连接在本机留 TIME_WAIT（Linux / 安卓约 60 秒）。没设 SO_REUSEADDR 时
     /// 这段时间里再绑同一端口会报「地址已被占用」，用户看到的是停了再开起不来、端口一直被占用（概率出现）

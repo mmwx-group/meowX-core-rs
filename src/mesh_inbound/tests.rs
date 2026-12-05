@@ -334,7 +334,7 @@ async fn idle_mixed_host_accepts_new_peer_through_headscale_and_derp() {
     let client = config("mesh-qa-peer", false);
     let ip = target();
     let tcp = TcpListener::bind((ip, 0)).await.unwrap();
-    let mut owners = mesh_socket::InboundOwners::default();
+    let mut owners = mesh_socket::MixedMeshSessions::default();
     owners.replace(&host, true);
     let addr = timeout(Duration::from_secs(40), async {
         loop {
