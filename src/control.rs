@@ -44,6 +44,7 @@ struct State {
     checks: crate::providers_health::Checks,
     config: Option<Arc<Config>>,
     #[cfg(any(target_os="linux", windows))] desktop: Option<crate::desktop::Session>,
+    #[cfg(any(target_os="linux", windows))] inbound: crate::mesh_socket::InboundOwners,
     listening: bool,
     listener: Option<Listener>,
 }
@@ -250,7 +251,11 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         json!({})
     };
     doc["android-dns-port"] = json!(10053);
-    let cfg = Config::from_document(&doc, catalog, proxies)?;
+    let mut cfg = Config::from_document(&doc, catalog, proxies)?;
+    let host = Arc::new(crate::mesh_inbound::Host::from_profile(raw));
+    for mesh in cfg.proxies.iter_mut().filter_map(|node| node.tailscale.as_mut()) {
+        mesh.inbound_host = host.clone();
+    }
     let mut view = view;
     if !cfg.rule_warnings.is_empty() {
         // 被跳过的规则并入订阅告警，界面上和节点告警一起显示
@@ -397,6 +402,7 @@ fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Resul
     // Windows 上这个选项意味着允许别的程序抢同一端口，不设（那里 TIME_WAIT 本来就不挡 bind）
     #[cfg(not(windows))]
     sock.set_reuse_address(true)?;
+    let reserved = crate::mesh_inbound::ListenerPort::reserve(address.port());
     sock.bind(&address.into())?;
     sock.listen(128)?;
     let tcp=std::net::TcpListener::from(sock);
@@ -407,7 +413,10 @@ fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Resul
     Ok(Listener {
         address,
         policy,
-        task: RT.spawn(ingress::listen(socket, updates)),
+        task: RT.spawn(async move {
+            let _reserved = reserved;
+            ingress::listen(socket, updates).await
+        }),
     })
 }
 /// 解析和编译配置：耗时，不需要 STATE 锁
@@ -445,6 +454,7 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     };
     let cfg = Arc::new(cfg);
     #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
+    #[cfg(any(target_os="linux", windows))] s.inbound.replace(&cfg, s.listening && s.desktop.is_none());
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
     s.checks.update(&cfg,&catalog,&view);
     if let Some(old) = &s.config {
@@ -894,6 +904,8 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                     if let Some(l)=s.listener.take(){l.task.abort();}
                     return Err(e);
                 }
+                let mixed = s.desktop.is_none();
+                s.inbound.replace(&cfg, mixed);
             }
             #[cfg(not(target_os = "android"))]
             if s.config.is_some() {
@@ -902,7 +914,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             json!(true)
         }
         "stopListener" => {
-            #[cfg(any(target_os="linux", windows))] {s.desktop.take();}
+            #[cfg(any(target_os="linux", windows))] {s.desktop.take(); s.inbound = Default::default();}
             s.listening = false;
             if let Some(l) = s.listener.take() {
                 l.task.abort();

@@ -30,28 +30,32 @@ struct Peer {
     tx: mpsc::Sender<Vec<u8>>,
     clients: Clients,
     _tasks: JoinSet<()>,
+    #[cfg(any(windows, target_os = "linux", test))]
+    worker: tokio::task::AbortHandle,
+    inbound: bool,
+    stopped: std::sync::atomic::AtomicBool,
 }
 type Pool = HashMap<(usize, usize), Weak<Peer>>;
 static POOL: LazyLock<Mutex<Pool>> = LazyLock::new(Default::default);
-fn peer(cfg: &Arc<Config>, index: usize) -> Arc<Peer> {
+fn peer(cfg: &Arc<Config>, index: usize, inbound: bool) -> Arc<Peer> {
     let mut pool = POOL.lock().unwrap();
     pool.retain(|_, p| p.strong_count() > 0);
     let key = (Arc::as_ptr(cfg) as usize, index);
-    if let Some(p) = pool
-        .get(&key)
-        .and_then(Weak::upgrade)
-        .filter(|p| !p.tx.is_closed())
-    {
+    if let Some(p) = pool.get(&key).and_then(Weak::upgrade).filter(|p| {
+        !p.tx.is_closed()
+            && !p.stopped.load(std::sync::atomic::Ordering::Acquire)
+            && (!inbound || p.inbound)
+    }) {
         return p;
     }
     let (tx, wire) = mpsc::channel(128);
     let (back, mut rx) = mpsc::channel(128);
     let cfg = cfg.clone();
     let mut tasks = JoinSet::new();
-    tasks.spawn(async move {
+    let _worker = tasks.spawn(async move {
         let net = Arc::new(SystemNet);
         if cfg.proxies[index].kind == Kind::Tailscale {
-            crate::tailscale::run(wire, back, index, LOCAL, cfg, net).await;
+            crate::tailscale::run(wire, back, index, LOCAL, cfg, net, inbound).await;
         } else if let Err(e) = crate::wireguard::run_peer(wire, back, index, LOCAL, cfg, net).await
         {
             crate::observe::log("warning", &e.to_string());
@@ -76,9 +80,51 @@ fn peer(cfg: &Arc<Config>, index: usize) -> Arc<Peer> {
         tx,
         clients,
         _tasks: tasks,
+        #[cfg(any(windows, target_os = "linux", test))]
+        worker: _worker,
+        stopped: Default::default(),
+        inbound,
     });
     pool.insert(key, Arc::downgrade(&p));
     p
+}
+/// Own mixed-mode receivers even when the host has no outbound mesh connections.
+/// Cancelling the worker also tears down already admitted host connections.
+#[cfg(any(target_os = "linux", windows, test))]
+#[derive(Default)]
+pub(crate) struct InboundOwners(Vec<Arc<Peer>>);
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl InboundOwners {
+    pub fn replace(&mut self, cfg: &Arc<Config>, enabled: bool) {
+        let mut next = Vec::new();
+        if enabled {
+            let _entered = crate::control::RT.enter();
+            for (i, node) in cfg.proxies.iter().enumerate() {
+                if node.tailscale.as_ref().is_some_and(|n| n.accept_inbound) {
+                    next.push(peer(cfg, i, true));
+                }
+            }
+        }
+        for old in self.0.drain(..) {
+            if !next.iter().any(|p| Arc::ptr_eq(p, &old)) {
+                old.stopped
+                    .store(true, std::sync::atomic::Ordering::Release);
+                old.worker.abort();
+            }
+        }
+        self.0 = next;
+    }
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+impl Drop for InboundOwners {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            p.stopped.store(true, std::sync::atomic::Ordering::Release);
+            p.worker.abort();
+        }
+    }
 }
 struct Port {
     p: Arc<Peer>,
@@ -97,7 +143,7 @@ fn allocate(
 ) -> io::Result<(Port, mpsc::Receiver<Vec<u8>>)> {
     use std::sync::atomic::{AtomicU32, Ordering};
     static PORT: AtomicU32 = AtomicU32::new(0);
-    let p = peer(cfg, index);
+    let p = peer(cfg, index, false);
     let mut clients = p.clients.lock().unwrap();
     if clients.len() >= 1024 {
         return Err(invalid("too many mesh flows"));
@@ -163,21 +209,32 @@ pub async fn tcp(
     let (ready, wait) = oneshot::channel();
     let mut tasks = JoinSet::new();
     tasks.spawn(async move {
-        let _ = drive(pipe, port, rx, mtu, dst, ready).await;
+        let local = if dst.is_ipv4() {
+            LOCAL.into()
+        } else {
+            crate::wireguard::LOCAL6.into()
+        };
+        let _ = drive(
+            pipe,
+            rx,
+            &port.p.tx,
+            mtu,
+            Mode::Connect(dst, port.num, ready),
+            local,
+        )
+        .await;
     });
     tokio::time::timeout(Duration::from_secs(10), wait)
         .await?
         .map_err(|_| invalid("mesh TCP connection closed"))?;
     Ok((Box::new(app), Box::new(tasks)))
 }
-async fn drive(
-    mut app: tokio::io::DuplexStream,
-    port: Port,
-    mut rx: mpsc::Receiver<Vec<u8>>,
-    mtu: usize,
-    dst: std::net::SocketAddr,
-    ready: oneshot::Sender<()>,
-) -> io::Result<()> {
+enum Mode {
+    Connect(std::net::SocketAddr, u16, oneshot::Sender<()>),
+    Listen(u16),
+}
+
+fn interface(mtu: usize, local: std::net::IpAddr) -> io::Result<(Interface, Link)> {
     let mut dev = Link {
         incoming: Default::default(),
         outgoing: Default::default(),
@@ -190,26 +247,62 @@ async fn drive(
     cfg.random_seed = u64::from_ne_bytes(seed);
     let mut iface = Interface::new(cfg, &mut dev, Tick::now());
     iface.update_ip_addrs(|ips| {
-        let addr = if dst.is_ipv4() {
-            IpAddress::Ipv4(LOCAL)
-        } else {
-            IpAddress::Ipv6(crate::wireguard::LOCAL6)
-        };
-        ips.push(IpCidr::new(addr, 0)).unwrap();
+        ips.push(IpCidr::new(IpAddress::from(local), 0)).unwrap();
     });
+    Ok((iface, dev))
+}
+
+pub(crate) async fn accept_tcp(
+    app: tokio::net::TcpStream,
+    dst: std::net::SocketAddr,
+    rx: mpsc::Receiver<Vec<u8>>,
+    tx: &mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+) -> io::Result<()> {
+    drive(app, rx, tx, mtu, Mode::Listen(dst.port()), dst.ip()).await
+}
+
+pub(crate) fn refuse_tcp(packet: Vec<u8>, dst: std::net::IpAddr, mtu: usize) -> Option<Vec<u8>> {
+    let (mut iface, mut dev) = interface(mtu, dst).ok()?;
+    dev.incoming.push_back(packet);
+    iface.poll(Tick::now(), &mut dev, &mut SocketSet::new(vec![]));
+    dev.outgoing.pop_front()
+}
+
+async fn drive(
+    mut app: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    mut rx: mpsc::Receiver<Vec<u8>>,
+    tx: &mpsc::Sender<Vec<u8>>,
+    mtu: usize,
+    mode: Mode,
+    local: std::net::IpAddr,
+) -> io::Result<()> {
+    let (mut iface, mut dev) = interface(mtu, local)?;
     let mut sock = tcp::Socket::new(
         tcp::SocketBuffer::new(vec![0; 131072]),
         tcp::SocketBuffer::new(vec![0; 131072]),
     );
-    sock.connect(
-        iface.context(),
-        (IpAddress::from(dst.ip()), dst.port()),
-        port.num,
-    )
-    .map_err(io::Error::other)?;
+    let accepting = matches!(mode, Mode::Listen(_));
+    let mut ready = match mode {
+        Mode::Connect(dst, port, ready) => {
+            sock.connect(
+                iface.context(),
+                (IpAddress::from(dst.ip()), dst.port()),
+                port,
+            )
+            .map_err(io::Error::other)?;
+            Some(ready)
+        }
+        Mode::Listen(port) => {
+            sock.listen((IpAddress::from(local), port))
+                .map_err(io::Error::other)?;
+            None
+        }
+    };
     let mut sockets = SocketSet::new(vec![]);
     let handle = sockets.add(sock);
-    let mut ready = Some(ready);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut established = false;
     let mut data = [0; 16384];
     let mut app_eof = false;
     let mut peer_eof = false;
@@ -217,7 +310,7 @@ async fn drive(
         let now = Tick::now();
         iface.poll(now, &mut dev, &mut sockets);
         while let Some(pkt) = dev.outgoing.pop_front() {
-            port.p.tx.send(pkt).await.map_err(io::Error::other)?;
+            tx.send(pkt).await.map_err(io::Error::other)?;
         }
         let delay = iface
             .poll_delay(now, &sockets)
@@ -226,6 +319,7 @@ async fn drive(
             });
         let s = sockets.get_mut::<tcp::Socket>(handle);
         if s.state() == tcp::State::Established {
+            established = true;
             if let Some(tx) = ready.take() {
                 let _ = tx.send(());
             }
@@ -235,15 +329,16 @@ async fn drive(
             app.write_all(&data[..n]).await?;
             continue;
         }
-        if !s.is_active() {
+        if !s.is_active() && s.state() != tcp::State::Listen {
             return Ok(());
         }
-        if ready.is_none() && !s.may_recv() && !peer_eof {
+        if established && !s.may_recv() && !peer_eof {
             app.shutdown().await?;
             peer_eof = true;
         }
         let room = (s.send_capacity() - s.send_queue()).min(data.len());
         tokio::select! {
+            _=tokio::time::sleep_until(deadline), if accepting && !established => return Ok(()),
             n=app.read(&mut data[..room]),if !app_eof && room>0 && s.can_send()=>{let n=n?;if n==0{app_eof=true;s.close()}else{s.send_slice(&data[..n]).map_err(io::Error::other)?;}},
             p=rx.recv()=>{let Some(p)=p else{return Ok(())};dev.incoming.push_back(p);},
             _=tokio::time::sleep(delay)=>{},
@@ -413,4 +508,16 @@ pub async fn udp(
             _=idle.expired()=>return Ok(()),
         }
     }
+}
+
+#[cfg(test)]
+pub(crate) async fn test_client(
+    app: tokio::io::DuplexStream,
+    rx: mpsc::Receiver<Vec<u8>>,
+    tx: mpsc::Sender<Vec<u8>>,
+    local: std::net::IpAddr,
+    dst: std::net::SocketAddr,
+    ready: oneshot::Sender<()>,
+) -> io::Result<()> {
+    drive(app, rx, &tx, 1280, Mode::Connect(dst, 43123, ready), local).await
 }

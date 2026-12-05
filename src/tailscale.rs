@@ -160,6 +160,8 @@ pub struct Node {
     pub(crate) storage_id: String,
     ephemeral: bool,
     accept_routes: bool,
+    pub(crate) accept_inbound: bool,
+    pub(crate) inbound_host: Arc<crate::mesh_inbound::Host>,
     exit: Option<String>,
     allow_lan: bool,
 }
@@ -222,6 +224,8 @@ impl Node {
         Ok(Self {
             underlay: Default::default(),
             network_handover: false,
+            accept_inbound: false,
+            inbound_host: Default::default(),
             directory: Default::default(),
             storage_id,
             ephemeral,
@@ -560,13 +564,15 @@ struct PeerRelays {
     server_nodes: HashMap<[u8; 32], Key>,
 }
 /// 包过滤里 SrcIPs / Dsts 的一项：`*`、单个地址、网段，或 `a-b` 地址区间
-fn ip_spec_matches(spec: &str, ip: IpAddr) -> bool {
+pub(crate) fn ip_spec_matches(spec: &str, ip: IpAddr) -> bool {
     if spec == "*" {
         return true;
     }
     if let Some((a, b)) = spec.split_once('-') {
         return match (a.parse::<IpAddr>(), b.parse::<IpAddr>()) {
-            (Ok(a), Ok(b)) => a.is_ipv4() == ip.is_ipv4() && a <= ip && ip <= b,
+            (Ok(a), Ok(b)) => {
+                a.is_ipv4() == b.is_ipv4() && a.is_ipv4() == ip.is_ipv4() && a <= ip && ip <= b
+            }
             _ => false,
         };
     }
@@ -1014,6 +1020,7 @@ struct Mesh<'a, N> {
     relays: HashMap<u16, RelayQueue>,
     jobs: JoinSet<()>,
     peer_relays: PeerRelays,
+    inbound_rules: HashMap<Key, crate::mesh_inbound::Policy>,
 }
 impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
     /// 经 DERP 发一条 disco 消息（[region] 是对方的家区域，0 = 本机的）
@@ -1340,10 +1347,13 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         };
         let replies = self.replies.clone();
         let local = self.local;
+        let inbound = self.inbound_rules.get(&k).map(|policy| {
+            crate::mesh_inbound::Peer::new(policy.clone(), self.node.inbound_host.clone(), peer.mtu)
+        });
         self.jobs.spawn(async move {
             // Exclusive for the lifetime of this transport, never per packet.
             let mut state = state.lock().await;
-            let transfer = wireguard::transfer_session(&mut rx, replies, local, &peer, link, &mut state);
+            let transfer = wireguard::transfer_session(&mut rx, replies, local, &peer, link, &mut state, inbound);
             if route.until == i64::MAX {
                 let _ = transfer.await;
             } else {
@@ -1360,10 +1370,17 @@ impl<N: Network + Send + Sync + 'static> Mesh<'_, N> {
         if meow_ts_control::disco::Disco::is_message(&data) && self.relay_disco(k, &data, home).await {
             return;
         }
-        if self.routes.iter().any(|r| r.peer == k && r.until > now()) {
-            if let Some(peer) = self.workers.get(&k) {
-                let _ = peer.incoming.try_send(data);
-            }
+        let Some(route) = self.routes.iter().find(|r| r.peer == k && r.until > now()) else {
+            return;
+        };
+        if !self.workers.contains_key(&k) && self.inbound_rules.contains_key(&k)
+            && matches!(boringtun::noise::Tunn::parse_incoming_packet(&data),
+                Ok(boringtun::noise::Packet::HandshakeInit(_)))
+        {
+            let _ = self.start_peer(route.clone(), home).await;
+        }
+        if let Some(peer) = self.workers.get(&k) {
+            let _ = peer.incoming.try_send(data);
         }
     }
 }
@@ -1454,6 +1471,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
     resuming: bool,
     bank: &mut SessionBank,
     hints: &LiveHints,
+    accept_inbound: bool,
 ) -> io::Result<Option<Value>> {
     let (stream, map, home, warm) = full;
     let map = &*map;
@@ -1481,6 +1499,23 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         .filter_map(|key| approved.iter().find(|r| &r.peer == key).cloned())
         .collect();
     let (preparing, prepared_region) = tokio::sync::watch::channel(None);
+    let mut inbound_rules = HashMap::new();
+    if accept_inbound {
+        for p in map["Peers"].as_array().into_iter().flatten() {
+            let Ok(peer_key) = key(&p["Key"], "nodekey:") else {
+                continue;
+            };
+            let k = peer_key.to_bytes();
+            let sources = prefixes(&p["Addresses"])
+                .filter(host_route)
+                .filter(|ip| approved.iter().any(|r| r.peer == k && r.prefix == *ip))
+                .map(|ip| ip.addr());
+            let policy = crate::mesh_inbound::Policy::from_map(map, sources, overlay);
+            if !policy.is_empty() {
+                inbound_rules.insert(k, policy);
+            }
+        }
+    }
     let mut mesh = Mesh {
         preparing: prepared_region,
         node,
@@ -1508,6 +1543,7 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
         workers: HashMap::new(),
         relays: HashMap::new(),
         peer_relays: PeerRelays::from_map(map),
+        inbound_rules,
     };
     let _current_map = mobile.then(|| {
         let (lifetime, live) = tokio::sync::watch::channel(());
@@ -1594,6 +1630,9 @@ async fn snapshot<N: Network + Send + Sync + 'static>(
     let _active = ActiveMap(&node.directory);
     for route in existing {
         mesh.start_peer(route, home).await?;
+    }
+    if accept_inbound {
+        mesh.region(home)?;
     }
     mesh.warm = WarmPaths::default();
 
@@ -1795,6 +1834,7 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
     local: Ipv4Addr,
     cfg: Arc<Config>,
     net: Arc<N>,
+    receive: bool,
 ) {
     let Some(node) = cfg.proxies[index].tailscale.as_ref() else {
         return;
@@ -1866,6 +1906,7 @@ pub(crate) async fn run<N: Network + Send + Sync + 'static>(
                     attempt_resume,
                     &mut sessions,
                     &hints,
+                    node.accept_inbound && receive,
                 )
                 .await?;
                 delay = 1;
