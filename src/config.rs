@@ -207,6 +207,8 @@ pub struct Proxy {
     state_dir: Option<String>,
     #[serde(rename = "accept-routes")]
     accept_routes: Option<bool>,
+    #[serde(rename = "accept-inbound")]
+    accept_inbound: Option<bool>,
     #[serde(rename = "exit-node")]
     exit_node: Option<String>,
     #[serde(rename = "exit-node-allow-lan-access")]
@@ -406,7 +408,7 @@ impl Proxy {
             if !p.server.is_empty() || p.port != 0 {
                 return Err(invalid("expected Tailscale node without server/port"));
             }
-            p.tailscale = Some(crate::tailscale::Node::new(
+            let mut node = crate::tailscale::Node::new(
                 p.auth_key.take(),
                 p.ephemeral.unwrap_or(true),
                 p.state_dir.take().unwrap_or_else(|| p.name.clone()),
@@ -416,13 +418,17 @@ impl Proxy {
                 p.exit_node.take(),
                 p.allow_exit_lan.unwrap_or(false),
                 roots.to_vec(),
-            )?);
+            )?;
+            node.accept_inbound =
+                cfg!(any(windows, target_os = "linux")) && p.accept_inbound.unwrap_or(false);
+            p.tailscale = Some(node);
         } else if p.auth_key.is_some()
             || p.control_url.is_some()
             || p.hostname.is_some()
             || p.ephemeral.is_some()
             || p.state_dir.is_some()
             || p.accept_routes.is_some()
+            || p.accept_inbound.is_some()
             || p.allow_exit_lan.is_some()
             || p.exit_node.is_some()
         {

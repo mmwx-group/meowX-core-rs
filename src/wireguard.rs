@@ -74,6 +74,7 @@ fn key(s: Option<&str>) -> io::Result<[u8; 32]> {
 #[derive(Clone)]
 pub struct Peer {
     local: [Option<IpAddr>; 2],
+    mesh: bool,
     private: [u8; 32],
     public: [u8; 32],
     psk: Option<[u8; 32]>,
@@ -91,6 +92,7 @@ impl Peer {
     ) -> Self {
         Self {
             local,
+            mesh: true,
             private,
             public,
             psk: None,
@@ -143,6 +145,7 @@ impl Options {
             return Err(invalid("WireGuard allowed-ips is empty"));
         }
         Ok(Peer {
+            mesh: false,
             local,
             private: key(self.private_key.as_deref())?,
             public: key(self.public_key.as_deref())?,
@@ -362,7 +365,7 @@ impl Hub {
             let replies = self.replies.clone();
             self.jobs.spawn(async move {
                 if cfg.proxies[index].kind == Kind::Tailscale {
-                    crate::tailscale::run(rx, replies, index, local, cfg, net).await;
+                    crate::tailscale::run(rx, replies, index, local, cfg, net, true).await;
                 } else {
                     let _ = run_peer(rx, replies, index, local, cfg, net).await;
                 }
@@ -496,7 +499,7 @@ pub(crate) async fn run_peer<N: Network>(
                     link.send(packet).await?;
                 }
             }
-            transfer_session(&mut rx, replies.clone(), local, peer, link, &mut state).await
+            transfer_session(&mut rx, replies.clone(), local, peer, link, &mut state, None).await
         };
         let Some(watch) = changes.as_mut() else { return underlay.await };
         tokio::select! {
@@ -1207,6 +1210,7 @@ pub(crate) struct WireSession {
     tunnel: Tunn,
     flows: HashMap<(Ends, bool), Instant>,
     fragments6: crate::ipv6_packets::Decoder,
+    fragments4: crate::ipv4_fragments::Reassembly,
     last_direct: Option<(Arc<PeerSocket>, Instant)>,
 }
 impl WireSession {
@@ -1226,6 +1230,7 @@ impl WireSession {
             ),
             flows: HashMap::new(),
             fragments6: Default::default(),
+            fragments4: Default::default(),
             last_direct: None,
         })
     }
@@ -1237,11 +1242,13 @@ pub(crate) async fn transfer_session(
     peer: &Peer,
     mut link: Link,
     state: &mut WireSession,
+    mut inbound: Option<crate::mesh_inbound::Peer>,
 ) -> io::Result<()> {
     let WireSession {
         tunnel,
         flows,
         fragments6,
+        fragments4,
         last_direct,
     } = state;
     let source = match &mut link {
@@ -1295,6 +1302,12 @@ pub(crate) async fn transfer_session(
             _ => None,
         };
         let mut result = tokio::select! {
+            Some(packet) = async {
+                match &mut inbound {
+                    Some(listener) => listener.replies.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => tunnel.encapsulate(&packet, &mut output),
             data=rx.recv()=>{
                 let Some(mut packet)=data else{return Ok(())};
                 let Some((flow,udp,h,n))=endpoints(&packet)else{continue};packet.truncate(n);
@@ -1308,7 +1321,13 @@ pub(crate) async fn transfer_session(
                 // reassembles IPv6 fragments. Keep its UDP checksum verifiable.
                 let whole_relay = udp && flow.src.is_ipv6() && matches!(link, Link::Mesh{..}) && n<=65488;
                 if n>usize::from(peer.mtu) && !whole_relay {
-                    if let (IpAddr::V6(src),SocketAddr::V6(dst))=(overlay,flow.dst) {
+                    if peer.mesh && udp && overlay.is_ipv4() && packet[0] == 0x45 {
+                        for part in crate::ipv4_fragments::split(packet, usize::from(peer.mtu)) {
+                            if let TunnResult::WriteToNetwork(bytes)=tunnel.encapsulate(&part,&mut output) {
+                                bytes[1..4].copy_from_slice(&peer.reserved);link.send(bytes).await?;
+                            }
+                        }
+                    } else if let (IpAddr::V6(src),SocketAddr::V6(dst))=(overlay,flow.dst) {
                         if udp {
                             let src=std::net::SocketAddrV6::new(src,flow.src.port(),0,0);
                             for part in crate::ip_stack::udp6_reply(src,dst,&packet[h+8..n],usize::from(peer.mtu)) {
@@ -1363,8 +1382,11 @@ pub(crate) async fn transfer_session(
                 }
                 link.retry_probe().await?;
                 if sweep.elapsed()>=Duration::from_secs(30){
+                    fragments4.sweep(Instant::now());
                     flows.retain(|(_,udp),time|time.elapsed()<Duration::from_secs(if *udp{120}else{7200}));sweep=Instant::now();
-                    if flows.is_empty() && peer.keepalive.unwrap_or(0)==0{return Ok(())}
+                    if flows.is_empty() && !inbound.as_mut().is_some_and(|p| p.active()) && peer.keepalive.unwrap_or(0) == 0 {
+                        return Ok(());
+                    }
                 }
                 if let Link::Mesh{status,..}=&link { status.record(tunnel); }
                 if link.retry_roaming_handshake() {
@@ -1382,7 +1404,22 @@ pub(crate) async fn transfer_session(
                 }
                 TunnResult::WriteToTunnelV4(bytes, _) | TunnResult::WriteToTunnelV6(bytes, _) => {
                     let mut assembled;
-                    let bytes = if bytes[0] >> 4 == 6 && !matches!(bytes[6], 6 | 17 | 58) {
+                    let bytes = if peer.mesh && bytes.len() >= 20 && bytes[0] >> 4 == 4
+                        && word(bytes, 6) & 0x3fff != 0
+                    {
+                        let src = Ipv4Addr::new(bytes[12], bytes[13], bytes[14], bytes[15]);
+                        let dst = Ipv4Addr::new(bytes[16], bytes[17], bytes[18], bytes[19]);
+                        if bytes[9] != 17 || peer.local[0] != Some(dst.into())
+                            || !peer.allowed.iter().any(|p| p.contains(&IpAddr::V4(src)))
+                        {
+                            break;
+                        }
+                        let Some(datagram) = fragments4.accept(bytes, src, Instant::now()) else {
+                            break;
+                        };
+                        assembled = datagram.into_owned();
+                        assembled.as_mut_slice()
+                    } else if bytes[0] >> 4 == 6 && !matches!(bytes[6], 6 | 17 | 58) {
                         let Some(ip) = fragments6.accept(bytes.to_vec(), Instant::now()) else {
                             break;
                         };
@@ -1413,6 +1450,8 @@ pub(crate) async fn transfer_session(
                             {
                                 return Ok(());
                             }
+                        } else if let Some(listener) = &mut inbound {
+                            listener.accept(reverse, udp, h, &bytes[..n]);
                         }
                     }
                 }

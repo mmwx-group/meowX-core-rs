@@ -28,6 +28,10 @@ struct Interfaces {
     #[cfg(windows)] strict_dns:bool,
 }
 static ACTIVE: Mutex<Option<Interfaces>> = Mutex::new(None);
+
+pub(crate) fn physical_index() -> Option<u32> {
+    ACTIVE.lock().unwrap().and_then(|i| [i.v4, i.v6].into_iter().find(|idx| *idx != 0 && *idx != i.tun))
+}
 #[cfg(target_os = "linux")]
 fn indexes() -> io::Result<Interfaces> {
     fn index(family: &str) -> u32 {
