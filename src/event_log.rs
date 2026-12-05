@@ -173,6 +173,9 @@ fn note(kind: &'static str, seen: &std::sync::Mutex<Seen>, node: &str, protocol:
     let now = OffsetDateTime::now_utc().unix_timestamp();
     let subject = failure_subject(&mut seen.lock().unwrap(), node, protocol, stage, err, now);
     if let Some(subject) = subject {
+        if kind == FAILURE {
+            crate::observe::push("meowPanelFirewallRecovery", serde_json::Value::Null);
+        }
         // 网络放在节流之后才取：安卓上要经 JNI 问系统
         let network = network_now();
         let subject = if network.is_empty() { subject } else { format!("{subject} · {}", plain(&network)) };
