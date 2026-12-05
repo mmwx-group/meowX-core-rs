@@ -10,6 +10,29 @@ use std::{
     path::Path,
 };
 
+#[test]
+fn provider_dialers_track_original_names_on_each_expansion() {
+    let node = |name: &str| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
+    let raw = json!({
+        "proxies":[node("prefix-exit"),node("front")],
+        "proxy-providers":{"source":{"type":"inline",
+            "payload":[node("exit"),node("off"),node("untouched")],
+            "override":{"additional-prefix":"prefix-","dialer-proxy":"REJECT"},
+            "x-meowx-dialers":{"exit":"front","off":""}}},
+        "proxy-groups":[{"name":"choice","type":"select","use":["source"]}]
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Catalog::new(&raw, dir.path()).unwrap();
+    catalog.load(Load::Cached);
+    for _ in 0..2 {
+        let (doc, _) = catalog.expand(&raw).unwrap();
+        let find = |name: &str| doc["proxies"].as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+        assert_eq!(find("prefix-exit (source)")["dialer-proxy"], "front");
+        assert!(find("prefix-off")["dialer-proxy"].is_null());
+        assert_eq!(find("prefix-untouched")["dialer-proxy"], "REJECT");
+    }
+}
+
 fn v4(addr: std::net::SocketAddr) -> std::net::SocketAddrV4 {
     match addr { std::net::SocketAddr::V4(v)=>v,_=>panic!("IPv4 fixture required") }
 }
