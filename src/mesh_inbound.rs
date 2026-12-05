@@ -438,7 +438,17 @@ async fn relay_udp(
                 let packets=match (f.src,f.dst) {
                     (SocketAddr::V4(src),SocketAddr::V4(dst))=>crate::udp::response(crate::nat::Flow{src,dst},data,65535)
                         .map(|p|crate::ipv4_fragments::split(p,mtu)).unwrap_or_default(),
-                    (SocketAddr::V6(src),SocketAddr::V6(dst))=>crate::ip_stack::udp6_reply(dst,src,data,mtu),
+                    (SocketAddr::V6(src), SocketAddr::V6(dst)) => {
+                        // tsnet validates the IPv6 UDP checksum before reassembly. As on
+                        // outbound flows, a large whole packet uses the DERP path.
+                        let size = 48 + data.len();
+                        let limit = if size <= crate::wireguard::MAX_WHOLE_MESH_PACKET {
+                            mtu.max(size)
+                        } else {
+                            mtu
+                        };
+                        crate::ip_stack::udp6_reply(dst, src, data, limit)
+                    }
                     _=>return Ok(()),
                 };
                 for p in packets {back.send(p).await.map_err(io::Error::other)?;}

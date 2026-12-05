@@ -161,6 +161,8 @@ impl Options {
         })
     }
 }
+// Maximum inner packet that fits in one encrypted mesh relay frame.
+pub(crate) const MAX_WHOLE_MESH_PACKET: usize = 65_488;
 pub(crate) const LOCAL6: Ipv6Addr = Ipv6Addr::new(0xfdfe, 0xdcba, 0x9876, 0, 0, 0, 0, 1);
 #[derive(Copy, Clone, Hash, PartialEq, Eq)]
 pub(crate) struct Ends {
@@ -1319,7 +1321,7 @@ pub(crate) async fn transfer_session(
                 // DERP can carry a whole UDP datagram over its reliable stream. The
                 // tsnet userspace receiver checks transport checksums before gVisor
                 // reassembles IPv6 fragments. Keep its UDP checksum verifiable.
-                let whole_relay = udp && flow.src.is_ipv6() && matches!(link, Link::Mesh{..}) && n<=65488;
+                let whole_relay = udp && flow.src.is_ipv6() && matches!(link, Link::Mesh{..}) && n <= MAX_WHOLE_MESH_PACKET;
                 if n>usize::from(peer.mtu) && !whole_relay {
                     if peer.mesh && udp && overlay.is_ipv4() && packet[0] == 0x45 {
                         for part in crate::ipv4_fragments::split(packet, usize::from(peer.mtu)) {
@@ -1414,7 +1416,7 @@ pub(crate) async fn transfer_session(
                         {
                             break;
                         }
-                        let Some(datagram) = fragments4.accept(bytes, src, Instant::now()) else {
+                        let Some(datagram) = fragments4.accept_mesh(bytes, src, Instant::now()) else {
                             break;
                         };
                         assembled = datagram.into_owned();

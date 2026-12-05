@@ -418,7 +418,8 @@ async fn ipv6_udp_replies_from_the_mesh_address_on_the_requested_port() {
         .unwrap()
         .unwrap();
     assert_eq!((n, from.ip(), &buf), (4, ip, b"ipv6"));
-    echo.send_to(b"pong", from).await.unwrap();
+    let payload = vec![0x42; 2501];
+    echo.send_to(&payload, from).await.unwrap();
     let reply = timeout(Duration::from_secs(3), peer.replies.recv())
         .await
         .unwrap()
@@ -428,5 +429,5 @@ async fn ipv6_udp_replies_from_the_mesh_address_on_the_requested_port() {
     assert_eq!((flow.src, flow.dst), (dst.into(), src.into()));
     let packet = UdpPacket::new_checked(&reply[h..n]).unwrap();
     assert!(packet.verify_checksum(&flow.src.ip().into(), &flow.dst.ip().into()));
-    assert_eq!(packet.payload(), b"pong");
+    assert_eq!(packet.payload(), payload);
 }

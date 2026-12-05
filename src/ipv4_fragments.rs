@@ -43,6 +43,28 @@ impl Reassembly {
         local: Ipv4Addr,
         now: Instant,
     ) -> Option<Cow<'a, [u8]>> {
+        self.reassemble(packet, local, now, 0xc000)
+    }
+
+    /// Go tsnet keeps DF set on the IPv4 fragments it sends inside WireGuard.
+    /// The authenticated tunnel endpoint reassembles locally, without forwarding
+    /// or further fragmenting the packet. The reserved flag is still invalid.
+    pub fn accept_mesh<'a>(
+        &mut self,
+        packet: &'a [u8],
+        peer: Ipv4Addr,
+        now: Instant,
+    ) -> Option<Cow<'a, [u8]>> {
+        self.reassemble(packet, peer, now, 0x8000)
+    }
+
+    fn reassemble<'a>(
+        &mut self,
+        packet: &'a [u8],
+        local: Ipv4Addr,
+        now: Instant,
+        forbidden_flags: u16,
+    ) -> Option<Cow<'a, [u8]>> {
         if packet.len() < 20
             || packet[0] >> 4 != 4
             || !matches!(packet[9], 1 | 17)
@@ -58,7 +80,7 @@ impl Reassembly {
         if ihl < 20
             || size > packet.len()
             || size <= ihl
-            || flags & 0xc000 != 0
+            || flags & forbidden_flags != 0
             || packet[12..16] != local.octets()
         {
             return None;
@@ -158,6 +180,32 @@ pub(crate) fn split(packet: Vec<u8>, mtu: usize) -> Vec<Vec<u8>> {
 mod tests {
     use super::*;
     use crate::nat::Flow;
+    #[test]
+    fn mesh_reassembles_tsnet_fragments_with_df_set() {
+        let client = Ipv4Addr::new(100, 64, 0, 2);
+        let host = Ipv4Addr::new(100, 64, 0, 1);
+        let flow = Flow {
+            src: std::net::SocketAddrV4::new(host, 53),
+            dst: std::net::SocketAddrV4::new(client, 43210),
+        };
+        let payload = vec![0x42; 2501];
+        let packet = crate::udp::response(flow, &payload, 65535).unwrap();
+        let now = Instant::now();
+        let mut mesh = Reassembly::default();
+        let mut tun = Reassembly::default();
+        let mut received = None;
+        for mut part in split(packet, 1280) {
+            part[4..6].fill(0);
+            let flags = word(&part, 6) | 0x4000;
+            let len = part.len();
+            header(&mut part, len, flags);
+            assert!(tun.accept(&part, client, now).is_none());
+            received = mesh.accept_mesh(&part, client, now).map(Cow::into_owned);
+        }
+        let datagram = received.unwrap();
+        assert_eq!(crate::udp::parse(&datagram, client).unwrap().1, payload);
+    }
+
     #[test]
     fn reordered_fragments_preserve_udp_and_overlap_expires() {
         let flow = Flow {
