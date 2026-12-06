@@ -826,6 +826,29 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 .as_ref()
                 .ok_or(invalid("core not initialized"))?
                 .canonicalize()?;
+            if let Some(cfg) = arg.get("provider").filter(|v| v.is_object()) {
+                let path = string(&arg, "path");
+                let data = if path.is_empty() {
+                    None
+                } else {
+                    let file = Path::new(path).canonicalize()?;
+                    if !file.starts_with(&home) {
+                        return Err(invalid("provider outside application directory"));
+                    }
+                    Some(fs::read(file)?)
+                };
+                let filter = crate::provider_nodes::Filter::new(cfg)?;
+                let mut seen = std::collections::HashSet::new();
+                let mut members = Vec::new();
+                for mut node in crate::provider_nodes::decode(cfg, data.as_deref())?.declared {
+                    let original = string(&node, "name").to_owned();
+                    if seen.insert(original.clone()) && filter.accepts(&original, &node["type"]) {
+                        crate::provider_nodes::apply_override(&mut node, &cfg["override"])?;
+                        members.push(json!({"original":original,"config":node}));
+                    }
+                }
+                return Ok(json!({"members":members}));
+            }
             let p = Path::new(string(&arg, "path")).canonicalize()?;
             if !p.starts_with(&home) {
                 return Err(invalid("profile outside application directory"));

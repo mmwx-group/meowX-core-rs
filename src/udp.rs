@@ -339,14 +339,13 @@ pub(crate) async fn node_address(
     Ok((crate::relay::node_ip(cfg, &node.server, port, net).await?, port).into())
 }
 pub(crate) async fn node_socket(
-    cfg: &Config,
+    cfg: &Arc<Config>,
     node: &Proxy,
     net: &impl Network,
-) -> io::Result<UdpSocket> {
+) -> io::Result<PacketSocket> {
+    let parent = cfg.packet_parent(node)?;
     let addr = node_address(cfg, node, net).await?;
-    let socket = protected_socket_to(net, addr.ip())?;
-    socket.connect(addr).await?;
-    Ok(socket)
+    packet_socket(cfg, parent, addr, net).await
 }
 pub(crate) enum PacketSocket {
     Direct(UdpSocket),
@@ -413,15 +412,7 @@ pub(crate) fn packet_channel<'a, N: Network>(
     Box::pin(async move {
         if matches!(parent, Target::Direct) {
             if name.is_some() { return Err(invalid("named channel requires a proxy")); }
-            let bind = if endpoint.is_ipv6() {
-                "[::]:0"
-            } else {
-                "0.0.0.0:0"
-            };
-            let raw = std::net::UdpSocket::bind(bind)?;
-            raw.set_nonblocking(true)?;
-            net.protect_to(crate::socket::handle(&raw), endpoint.ip())?;
-            let sock = UdpSocket::from_std(raw)?;
+            let sock = protected_socket_to(net, endpoint.ip())?;
             sock.connect(endpoint).await?;
             return Ok(PacketSocket::Direct(sock));
         }
@@ -1136,6 +1127,41 @@ mod packet_chain_tests {
         });
         (address, count)
     }
+    #[tokio::test]
+    async fn mieru_datagram_handshake_uses_the_selected_front_group() {
+        let (front, front_count) = peer(false).await;
+        let endpoint = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = serde_json::json!({
+            "proxies": [
+                {"name":"front", "type":"socks5", "udp":true, "server":"127.0.0.1", "port":front.port()},
+                {"name":"exit", "type":"mieru", "transport":"UDP", "username":"test", "password":"test",
+                 "server":"127.0.0.1", "port":endpoint.local_addr().unwrap().port(), "dialer-proxy":"front group"}
+            ],
+            "proxy-groups": [{"name":"front group", "type":"select", "proxies":["front"]}],
+            "rules":["MATCH,exit"]
+        });
+        let cfg = Arc::new(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap());
+        let flow = Flow {
+            src: "127.0.0.1:12345".parse().unwrap(),
+            dst: "127.0.0.1:80".parse().unwrap(),
+        };
+        let (_app, relay) = tokio::io::duplex(4096);
+        let forward = crate::relay::forward(
+            crate::observe::Metered::hop(relay), flow, &cfg, &crate::ingress::SystemNet,
+            cfg.target("exit").unwrap(), crate::relay::Command::Tcp(None), Vec::new(),
+        );
+        let mut packet = [0; 2048];
+        tokio::select! {
+            res = forward => panic!("Mieru handshake ended early: {res:?}"),
+            res = tokio::time::timeout(Duration::from_secs(5), endpoint.recv_from(&mut packet)) => {
+                let (n, sender) = res.unwrap().unwrap();
+                assert!(n >= 72 && sender.ip().is_loopback());
+                assert!(front_count.load(Ordering::Relaxed) > 0);
+                endpoint.send_to(b"ack", sender).await.unwrap();
+            }
+        }
+    }
+
     #[tokio::test]
     async fn two_socks_nodes_carry_both_control_and_udp_reply() {
         let (front, front_count) = peer(false).await;
