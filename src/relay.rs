@@ -635,13 +635,6 @@ pub(crate) fn forward<'a, N: Network>(
             return tokio::io::copy_bidirectional(&mut client,&mut stream).await.map(|_|());
         }
         if let Some(node) = proxy.filter(|p| p.mieru_udp()) {
-            if node
-                .dialer
-                .as_deref()
-                .is_some_and(|name| !matches!(config.target(name), Some(Target::Direct)))
-            {
-                return Err(invalid("Mieru UDP needs a datagram-capable dialer"));
-            }
             return crate::mieru::packet::relay(client, node, config, network, flow, command).await;
         }
         if let Some(p) = proxy.filter(|p| p.kind == Kind::Hysteria2) {
