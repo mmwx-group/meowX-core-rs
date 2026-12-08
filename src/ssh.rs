@@ -139,6 +139,14 @@ impl Plan {
             }
         }
         let mut preferred = russh::Preferred::DEFAULT.clone();
+        preferred.cipher.to_mut().sort_by_key(|cipher| {
+            use russh::cipher::{AES_128_GCM, AES_256_GCM};
+            match *cipher {
+                AES_128_GCM => 0,
+                AES_256_GCM => 1,
+                _ => 2,
+            }
+        });
         if !algorithms.is_empty() {
             preferred.key = Cow::Owned(algorithms);
         }

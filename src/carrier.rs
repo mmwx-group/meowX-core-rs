@@ -15,7 +15,7 @@ use std::{
     task::{Context, Poll},
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
+    io::{AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
     task::JoinHandle,
 };
 use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
@@ -421,63 +421,94 @@ pub(crate) fn pipe<F: Future<Output = io::Result<()>> + Send + 'static>(
         ended: false,
     })
 }
-/// WebSocket 直接当字节流用：读时取出二进制帧，写时每次最多 32 KiB 打成一帧（与原先的帧大小一致）。
-/// 以前经一条 64 KiB 的 duplex 和一个转发任务中转，多一次拷贝、多一个任务。带 early data 的握手要先读到
-/// App 的首包，仍走 websocket() 中转。
+type ClientWebSocket = tokio_tungstenite::WebSocketStream<BoxStream>;
+type WsError = tokio_tungstenite::tungstenite::Error;
+
+/// WebSocket 直接作为字节流使用。读时取出二进制帧，写时每次最多 32 KiB 打成一帧。
+/// 带 early data 的握手要先读 App 的首包，走 websocket() 中转。
 struct WsStream {
-    ws: tokio_tungstenite::WebSocketStream<BoxStream>,
+    ws: ClientWebSocket,
     pending: Bytes,
     eof: bool,
 }
 impl WsStream {
-    fn new(ws: tokio_tungstenite::WebSocketStream<BoxStream>) -> Self {
-        Self { ws, pending: Bytes::new(), eof: false }
+    fn new(ws: ClientWebSocket) -> Self {
+        Self {
+            ws,
+            pending: Bytes::new(),
+            eof: false,
+        }
     }
 }
+
+fn poll_ws_payload(
+    ws: &mut (impl futures_util::Stream<Item = Result<Message, WsError>> + Unpin),
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<Option<Bytes>>> {
+    loop {
+        // tungstenite also flushes queued control frames while polling reads.
+        match std::task::ready!(Pin::new(&mut *ws).poll_next(cx)) {
+            Some(Ok(Message::Binary(bytes))) if !bytes.is_empty() => {
+                return Poll::Ready(Ok(Some(bytes)));
+            }
+            Some(Ok(Message::Close(_))) | None => return Poll::Ready(Ok(None)),
+            Some(Ok(Message::Binary(_) | Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(_)) => return Poll::Ready(Err(invalid("unexpected WebSocket message"))),
+            Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+        }
+    }
+}
+
 impl AsyncRead for WsStream {
     fn poll_read(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         out: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        loop {
-            if !self.pending.is_empty() {
-                let n = self.pending.len().min(out.remaining());
-                out.put_slice(&self.pending.split_to(n));
-                return Poll::Ready(Ok(()));
-            }
-            if self.eof || out.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
-            // tungstenite 读的时候会顺带把待发的数据和 pong 冲出去
-            match std::task::ready!(futures_util::Stream::poll_next(Pin::new(&mut self.ws), cx)) {
-                Some(Ok(Message::Binary(bytes))) => self.pending = bytes,
-                Some(Ok(Message::Close(_))) | None => self.eof = true,
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(_)) => return Poll::Ready(Err(invalid("unexpected WebSocket message"))),
-                Some(Err(e)) => return Poll::Ready(Err(io::Error::other(e))),
+        use bytes::Buf;
+        if self.eof || out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        if self.pending.is_empty() {
+            match std::task::ready!(poll_ws_payload(&mut self.ws, cx))? {
+                Some(payload) => self.pending = payload,
+                None => {
+                    self.eof = true;
+                    return Poll::Ready(Ok(()));
+                }
             }
         }
+        let n = self.pending.len().min(out.remaining());
+        out.put_slice(&self.pending[..n]);
+        self.pending.advance(n);
+        Poll::Ready(Ok(()))
     }
 }
+
+fn poll_ws_write(
+    ws: &mut (impl futures_util::Sink<Message, Error = WsError> + Unpin),
+    cx: &mut Context<'_>,
+    buf: &[u8],
+) -> Poll<io::Result<usize>> {
+    let mut ws = Pin::new(ws);
+    std::task::ready!(ws.as_mut().poll_ready(cx)).map_err(io::Error::other)?;
+    let n = buf.len().min(32768);
+    ws.as_mut()
+        .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
+        .map_err(io::Error::other)?;
+    if let Poll::Ready(Err(e)) = ws.poll_flush(cx) {
+        return Poll::Ready(Err(io::Error::other(e)));
+    }
+    Poll::Ready(Ok(n))
+}
+
 impl AsyncWrite for WsStream {
     fn poll_write(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        use futures_util::Sink;
-        let mut ws = Pin::new(&mut self.ws);
-        std::task::ready!(ws.as_mut().poll_ready(cx)).map_err(io::Error::other)?;
-        let n = buf.len().min(32768);
-        ws.as_mut()
-            .start_send(Message::Binary(Bytes::copy_from_slice(&buf[..n])))
-            .map_err(io::Error::other)?;
-        // 原先的中转任务每帧都 flush。这里尽量当场发出去；发不完的留给下次写、flush 或读
-        if let Poll::Ready(Err(e)) = ws.poll_flush(cx) {
-            return Poll::Ready(Err(io::Error::other(e)));
-        }
-        Poll::Ready(Ok(n))
+        poll_ws_write(&mut self.ws, cx, buf)
     }
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         futures_util::Sink::poll_flush(Pin::new(&mut self.ws), cx).map_err(io::Error::other)
@@ -486,6 +517,81 @@ impl AsyncWrite for WsStream {
         futures_util::Sink::poll_close(Pin::new(&mut self.ws), cx).map_err(io::Error::other)
     }
 }
+
+// VLESS can consume the frame's Bytes directly after its small response
+// header. The read half owns them independently of the WebSocket write lock.
+pub(crate) struct WsDownload {
+    rx: futures_util::stream::SplitStream<ClientWebSocket>,
+    pending: Bytes,
+    eof: bool,
+}
+
+impl AsyncBufRead for WsDownload {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        let this = self.get_mut();
+        if this.pending.is_empty() && !this.eof {
+            match std::task::ready!(poll_ws_payload(&mut this.rx, cx))? {
+                Some(payload) => this.pending = payload,
+                None => this.eof = true,
+            }
+        }
+        Poll::Ready(Ok(&this.pending))
+    }
+
+    fn consume(mut self: Pin<&mut Self>, n: usize) {
+        use bytes::Buf;
+        self.pending.advance(n);
+    }
+}
+
+impl AsyncRead for WsDownload {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let bytes = std::task::ready!(self.as_mut().poll_fill_buf(cx))?;
+        let n = bytes.len().min(out.remaining());
+        out.put_slice(&bytes[..n]);
+        self.consume(n);
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub(crate) struct WsUpload(futures_util::stream::SplitSink<ClientWebSocket, Message>);
+
+impl AsyncWrite for WsUpload {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        poll_ws_write(&mut self.0, cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::Sink::poll_flush(Pin::new(&mut self.0), cx).map_err(io::Error::other)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        futures_util::Sink::poll_close(Pin::new(&mut self.0), cx).map_err(io::Error::other)
+    }
+}
+
+pub(crate) fn split_ws(wire: BoxStream) -> Result<(WsDownload, WsUpload), BoxStream> {
+    use std::any::Any;
+    if !(wire.as_ref() as &dyn Any).is::<WsStream>() {
+        return Err(wire);
+    }
+    let ws: Box<dyn Any + Send> = wire;
+    let WsStream { ws, pending, eof } = *ws.downcast().expect("checked WebSocket type");
+    let (tx, rx) = ws.split();
+    Ok((WsDownload { rx, pending, eof }, WsUpload(tx)))
+}
+
 async fn websocket(
     app: DuplexStream,
     ws: tokio_tungstenite::WebSocketStream<BoxStream>,
@@ -547,6 +653,33 @@ pub async fn h2_connect(wire: BoxStream) -> io::Result<h2::client::SendRequest<B
 #[cfg(test)]
 mod upgrade_tests {
     use super::*;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+
+    #[tokio::test]
+    async fn websocket_split_preserves_unconsumed_and_future_frame_payloads() {
+        use tokio::io::AsyncBufReadExt;
+        let (a, b) = tokio::io::duplex(4096);
+        let raw = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            Box::new(a) as BoxStream, Role::Client, None,
+        ).await;
+        let mut peer = tokio_tungstenite::WebSocketStream::from_raw_socket(
+            b, Role::Server, None,
+        ).await;
+        let mut stream = WsStream::new(raw);
+        peer.send(Message::Binary(Bytes::from_static(b"ab"))).await.unwrap();
+        peer.send(Message::Binary(Bytes::from_static(b"cd"))).await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        let (mut reader, mut writer) = split_ws(Box::new(stream)).ok().unwrap();
+        assert_eq!(reader.fill_buf().await.unwrap(), b"b");
+        reader.consume(1);
+        assert_eq!(reader.fill_buf().await.unwrap(), b"cd");
+        reader.consume(2);
+        writer.write_all(b"up").await.unwrap();
+        assert_eq!(peer.next().await.unwrap().unwrap().into_data(), b"up"[..]);
+        peer.close(None).await.unwrap();
+        assert!(reader.fill_buf().await.unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn websocket_stream_echoes_without_explicit_flush_and_ends_on_close() {
         let (a, b) = tokio::io::duplex(1 << 20);

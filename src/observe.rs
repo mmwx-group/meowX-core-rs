@@ -374,6 +374,9 @@ impl Traffic {
     pub fn age(&self)->std::time::Duration{self.entry.started.elapsed()}
     /// 与 App 之间的读写出过错：转发的错误出在 App 那头，而不是节点那头
     pub fn app_failed(&self)->bool{self.entry.app_error.load(Relaxed)}
+    pub(crate) fn mark_app_error(&self) {
+        self.entry.app_error.store(true, Relaxed);
+    }
     pub fn outcome(&self,result:&io::Result<()>)->Option<bool>{
         if self.entry.counts.down.load(Relaxed)>0{return Some(true);}
         // 本机 fd / 缓冲区 / 内存耗尽不是节点的问题，不算它失败
@@ -518,9 +521,15 @@ impl Metered {
     ) {
         tokio::io::split(self)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn plain_tcp(&self) -> Option<(&tokio::net::TcpStream, &[u8])> {
+        let tcp = crate::transport::plain_tcp(self.stream.as_ref())?;
+        let pending = &self.prefix.get_ref()[self.prefix.position() as usize..];
+        Some((tcp, pending))
+    }
     fn app_error(&self) {
         if let Some(traffic) = &self.traffic {
-            traffic.entry.app_error.store(true, Relaxed);
+            traffic.mark_app_error();
         }
     }
     fn count(&self, n: usize, up: bool) {

@@ -6,6 +6,8 @@ use crate::{
     nat::Flow,
     observe::Metered,
     relay::{Command, Network},
+    udp::PacketSocket,
+    udp_batch::{Batch, RECEIVE_BUFFER},
 };
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -25,7 +27,9 @@ use tokio::{
 
 const MTU: usize = 1400;
 const MSS: usize = MTU - 88;
-const WINDOW: usize = 128;
+const SEND_WINDOW: usize = 128;
+const RECEIVE_WINDOW: usize = 4096;
+const APP_WRITE_SIZE: usize = 64 * 1024;
 struct Segment {
     kind: u8,
     seq: u32,
@@ -51,12 +55,22 @@ struct Received {
     bytes: Vec<u8>,
 }
 struct Wire<'a> {
-    socket: crate::udp::PacketSocket,
+    socket: PacketSocket,
     cipher: XChaCha20Poly1305,
     user: &'a str,
     id: u32,
 }
 impl Wire<'_> {
+    async fn recv(&self, batch: &mut Batch) -> io::Result<()> {
+        match &self.socket {
+            PacketSocket::Direct(socket) => batch.recv(socket).await,
+            PacketSocket::Via { incoming, .. } => {
+                let mut incoming = incoming.lock().await;
+                batch.recv_queued(&mut incoming).await
+            }
+        }
+    }
+
     async fn send(&self, seg: &Segment, ack: u32, window: usize) -> io::Result<()> {
         let mut nonce = [0u8; 24];
         random(&mut nonce)?;
@@ -181,6 +195,10 @@ pub(crate) async fn relay(
     command: Command<'_>,
 ) -> io::Result<()> {
     let socket = crate::udp::node_socket(cfg, node, net).await?;
+    if let PacketSocket::Direct(socket) = &socket {
+        // Socket buffer limits are host-specific. Keep working at the available size.
+        let _ = socket2::SockRef::from(socket).set_recv_buffer_size(RECEIVE_BUFFER);
+    }
     let user = node
         .username
         .as_deref()
@@ -228,11 +246,12 @@ pub(crate) async fn relay(
         mean: None,
         spread: 0.0,
     };
-    let mut datagram = vec![0; 65535];
+    let mut datagrams = Batch::new();
+    let mut download = Vec::new();
     let mut input = vec![0; 32768];
     loop {
         let now = Instant::now();
-        let free = WINDOW - reorder.len();
+        let free = RECEIVE_WINDOW - reorder.len();
         let mut deadline = if greeting.is_some() {
             start + Duration::from_secs(10)
         } else {
@@ -260,7 +279,7 @@ pub(crate) async fn relay(
             }
             deadline = deadline.min(p.sent + rtt.after(p.count));
         }
-        while pending.len() < cwnd.min(WINDOW - 1) && peer_window > 0 {
+        while pending.len() < cwnd.min(SEND_WINDOW - 1) && peer_window > 0 {
             let Some(segment) = queued.pop_front() else {
                 break;
             };
@@ -306,37 +325,68 @@ pub(crate) async fn relay(
                     next_send=next_send.checked_add(1).ok_or(invalid("Mieru session exhausted"))?;
                 }
             }
-            n=wire.socket.recv(&mut datagram) => {
-                let Some(packet)=wire.open(&datagram[..n?]) else {continue;};
-                received=Instant::now();
-                if packet.kind<=5 && packet.status!=0{return Err(invalid("Mieru server rejected session"));}
-                if packet.kind==11 {return Err(invalid("unsupported Mieru low-entropy packet"));}
-                if packet.kind==4 || packet.kind==5 {
-                    if packet.kind==4 {wire.send(&Segment::new(5,next_send,vec![]),next_recv,free).await?;}
-                    return app.shutdown().await;
-                }
-                if packet.kind==7 || packet.kind==9 {
-                    if packet.ack>next_send{continue;}
-                    peer_window=usize::from(packet.window).min(WINDOW);
-                    while pending.first_key_value().is_some_and(|(&seq,_)|seq<packet.ack) {
-                        let (_,item)=pending.pop_first().unwrap();rtt.sample(received-item.sent);cwnd=(cwnd+1).min(WINDOW);
+            result=wire.recv(&mut datagrams) => {
+                result?;
+                while let Some(datagram) = datagrams.pop() {
+                    let Some(packet) = wire.open(datagram) else { continue; };
+                    received = Instant::now();
+                    if packet.kind <= 5 && packet.status != 0 {
+                        return Err(invalid("Mieru server rejected session"));
                     }
-                    if packet.kind==9 {
-                        if let Some(p)=pending.get_mut(&packet.ack){p.duplicates=p.duplicates.saturating_add(1);}
+                    if packet.kind == 11 {
+                        return Err(invalid("unsupported Mieru low-entropy packet"));
+                    }
+                    if packet.kind == 4 || packet.kind == 5 {
+                        if !download.is_empty() {
+                            app.write_all(&download).await?;
+                        }
+                        if packet.kind == 4 {
+                            wire.send(&Segment::new(5, next_send, vec![]), next_recv, free).await?;
+                        }
+                        return app.shutdown().await;
+                    }
+                    if packet.kind == 7 || packet.kind == 9 {
+                        if packet.ack > next_send {
+                            continue;
+                        }
+                        peer_window = usize::from(packet.window).min(SEND_WINDOW);
+                        while pending.first_key_value().is_some_and(|(&seq, _)| seq < packet.ack) {
+                            let (_, item) = pending.pop_first().unwrap();
+                            rtt.sample(received - item.sent);
+                            cwnd = (cwnd + 1).min(SEND_WINDOW);
+                        }
+                        if packet.kind == 9 {
+                            if let Some(p) = pending.get_mut(&packet.ack) {
+                                p.duplicates = p.duplicates.saturating_add(1);
+                            }
+                            continue;
+                        }
+                    }
+                    ack_due.get_or_insert(received + Duration::from_millis(1));
+                    if packet.seq < next_recv || packet.seq - next_recv >= RECEIVE_WINDOW as u32 {
                         continue;
                     }
-                }
-                ack_due.get_or_insert(received+Duration::from_millis(1));
-                if packet.seq<next_recv || packet.seq-next_recv>=WINDOW as u32 {continue;}
-                reorder.entry(packet.seq).or_insert(packet.bytes);
-                while let Some(bytes)=reorder.remove(&next_recv) {
-                    next_recv=next_recv.checked_add(1).ok_or(invalid("Mieru peer sequence exhausted"))?;
-                    if let Some(first)=&mut greeting {
-                        first.extend_from_slice(&bytes);
-                        if let Some(size)=response_len(first)?{
-                            app.write_all(&first[size..]).await?;greeting=None;
+                    reorder.entry(packet.seq).or_insert(packet.bytes);
+                    while let Some(bytes) = reorder.remove(&next_recv) {
+                        next_recv = next_recv.checked_add(1).ok_or(invalid("Mieru peer sequence exhausted"))?;
+                        if let Some(first) = &mut greeting {
+                            first.extend_from_slice(&bytes);
+                            if let Some(size) = response_len(first)? {
+                                download.extend_from_slice(&first[size..]);
+                                greeting = None;
+                            }
+                        } else {
+                            download.extend_from_slice(&bytes);
                         }
-                    }else{app.write_all(&bytes).await?;}
+                        if download.len() >= APP_WRITE_SIZE {
+                            app.write_all(&download).await?;
+                            download.clear();
+                        }
+                    }
+                }
+                if !download.is_empty() {
+                    app.write_all(&download).await?;
+                    download.clear();
                 }
             }
             _=tokio::time::sleep_until(deadline)=>{}

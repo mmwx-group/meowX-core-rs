@@ -6,7 +6,7 @@ use crate::{
 };
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddrV4},
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -33,7 +33,9 @@ impl Codec {
             Kind::Snell if proxy.udp => Some(Self::Snell),
             Kind::Vless if proxy.flow.is_some() && port == 443 => None,
             Kind::Vmess | Kind::Vless if proxy.udp => {
-                if proxy.packet_encoding.as_deref() == Some("xudp") && proxy.flow.is_none() {
+                // Vision requires mux framing (XUDP) for UDP, even when
+                // packet-encoding was omitted on the node.
+                if proxy.flow.is_some() || proxy.packet_encoding.as_deref() == Some("xudp") {
                     Some(Self::Xudp)
                 } else {
                     Some(Self::Length)
@@ -243,9 +245,16 @@ impl Codec {
                 }
                 return Ok(match buf.first() {
                     Some(4) if n >= 7 => assoc.v4_reply(ipv4(&buf[1..])).map(|ip| (ip, 7)),
-                    Some(6) if n >= 19 => assoc
-                        .v6_reply(&buf[1..17], u16::from_be_bytes([buf[17], buf[18]]))
-                        .map(|a| (a, 19)),
+                    Some(6) if n >= 19 => {
+                        let ip = <[u8; 16]>::try_from(&buf[1..17]).unwrap();
+                        let port = u16::from_be_bytes([buf[17], buf[18]]);
+                        // Snell can return an IPv4 source in its IPv6 address format.
+                        Ipv6Addr::from(ip)
+                            .to_ipv4_mapped()
+                            .and_then(|ip| assoc.v4_reply(SocketAddrV4::new(ip, port)))
+                            .or_else(|| assoc.v6_reply(&ip, port))
+                            .map(|source| (source, 19))
+                    }
                     _ => None,
                 });
             }
@@ -329,5 +338,62 @@ pub(crate) async fn run<N: crate::relay::Network>(
     tokio::select! {
         result=crate::relay::forward(crate::observe::Metered::hop(inner),Flow{src:association.flow.src,dst:endpoint},cfg,net,crate::config::Target::Proxy(index),crate::relay::Command::Udp(codec, association.remote_name.as_deref()),Vec::new())=>result,
         result=upload=>result,result=download=>result,_=idle=>Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Config, ingress::SystemNet, udp};
+    use std::{sync::Arc, time::Duration};
+    use tokio::{net::TcpListener, time::timeout};
+
+    #[tokio::test]
+    async fn snell_v6_delivers_ipv4_mapped_udp_replies() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let flow = Flow {
+            src: "10.0.0.2:2345".parse().unwrap(),
+            dst: "192.0.2.67:4321".parse().unwrap(),
+        };
+        let cfg = serde_json::json!({
+            "proxies": [{"name":"snell", "type":"snell", "server":"127.0.0.1", "port":port,
+                         "psk":"synthetic-fixture", "version":6, "mode":"unsafe-raw", "udp":true}],
+            "rules": ["MATCH,snell"]
+        });
+        let cfg = Arc::new(Config::parse(&serde_json::to_vec(&cfg).unwrap()).unwrap());
+        let peer = tokio::spawn(async move {
+            let (mut wire, _) = listener.accept().await.unwrap();
+            let mut opening = [0; 10];
+            wire.read_exact(&mut opening).await.unwrap();
+            assert_eq!(opening, [4, 0, 0, 0, 0, 0, 3, 1, 6, 0]);
+            wire.write_all(&[4, 0, 0, 0, 0, 0, 1, 0]).await.unwrap();
+
+            let mut header = [0; 7];
+            wire.read_exact(&mut header).await.unwrap();
+            let len = u16::from_be_bytes([header[5], header[6]]);
+            let mut request = vec![0; usize::from(len)];
+            wire.read_exact(&mut request).await.unwrap();
+            assert_eq!(&request[9..], b"request");
+
+            let mut reply = vec![4, 0, 0, 0, 0, 0, 25, 6];
+            reply.extend_from_slice(&flow.dst.ip().to_ipv6_mapped().octets());
+            reply.extend_from_slice(&flow.dst.port().to_be_bytes());
+            reply.extend_from_slice(b"mapped");
+            wire.write_all(&reply).await.unwrap();
+            let _ = wire.read_u8().await;
+        });
+
+        let (mut hub, mut replies) = udp::Hub::new(1500);
+        hub.send(flow, b"request", &cfg, Arc::new(SystemNet));
+        let reply = timeout(Duration::from_secs(2), replies.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let (source, payload) = udp::parse(&reply, *flow.dst.ip()).unwrap();
+        assert_eq!(source.src, flow.dst);
+        assert_eq!(source.dst, flow.src);
+        assert_eq!(payload, b"mapped");
+        peer.abort();
     }
 }

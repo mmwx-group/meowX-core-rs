@@ -3,6 +3,7 @@ use crate::{
     config::{invalid, Config, Kind, Target},
     nat::{checksum, word, Flow},
     relay::Network,
+    udp_batch::{Batch, RECEIVE_BUFFER},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use boringtun::{
@@ -535,6 +536,7 @@ async fn udp_link(cfg: &Arc<Config>, node: &crate::config::Proxy, net: &impl Net
         return Ok(Link::Routed(crate::udp::packet_socket(cfg,parent,(ip,node.port).into(),net).await?, ip));
     }
     let raw = unbound(ip)?;
+    let _ = socket2::SockRef::from(&raw).set_recv_buffer_size(RECEIVE_BUFFER);
     net.protect_to(crate::socket::handle(&raw), ip)?;
     let socket = UdpSocket::from_std(raw)?;
     socket.connect((ip, node.port)).await?;
@@ -1295,6 +1297,7 @@ pub(crate) async fn transfer_session(
     let mut sweep = Instant::now();
     let mut output = vec![0; 65536 + 64];
     let mut input = vec![0; 65536];
+    let mut batch = matches!(link, Link::Udp(..)).then(Batch::new);
     loop {
         let old_socket = match &link {
             Link::Mesh {
@@ -1364,10 +1367,18 @@ pub(crate) async fn transfer_session(
                     Err(_)=>{if let Link::Mesh{previous,..}=&mut link{*previous=None;}continue;}
                 }
             }
-            count=link.recv(&mut input)=>{
-                let (n,via)=count?;if n<4{continue}input[1..4].fill(0);
-                let result=tunnel.decapsulate(source,&input[..n],&mut output);
-                if matches!(&result,TunnResult::WriteToTunnelV4(..)|TunnResult::WriteToTunnelV6(..)) || (input[0]==2 && matches!(&result,TunnResult::WriteToNetwork(_))){
+            packet=async {
+                if let (Some(batch), Link::Udp(socket, _)) = (&mut batch, &link) {
+                    return batch.next(socket).await.map(|packet| (packet, Via::Derp));
+                }
+                let (n, via) = link.recv(&mut input).await?;
+                Ok::<_, io::Error>((&mut input[..n], via))
+            }=>{
+                let (packet, via) = packet?;
+                if packet.len() < 4 { continue; }
+                packet[1..4].fill(0);
+                let result=tunnel.decapsulate(source,packet,&mut output);
+                if matches!(&result,TunnResult::WriteToTunnelV4(..)|TunnResult::WriteToTunnelV6(..)) || (packet[0]==2 && matches!(&result,TunnResult::WriteToNetwork(_))){
                     link.authenticated(via);
                     if via == Via::Direct {
                         if let Link::Mesh{direct:Some(path), previous,..}=&mut link {
