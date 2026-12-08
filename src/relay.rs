@@ -909,7 +909,7 @@ async fn stream_relay(
     };
     let chained = !matches!(source, WireSource::Direct);
     let record_switch = proxy
-        .filter(|p| (p.flow.is_some() && udp.is_none()) || p.kind == Kind::Miu)
+        .filter(|p| p.flow.is_some() || p.kind == Kind::Miu)
         .map(|_| std::sync::Arc::<crate::record_tls::Switch>::default());
     let plain_tcp_trojan = udp.is_none() && proxy.is_some_and(|p| {
         p.kind == Kind::Trojan && matches!(p.carrier, crate::carrier::Carrier::Tcp) && p.transport.is_some()

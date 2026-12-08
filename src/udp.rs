@@ -92,6 +92,7 @@ struct SessionKey {
 // Allow a scheduling burst without letting a slow uplink accumulate unbounded payloads.
 // The process-wide budget is charged before copying and released with the datagram.
 const ASSOCIATION_BURST: usize = 128;
+const SNELL_V6_BURST: usize = 512;
 static QUEUED_BYTES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
     std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)));
 static QUEUE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -817,7 +818,15 @@ impl Hub {
             }
         };
         let cfg = cfg.clone();
-        let (tx, rx) = mpsc::channel(ASSOCIATION_BURST);
+        let burst = match (relay, index) {
+            (Relay::Stream(crate::datagram::Codec::Snell), Some(i))
+                if cfg.proxies[i].version == Some(6) =>
+            {
+                SNELL_V6_BURST
+            }
+            _ => ASSOCIATION_BURST,
+        };
+        let (tx, rx) = mpsc::channel(burst);
         let _ = tx.try_send(packet);
         self.connections.insert(key, tx);
         let replies = self.returned.clone();

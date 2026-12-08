@@ -1,7 +1,6 @@
 use crate::{config::invalid, transport::BoxStream};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
     future::Future,
     io,
     sync::{
@@ -12,28 +11,42 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    sync::{mpsc, Mutex as AsyncMutex},
+    sync::mpsc,
     time::timeout,
 };
 
 /// How long a stream whose app side has finished uploading is kept open without any download
 /// activity (same as the Swift core's half-close grace).
 const HALF_CLOSE_IDLE: Duration = Duration::from_secs(30);
+const MAX_IDLE_SESSIONS: usize = 4;
 
 type Payload = io::Result<Vec<u8>>;
 struct State {
-    streams: HashMap<u32, mpsc::Sender<Payload>>,
+    active: Option<(u32, mpsc::Sender<Payload>)>,
     next: u32,
     closed: bool,
 }
-#[derive(Clone)]
+impl State {
+    fn remove(&mut self, id: u32) -> Option<mpsc::Sender<Payload>> {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|(active, _)| *active == id)
+        {
+            self.active.take().map(|(_, sender)| sender)
+        } else {
+            None
+        }
+    }
+}
 struct Session {
     state: Arc<Mutex<State>>,
     send: mpsc::Sender<Vec<u8>>,
+    driver: tokio::task::AbortHandle,
 }
 #[derive(Default)]
 pub struct Pool {
-    session: AsyncMutex<Option<Session>>,
+    idle: Mutex<Vec<Session>>,
 }
 struct Channel {
     id: u32,
@@ -68,13 +81,13 @@ impl Session {
         let (mut input, mut output) = tokio::io::split(stream);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(32);
         let state = Arc::new(Mutex::new(State {
-            streams: HashMap::new(),
+            active: None,
             next: 1,
             closed: false,
         }));
         let shared = state.clone();
         let feedback = tx.downgrade();
-        tokio::spawn(async move {
+        let driver = tokio::spawn(async move {
             let writer = async {
                 while let Some(data) = rx.recv().await {
                     output.write_all(&data).await?;
@@ -91,17 +104,23 @@ impl Session {
                     input.read_exact(&mut data).await?;
                     match header[0] {
                         2 => {
-                            let tx = shared.lock().unwrap().streams.get(&id).cloned();
+                            let tx = shared
+                                .lock()
+                                .unwrap()
+                                .active
+                                .as_ref()
+                                .filter(|(active, _)| *active == id)
+                                .map(|(_, sender)| sender.clone());
                             if let Some(tx) = tx {
                                 let _ = tx.send(Ok(data)).await;
                             }
                         }
                         3 => {
-                            shared.lock().unwrap().streams.remove(&id);
+                            shared.lock().unwrap().remove(id);
                         }
                         5 => return Err::<(), _>(invalid("AnyTLS peer closed session")),
                         7 if !data.is_empty() => {
-                            let tx = shared.lock().unwrap().streams.remove(&id);
+                            let tx = shared.lock().unwrap().remove(id);
                             if let Some(tx) = tx {
                                 let _ = tx.send(Err(invalid("AnyTLS refused stream"))).await;
                             }
@@ -119,7 +138,7 @@ impl Session {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
                     let mut state = shared.lock().unwrap();
-                    if state.streams.is_empty() {
+                    if state.active.is_none() {
                         state.closed = true;
                         break;
                     }
@@ -128,39 +147,83 @@ impl Session {
             tokio::select! {_ = writer=>{}, _ = reader=>{}, _ = idle=>{}}
             let mut state = shared.lock().unwrap();
             state.closed = true;
-            state.streams.clear();
+            state.active = None;
         });
-        Ok(Self { state, send: tx })
+        Ok(Self {
+            state,
+            send: tx,
+            driver: driver.abort_handle(),
+        })
     }
-    fn reserve(&self) -> Option<Channel> {
+    fn reserve(self) -> Option<Channel> {
         let mut state = self.state.lock().unwrap();
-        if state.closed || state.next == u32::MAX {
+        if state.closed || state.active.is_some() || state.next == u32::MAX {
             return None;
         }
         let id = state.next;
         state.next += 1;
         let (tx, recv) = mpsc::channel(8);
-        state.streams.insert(id, tx);
+        state.active = Some((id, tx));
+        drop(state);
         Some(Channel {
             id,
-            session: self.clone(),
+            session: self,
             recv,
         })
     }
 }
-impl Drop for Channel {
+impl Drop for Session {
     fn drop(&mut self) {
-        self.session.state.lock().unwrap().streams.remove(&self.id);
-        let tx = self.session.send.clone();
-        let fin = frame(3, self.id, &[]);
-        if let Err(mpsc::error::TrySendError::Full(fin)) = tx.try_send(fin) {
-            tokio::spawn(async move {
-                let _ = tx.send(fin).await;
-            });
-        }
+        self.driver.abort();
     }
 }
 impl Pool {
+    fn take_idle(&self) -> Option<Channel> {
+        let mut idle = self.idle.lock().unwrap();
+        while let Some(session) = idle.pop() {
+            if let Some(channel) = session.reserve() {
+                return Some(channel);
+            }
+        }
+        None
+    }
+
+    fn return_idle(&self, channel: Channel) {
+        let Channel { id, session, .. } = channel;
+        // Queue the old FIN before releasing the session for another SYN.
+        // A cancelled or failed flow drops the session and closes its TLS wire.
+        if session.state.lock().unwrap().closed || session.send.try_send(frame(3, id, &[])).is_err()
+        {
+            return;
+        }
+        let mut idle = self.idle.lock().unwrap();
+        if idle.len() < MAX_IDLE_SESSIONS {
+            idle.push(session);
+        }
+    }
+
+    async fn open<F>(&self, address: Vec<u8>, password: &str, connect: F) -> io::Result<Channel>
+    where
+        F: Future<Output = io::Result<BoxStream>>,
+    {
+        timeout(Duration::from_secs(10), async {
+            // A busy stream owns its TLS session. A full receive queue on
+            // that session can backpressure only that stream.
+            let channel = match self.take_idle() {
+                Some(c) => c,
+                None => Session::start(connect.await?, password)
+                    .await?
+                    .reserve()
+                    .ok_or(invalid("AnyTLS session closed"))?,
+            };
+            let mut opening = frame(1, channel.id, &[]);
+            opening.extend(frame(2, channel.id, &address));
+            send(&channel.session.send, opening).await?;
+            Ok(channel)
+        })
+        .await?
+    }
+
     pub async fn relay<F>(
         &self,
         mut client: crate::observe::Metered,
@@ -171,28 +234,11 @@ impl Pool {
     where
         F: Future<Output = io::Result<BoxStream>>,
     {
-        let mut channel = timeout(Duration::from_secs(10), async {
-            let mut holder = self.session.lock().await;
-            let channel = match holder.as_ref().and_then(Session::reserve) {
-                Some(c) => c,
-                None => {
-                    let session = Session::start(connect.await?, password).await?;
-                    let c = session.reserve().ok_or(invalid("AnyTLS session closed"))?;
-                    *holder = Some(session);
-                    c
-                }
-            };
-            // Keep SYN and the address-only first PSH together, in stream-ID order.
-            let mut opening = frame(1, channel.id, &[]);
-            opening.extend(frame(2, channel.id, &address));
-            send(&channel.session.send, opening).await?;
-            Ok::<_, io::Error>(channel)
-        })
-        .await??;
+        let mut channel = self.open(address, password, connect).await?;
         let (mut app_read, mut app_write) = client.split();
         let tx = &channel.session.send;
         let id = channel.id;
-        // AnyTLS has no half-close: FIN (sent when `channel` drops) ends both directions. When the app
+        // AnyTLS has no half-close: FIN ends both directions. When the app
         // finishes its upload first (request sent, write side shut down), keep the stream open so the
         // reply can still arrive, until the server ends it or nothing has come down for HALF_CLOSE_IDLE.
         let started = Instant::now();
@@ -224,7 +270,14 @@ impl Pool {
             }
             app_write.shutdown().await
         };
-        tokio::select! {res=upload=>res,res=download=>res}
+        tokio::select! {
+            result = upload => result,
+            result = download => {
+                result?;
+                self.return_idle(channel);
+                Ok(())
+            }
+        }
     }
 }
 
@@ -243,6 +296,93 @@ mod tests {
             u32::from_be_bytes(header[1..5].try_into().unwrap()),
             data,
         ))
+    }
+
+    async fn read_opening(wire: &mut tokio::io::DuplexStream, id: u32) {
+        assert_eq!(read_frame(wire).await.unwrap(), (1, id, vec![]));
+        assert_eq!(read_frame(wire).await.unwrap(), (2, id, vec![42]));
+    }
+
+    #[tokio::test]
+    async fn slow_download_does_not_block_another_connection() {
+        timeout(Duration::from_secs(2), async {
+            let pool = Pool::default();
+            let (first_wire, mut first_peer) = duplex(4096);
+            let slow = tokio::spawn(async move {
+                first_peer.read_exact(&mut [0; 34]).await.unwrap();
+                assert_eq!(read_frame(&mut first_peer).await.unwrap().0, 4);
+                read_opening(&mut first_peer, 1).await;
+                for _ in 0..32 {
+                    if first_peer
+                        .write_all(&frame(2, 1, &[42; 512]))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let first = pool
+                .open(vec![42], "pw", async {
+                    Ok(Box::new(first_wire) as BoxStream)
+                })
+                .await
+                .unwrap();
+            while first.recv.len() < 8 {
+                tokio::task::yield_now().await;
+            }
+
+            let (second_wire, mut second_peer) = duplex(4096);
+            let fast = tokio::spawn(async move {
+                second_peer.read_exact(&mut [0; 34]).await.unwrap();
+                assert_eq!(read_frame(&mut second_peer).await.unwrap().0, 4);
+                read_opening(&mut second_peer, 1).await;
+                second_peer.write_all(&frame(2, 1, b"pong")).await.unwrap();
+            });
+            let mut second = pool
+                .open(vec![42], "pw", async {
+                    Ok(Box::new(second_wire) as BoxStream)
+                })
+                .await
+                .unwrap();
+            assert_eq!(second.recv.recv().await.unwrap().unwrap(), b"pong");
+            drop(first);
+            slow.await.unwrap();
+            fast.await.unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn idle_session_reuses_wire_after_peer_fin() {
+        timeout(Duration::from_secs(2), async {
+            let pool = Pool::default();
+            let (core, mut peer) = duplex(4096);
+            let server = tokio::spawn(async move {
+                peer.read_exact(&mut [0; 34]).await.unwrap();
+                assert_eq!(read_frame(&mut peer).await.unwrap().0, 4);
+                read_opening(&mut peer, 1).await;
+                peer.write_all(&frame(3, 1, &[])).await.unwrap();
+                assert_eq!(read_frame(&mut peer).await.unwrap(), (3, 1, vec![]));
+                read_opening(&mut peer, 2).await;
+                peer.write_all(&frame(2, 2, b"reused")).await.unwrap();
+            });
+            let mut first = pool
+                .open(vec![42], "pw", async { Ok(Box::new(core) as BoxStream) })
+                .await
+                .unwrap();
+            assert!(first.recv.recv().await.is_none());
+            pool.return_idle(first);
+            let mut second = pool
+                .open(vec![42], "pw", async { panic!("idle wire was not reused") })
+                .await
+                .unwrap();
+            assert_eq!(second.recv.recv().await.unwrap().unwrap(), b"reused");
+            server.await.unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     /// The app sends its request and shuts down its write side at once (`nc`, some HTTP/1.0 clients).
@@ -287,7 +427,10 @@ mod tests {
         app.shutdown().await.unwrap();
         let mut reply = Vec::new();
         app.read_to_end(&mut reply).await.unwrap();
-        assert!(server.await.unwrap(), "stream was closed before the reply was sent");
+        assert!(
+            server.await.unwrap(),
+            "stream was closed before the reply was sent"
+        );
         assert_eq!(reply, b"pong");
         relay.await.unwrap().unwrap();
     }

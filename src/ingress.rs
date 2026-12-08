@@ -287,6 +287,8 @@ async fn udp_associate(
     }
     let local=canonical(control.local_addr()?);
     let socket=UdpSocket::bind(SocketAddr::new(local.ip(),0)).await?;
+    // Preserve bursts that arrive while the SOCKS relay is waiting to run.
+    let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(crate::udp_batch::RECEIVE_BUFFER);
     let mut ready=vec![5,0,0];
     match local.ip() {
         std::net::IpAddr::V4(ip)=>{ready.push(1);ready.extend(ip.octets());}
