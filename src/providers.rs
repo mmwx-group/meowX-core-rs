@@ -154,7 +154,7 @@ impl Provider {
     fn decode(&self, data: Option<&[u8]>) -> io::Result<(Contents, usize)> {
         match self.kind {
             Kind::Rule => {
-                let (set, count) = Set::decode(&self.cfg, data)?;
+                let (set, count) = Set::decode(&self.name, &self.cfg, data)?;
                 Ok((Contents::Rule(set), count))
             }
             Kind::Proxy => {
