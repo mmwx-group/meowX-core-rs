@@ -639,9 +639,8 @@ fn start_with(
     let nat = Nat::new(ip, listener.local_addr()?.port());
     // 收发包的主循环跑在 meow-rust-tun 线程（block_on），每条连接的转发、TLS、AEAD 分到 worker 上。
     // 以前整个数据面挤在一个线程，JNI 一卡所有流一起卡
-    let workers = thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(workers)
+        .worker_threads(crate::runtime::worker_threads(4))
         .thread_name("meow-rust-tun-worker")
         .enable_all()
         .build()?;
