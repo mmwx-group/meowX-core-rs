@@ -22,7 +22,7 @@ pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
     #[cfg(target_os = "linux")]
     runtime.on_thread_start(crate::splice::prepare_thread);
     runtime
-        .worker_threads(2)
+        .worker_threads(crate::runtime::worker_threads(2))
         .enable_all()
         .build()
         .expect("Rust control runtime")

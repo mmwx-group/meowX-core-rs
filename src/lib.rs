@@ -73,6 +73,7 @@ mod relay;
 #[cfg(target_os = "linux")]
 mod splice;
 mod ruleset;
+mod runtime;
 mod shadowsocks;
 mod smux;
 mod snell;
