@@ -3,16 +3,24 @@ use crate::{
     config::invalid,
     transport::{BoxStream, Tls},
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, Version};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
+};
 use tokio::{
-    io::{AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf},
     sync::{mpsc, oneshot},
+    task::JoinHandle,
     time::timeout,
 };
 #[path = "xhttp_pool.rs"]
@@ -165,6 +173,9 @@ impl Plan {
     }
     pub fn stream(self: &Arc<Self>, factory: Factory, share: bool) -> BoxStream {
         let plan = self.clone();
+        if self.mode == Mode::One && self.up.h2 {
+            return plan.h2_stream_one(factory, share);
+        }
         pipe(move |app| async move {
             let mut id = [0; 16];
             SystemRandom::new()
@@ -189,18 +200,11 @@ impl Plan {
                 None
             };
             if plan.mode == Mode::One {
-                if let Some(session) = &up_h3 {
-                    return session
-                        .request(up.request("POST", "", None)?, &mut input, &mut output)
-                        .await;
-                }
-                let (resp, mut tx) = up
-                    .h2_request(up_h2.as_ref().unwrap().clone(), "POST", "", false, None)
-                    .await?;
-                let upload = send_stream(&mut input, &mut tx);
-                let download = receive_h2(resp, &mut output);
-                tokio::try_join!(upload, download)?;
-                return Ok(());
+                return up_h3
+                    .as_ref()
+                    .ok_or(invalid("missing XHTTP/3 session"))?
+                    .request(up.request("POST", "", None)?, &mut input, &mut output)
+                    .await;
             }
             let down_h2 = if !down.h2 {
                 None
@@ -305,6 +309,29 @@ impl Plan {
             };
             tokio::try_join!(upload, download)?;
             Ok(())
+        })
+    }
+
+    fn h2_stream_one(self: Arc<Self>, factory: Factory, share: bool) -> BoxStream {
+        let (app, mut input) = tokio::io::duplex(64 * 1024);
+        let (frames, output) = mpsc::channel(8);
+        let job = tokio::spawn(async move {
+            let session = self.up.h2_session(&factory, share).await?;
+            let (response, mut send) = self
+                .up
+                .h2_request(session.clone(), "POST", "", false, None)
+                .await?;
+            let upload = send_stream(&mut input, &mut send);
+            let download = receive_h2_frames(response, frames);
+            tokio::try_join!(upload, download)?;
+            Ok(())
+        });
+        Box::new(H2StreamOne {
+            app,
+            output,
+            pending: Bytes::new(),
+            job,
+            ended: false,
         })
     }
 }
@@ -626,11 +653,7 @@ async fn receive_h2(
     resp: h2::client::ResponseFuture,
     out: &mut (impl AsyncWrite + Unpin),
 ) -> io::Result<()> {
-    let resp = resp.await.map_err(io::Error::other)?;
-    if resp.status() != 200 {
-        return Err(invalid("XHTTP request refused"));
-    }
-    let mut body = resp.into_body();
+    let mut body = h2_response_body(resp).await?;
     while let Some(chunk) = body.data().await {
         let b = chunk.map_err(io::Error::other)?;
         out.write_all(&b).await?;
@@ -639,4 +662,163 @@ async fn receive_h2(
             .map_err(io::Error::other)?;
     }
     out.shutdown().await
+}
+
+async fn h2_response_body(response: h2::client::ResponseFuture) -> io::Result<h2::RecvStream> {
+    let response = response.await.map_err(io::Error::other)?;
+    if response.status() != 200 {
+        return Err(invalid("XHTTP request refused"));
+    }
+    Ok(response.into_body())
+}
+
+// Transfer ownership of H2 DATA to the reader. The bounded queue lets the
+// receiver continue while the application waits for its local socket.
+async fn receive_h2_frames(
+    response: h2::client::ResponseFuture,
+    frames: mpsc::Sender<Bytes>,
+) -> io::Result<()> {
+    let mut body = h2_response_body(response).await?;
+    while let Some(frame) = body.data().await {
+        let bytes = frame.map_err(io::Error::other)?;
+        let size = bytes.len();
+        if frames.send(bytes).await.is_err() {
+            break;
+        }
+        body.flow_control()
+            .release_capacity(size)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+struct H2StreamOne {
+    app: DuplexStream,
+    output: mpsc::Receiver<Bytes>,
+    pending: Bytes,
+    job: JoinHandle<io::Result<()>>,
+    ended: bool,
+}
+
+impl Drop for H2StreamOne {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+
+impl AsyncRead for H2StreamOne {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = out.filled().len();
+        while out.remaining() > 0 {
+            if self.pending.is_empty() {
+                match self.output.poll_recv(cx) {
+                    Poll::Ready(Some(bytes)) => {
+                        self.pending = bytes;
+                        continue;
+                    }
+                    Poll::Ready(None) => {
+                        if !self.ended && out.filled().len() == before {
+                            if let Poll::Ready(result) = Pin::new(&mut self.job).poll(cx) {
+                                self.ended = true;
+                                return Poll::Ready(result.map_err(io::Error::other)?);
+                            }
+                        }
+                        break;
+                    }
+                    Poll::Pending if out.filled().len() == before => return Poll::Pending,
+                    Poll::Pending => break,
+                }
+            }
+            let n = out.remaining().min(self.pending.len());
+            out.put_slice(&self.pending[..n]);
+            self.pending.advance(n);
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncWrite for H2StreamOne {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.app).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.app).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.app).poll_shutdown(cx)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::future::poll_fn;
+
+    #[tokio::test]
+    async fn h2_stream_one_queues_partial_data_and_releases_window_capacity() {
+        let exchange = async {
+            let (client, server) = tokio::io::duplex(8192);
+            let serving = tokio::spawn(async move {
+                let mut server = h2::server::handshake(server).await.unwrap();
+                let (_, mut tx) = server.accept().await.unwrap().unwrap();
+                let driver =
+                    tokio::spawn(async move { poll_fn(|cx| server.poll_closed(cx)).await });
+                let mut out = tx.send_response(http::Response::new(()), false).unwrap();
+                send_h2(&mut out, Bytes::from(vec![7; 160_000]))
+                    .await
+                    .unwrap();
+                out.send_data(Bytes::new(), true).unwrap();
+                driver
+            });
+            let (sender, conn) = h2::client::Builder::new()
+                .initial_window_size(1024)
+                .handshake::<_, Bytes>(client)
+                .await
+                .unwrap();
+            let client_driver = tokio::spawn(conn);
+            let req = Request::post("https://example.test/bench/")
+                .body(())
+                .unwrap();
+            let (response, _) = sender
+                .ready()
+                .await
+                .unwrap()
+                .send_request(req, true)
+                .unwrap();
+            let (app, _unused) = tokio::io::duplex(64);
+            let (frames, output) = mpsc::channel(2);
+            let job = tokio::spawn(receive_h2_frames(response, frames));
+            let mut stream = H2StreamOne {
+                app,
+                output,
+                pending: Bytes::new(),
+                job,
+                ended: false,
+            };
+            let mut total = 0;
+            let mut buf = [0; 183];
+            loop {
+                let n = stream.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                assert!(buf[..n].iter().all(|b| *b == 7));
+                total += n;
+            }
+            assert_eq!(total, 160_000);
+            serving.await.unwrap().abort();
+            client_driver.abort();
+        };
+        timeout(Duration::from_secs(3), exchange).await.unwrap();
+    }
 }

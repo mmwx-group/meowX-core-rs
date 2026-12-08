@@ -1,6 +1,7 @@
 //! Snell v6 default-mode profile, derived once from a node's password.
 use blake2::{digest::consts::U32, Blake2b, Digest};
 use std::time::Duration;
+pub(super) const MAX_PREFIX: usize = 128;
 const GAMMA: u64 = 0x9e3779b97f4a7c15;
 const MUL: u64 = 0xd6e8feb86659fd93;
 const SEED: [u8; 24] = [
@@ -84,7 +85,7 @@ impl Profile {
         };
         let range = |domain, lo, hi| {
             let a = p.pick(14, domain, lo, hi);
-            (a, (a + p.pick(15, domain, 16, 160)).min(128))
+            (a, (a + p.pick(15, domain, 16, 160)).min(MAX_PREFIX))
         };
         let (lo, hi) = range(0x7053, 16, 96);
         p.prefix = range(0, 8, 80);
@@ -130,7 +131,8 @@ impl Profile {
         std::array::from_fn(|i| block[self.positions[i]] ^ self.mask[i])
     }
     pub fn salt_block(&self, salt: &[u8; 16]) -> Vec<u8> {
-        let mut block = self.fill(u32::MAX, self.salt_len);
+        let mut block = vec![0; self.salt_len];
+        self.fill(u32::MAX, &mut block);
         for (i, b) in salt.iter().enumerate() {
             block[self.positions[i]] = *b ^ self.mask[i];
         }
@@ -164,24 +166,22 @@ impl Profile {
             }
         }
     }
-    fn bytes(&self, label: u32, seq: u32, n: usize) -> Vec<u8> {
+    fn fill_bytes(&self, label: u32, seq: u32, buf: &mut [u8]) {
         let mut state = self.ns(label)
             ^ (seq as u64)
                 .wrapping_mul(MUL)
                 .wrapping_add(0xb57de1f3f82cb33f)
             ^ (label as u64).wrapping_mul(0xa24baed4963ee407)
-            ^ (n as u64)
+            ^ (buf.len() as u64)
                 .wrapping_mul(0x165667b19e3779f9)
                 .wrapping_add(0x0d4cd3e7b14a36d7);
-        let mut buf = vec![0; n];
         for part in buf.chunks_mut(8) {
             state = state.wrapping_add(GAMMA);
             part.copy_from_slice(&mix64(state).to_le_bytes()[..part.len()]);
         }
-        buf
     }
-    pub fn fill(&self, seq: u32, n: usize) -> Vec<u8> {
-        let mut out = self.bytes(0, seq, n);
+    pub fn fill(&self, seq: u32, out: &mut [u8]) {
+        self.fill_bytes(0, seq, out);
         match self.raw(6, 0, 0) & 3 {
             0 => {
                 let lo = self.pick(12, 0, 24, 41);
@@ -219,7 +219,8 @@ impl Profile {
             _ => {
                 let g = self.pick(6, 5, 1, 8);
                 let period = self.pick(6, 6, 7, 23);
-                let motif = self.bytes(2, seq, 32);
+                let mut motif = [0; 32];
+                self.fill_bytes(2, seq, &mut motif);
                 for (i, v) in out.iter_mut().enumerate() {
                     let offset = i % period;
                     if offset < period - 3 {
@@ -230,7 +231,6 @@ impl Profile {
                 }
             }
         }
-        out
     }
     pub fn padding(&self, seq: u32, n: usize, prefix: usize) -> usize {
         let mut pad = 0;

@@ -18,7 +18,10 @@ use std::{
 };
 use tokio::task::JoinHandle;
 pub static RT: LazyLock<tokio::runtime::Runtime> = LazyLock::new(|| {
-    tokio::runtime::Builder::new_multi_thread()
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(target_os = "linux")]
+    runtime.on_thread_start(crate::splice::prepare_thread);
+    runtime
         .worker_threads(2)
         .enable_all()
         .build()

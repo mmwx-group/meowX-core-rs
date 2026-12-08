@@ -25,6 +25,8 @@ use tokio::{
     task::JoinSet,
 };
 const LOCAL: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
+const RX_BATCH: usize = 32;
+const WG_TCP_QUEUE: usize = 512;
 type Clients = Arc<Mutex<HashMap<(u16, bool), mpsc::Sender<Vec<u8>>>>>;
 struct Peer {
     tx: mpsc::Sender<Vec<u8>>,
@@ -64,12 +66,17 @@ fn peer(cfg: &Arc<Config>, index: usize, inbound: bool) -> Arc<Peer> {
     let clients: Clients = Default::default();
     let dispatch = clients.clone();
     tasks.spawn(async move {
-        while let Some(p) = rx.recv().await {
-            if let Some((flow, udp, _, _)) = crate::wireguard::endpoints(&p) {
+        let mut batch = Vec::with_capacity(RX_BATCH);
+        while rx.recv_many(&mut batch, RX_BATCH).await != 0 {
+            let clients = dispatch.lock().unwrap();
+            for p in batch.drain(..) {
+                let Some((flow, udp, _, _)) = crate::wireguard::endpoints(&p) else {
+                    continue;
+                };
                 if flow.dst.ip() == std::net::IpAddr::V4(LOCAL)
                     || flow.dst.ip() == std::net::IpAddr::V6(crate::wireguard::LOCAL6)
                 {
-                    if let Some(ch) = dispatch.lock().unwrap().get(&(flow.dst.port(), udp)) {
+                    if let Some(ch) = clients.get(&(flow.dst.port(), udp)) {
                         let _ = ch.try_send(p);
                     }
                 }
@@ -198,7 +205,12 @@ fn allocate(
             break n;
         }
     };
-    let (tx, rx) = mpsc::channel(64);
+    let capacity = if !udp && cfg.proxies[index].kind == Kind::Wireguard {
+        WG_TCP_QUEUE
+    } else {
+        64
+    };
+    let (tx, rx) = mpsc::channel(capacity);
     clients.insert((num, udp), tx);
     drop(clients);
     Ok((Port { p, num, udp }, rx))
@@ -348,6 +360,7 @@ async fn drive(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut established = false;
     let mut data = [0; 16384];
+    let mut batch = Vec::with_capacity(RX_BATCH);
     let mut app_eof = false;
     let mut peer_eof = false;
     loop {
@@ -384,7 +397,10 @@ async fn drive(
         tokio::select! {
             _=tokio::time::sleep_until(deadline), if accepting && !established => return Ok(()),
             n=app.read(&mut data[..room]),if !app_eof && room>0 && s.can_send()=>{let n=n?;if n==0{app_eof=true;s.close()}else{s.send_slice(&data[..n]).map_err(io::Error::other)?;}},
-            p=rx.recv()=>{let Some(p)=p else{return Ok(())};dev.incoming.push_back(p);},
+            n=rx.recv_many(&mut batch, RX_BATCH)=>{
+                if n == 0 { return Ok(()); }
+                dev.incoming.extend(batch.drain(..));
+            },
             _=tokio::time::sleep(delay)=>{},
         }
     }

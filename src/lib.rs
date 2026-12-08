@@ -70,6 +70,8 @@ mod record_reader;
 mod record_tls;
 mod cooperative_read;
 mod relay;
+#[cfg(target_os = "linux")]
+mod splice;
 mod ruleset;
 mod shadowsocks;
 mod smux;
@@ -81,6 +83,7 @@ mod ssh;
 mod subscription;
 mod tailscale;
 mod udp;
+mod udp_batch;
 mod vision;
 mod vless_encryption;
 mod vmess;
@@ -89,6 +92,7 @@ mod xhttp;
 
 #[cfg(test)]
 mod tests;
+mod tls_stream;
 mod transport;
 
 #[cfg(test)]

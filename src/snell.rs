@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     sync::oneshot,
 };
 
@@ -51,14 +51,11 @@ impl Records {
             .seq
             .checked_add(1)
             .ok_or(invalid("Snell record sequence exhausted"))?;
-        let prefix = self
+        let prefix_len = self.profile.as_deref().map_or(0, |p| p.prefix(seq));
+        let pad = self
             .profile
             .as_deref()
-            .map(|p| p.fill(seq, p.prefix(seq)))
-            .unwrap_or_default();
-        let pad = self.profile.as_deref().map_or(legacy_padding, |p| {
-            p.padding(seq, plain.len(), prefix.len())
-        });
+            .map_or(legacy_padding, |p| p.padding(seq, plain.len(), prefix_len));
         let mut header = [4, 0, 0, 0, 0, 0, 0];
         header[3..5].copy_from_slice(&(pad as u16).to_be_bytes());
         header[5..].copy_from_slice(&(plain.len() as u16).to_be_bytes());
@@ -67,18 +64,31 @@ impl Records {
             out.extend_from_slice(plain);
             return Ok(());
         };
-        out.extend_from_slice(&prefix);
-        cipher.seal_with(&header, &prefix, out)?;
-        let start = out.len();
         if let Some(profile) = &self.profile {
-            let padding = profile.fill(seq, pad);
-            out.extend_from_slice(&padding);
+            let start = out.len();
+            let body_len = if plain.is_empty() {
+                0
+            } else {
+                plain.len() + 16
+            };
+            out.resize(start + prefix_len + 23 + pad + body_len, 0);
+            let (prefix, record) = out[start..].split_at_mut(prefix_len);
+            let (sealed_header, record) = record.split_at_mut(23);
+            let (padding, body) = record.split_at_mut(pad);
+            profile.fill(seq, prefix);
+            profile.fill(seq, padding);
+            sealed_header[..7].copy_from_slice(&header);
+            cipher.seal_record_part(sealed_header, prefix)?;
             if !plain.is_empty() {
-                cipher.seal_with(plain, &padding, out)?;
-                let (p, c) = out[start..].split_at_mut(pad);
-                profile.mix(seq, p, c);
+                body[..plain.len()].copy_from_slice(plain);
+                cipher.seal_record_part(body, padding)?;
+                profile.mix(seq, padding, body);
             }
-        } else if !plain.is_empty() {
+            return Ok(());
+        }
+        cipher.seal(&header, out)?;
+        let start = out.len();
+        if !plain.is_empty() {
             out.resize(start + pad, 0);
             if pad > 0 {
                 SystemRandom::new()
@@ -103,28 +113,21 @@ impl Records {
             .seq
             .checked_add(1)
             .ok_or(invalid("Snell record sequence exhausted"))?;
-        let mut prefix = vec![0; self.profile.as_deref().map_or(0, |p| p.prefix(seq))];
-        let mut header = [0; 23];
+        let prefix_len = self.profile.as_deref().map_or(0, |p| p.prefix(seq));
+        let mut prefix_and_header = [0; profile::MAX_PREFIX + 23];
         let hlen = if self.cipher.is_some() { 23 } else { 7 };
+        let wire_header = &mut prefix_and_header[..prefix_len + hlen];
         // EOF at a record boundary is a valid remote half-close.
-        let first = if prefix.is_empty() {
-            &mut header[..1]
-        } else {
-            &mut prefix[..1]
-        };
-        if rr.read(first).await? == 0 {
+        let n = rr.read(wire_header).await?;
+        if n == 0 {
             return Ok(None);
         }
-        if prefix.is_empty() {
-            rr.read_exact(&mut header[1..hlen]).await?;
-        } else {
-            rr.read_exact(&mut prefix[1..]).await?;
-            rr.read_exact(&mut header[..hlen]).await?;
-        }
+        rr.read_exact(&mut wire_header[n..]).await?;
+        let (prefix, header) = wire_header.split_at_mut(prefix_len);
         let h = if let Some(cipher) = &mut self.cipher {
-            cipher.open_with(&mut header[..hlen], &prefix)?
+            cipher.open_with(header, prefix)?
         } else {
-            &header[..hlen]
+            header
         };
         if h[0] != 4 {
             return Err(invalid("invalid Snell record header"));
@@ -209,6 +212,49 @@ impl Pool {
     }
 }
 
+fn datagram_len(value: u16, limit: usize) -> io::Result<usize> {
+    let len = usize::from(value);
+    if len == 0 || len > limit {
+        return Err(invalid("invalid Snell datagram length"));
+    }
+    Ok(len)
+}
+
+async fn upload_udp(
+    app: &mut (impl AsyncRead + Unpin),
+    remote: &mut (impl AsyncWrite + Unpin),
+    encoder: &mut Records,
+    limit: usize,
+) -> io::Result<()> {
+    let mut app = BufReader::with_capacity(64 * 1024, app);
+    let mut first = vec![0; limit];
+    let mut wire = Vec::new();
+    loop {
+        let len = datagram_len(app.read_u16().await?, limit)?;
+        app.read_exact(&mut first[..len]).await?;
+        wire.clear();
+        encoder.encode(&first[..len], 0, &mut wire)?;
+
+        // Batch complete datagrams that are already buffered.
+        let mut tail = app.buffer();
+        let available = tail.len();
+        for _ in 1..32 {
+            let Some(header) = tail.first_chunk::<2>() else {
+                break;
+            };
+            let len = datagram_len(u16::from_be_bytes(*header), limit)?;
+            let Some(payload) = tail.get(2..len + 2) else {
+                break;
+            };
+            encoder.encode(payload, 0, &mut wire)?;
+            tail = &tail[len + 2..];
+        }
+        let consumed = available - tail.len();
+        app.consume(consumed);
+        remote.write_all(&wire).await?;
+    }
+}
+
 pub async fn relay(
     mut client: crate::observe::Metered,
     connect: impl std::future::Future<Output = io::Result<BoxStream>>,
@@ -242,6 +288,12 @@ pub async fn relay(
             )
         } else {
             let wire = tokio::time::timeout(Duration::from_secs(10), connect).await??;
+            let wire: BoxStream = if version == 6 {
+                // Keep the read-ahead with the connection when it returns to the pool.
+                Box::new(BufReader::with_capacity(64 * 1024, wire))
+            } else {
+                wire
+            };
             let mut salt = [0; 16];
             SystemRandom::new()
                 .fill(&mut salt)
@@ -307,33 +359,26 @@ pub async fn relay(
     let (mut rr, mut wr) = tokio::io::split(remote);
     let (ready, ack) = tokio::sync::oneshot::channel();
     let upload = async {
+        let max_record = if version == 6 { 65535 } else { 16383 };
         if udp {
             tokio::time::timeout(Duration::from_secs(10), ack)
                 .await?
                 .map_err(|_| invalid("Snell UDP handshake closed"))?;
+            return upload_udp(&mut ra, &mut wr, &mut enc, max_record).await;
         }
-        let mut buf = vec![0; if version == 6 { 65535 } else { 16383 }];
+        let mut buf = vec![0; max_record];
         let mut wire = Vec::new();
         loop {
             limit = if let Some(profile) = profile {
                 profile.chunk(enc.seq, &mut window, last.elapsed())
             } else if version == 6 {
-                65535
+                max_record
             } else if last.elapsed() >= Duration::from_secs(31) {
                 1421
             } else {
-                (limit + 1421).min(16383)
+                (limit + 1421).min(max_record)
             };
-            let n = if udp {
-                let len = usize::from(ra.read_u16().await?);
-                if len == 0 || len > buf.len() {
-                    return Err(invalid("invalid Snell datagram length"));
-                }
-                ra.read_exact(&mut buf[..len]).await?;
-                len
-            } else {
-                ra.read(&mut buf[..limit]).await?
-            };
+            let n = ra.read(&mut buf[..limit]).await?;
             last = Instant::now();
             wire.clear();
             enc.encode(&buf[..n], 0, &mut wire)?;
@@ -382,10 +427,15 @@ pub async fn relay(
                 let _ = ready.send(());
             }
             let payload = &data[usize::from(first)..];
-            if udp && !payload.is_empty() {
-                wa.write_u16(payload.len() as u16).await?;
+            if udp {
+                if !payload.is_empty() {
+                    let length = (payload.len() as u16).to_be_bytes();
+                    wa.write_all_buf(&mut bytes::Buf::chain(length.as_slice(), payload))
+                        .await?;
+                }
+            } else {
+                wa.write_all(payload).await?;
             }
-            wa.write_all(payload).await?;
             first = false;
         }
         wa.shutdown().await?;
@@ -405,4 +455,39 @@ pub async fn relay(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn snell_v6_udp_batches_preserve_each_datagram() {
+        let psk = "snell-v6-udp-test";
+        let salt = [72; 16];
+        let profile = Arc::new(Profile::new(psk));
+        let mut enc = Records::new(psk, &salt, Some(profile.clone()), false).unwrap();
+        let mut dec = Records::new(psk, &salt, Some(profile), false).unwrap();
+        let packets = [vec![1; 1200], vec![2; 31], vec![3; 65535], vec![4; 32]];
+        let mut framed = Vec::new();
+        for packet in &packets {
+            framed.extend_from_slice(&(packet.len() as u16).to_be_bytes());
+            framed.extend_from_slice(packet);
+        }
+        let mut wire = Vec::new();
+        let error = upload_udp(&mut framed.as_slice(), &mut wire, &mut enc, 65535)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+
+        let mut wire = wire.as_slice();
+        let mut plain = Vec::new();
+        for packet in &packets {
+            assert_eq!(
+                dec.read(&mut wire, &mut plain, 6).await.unwrap(),
+                Some(packet.as_slice())
+            );
+        }
+        assert!(dec.read(&mut wire, &mut plain, 6).await.unwrap().is_none());
+    }
 }

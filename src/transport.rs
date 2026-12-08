@@ -8,13 +8,18 @@ use tokio_rustls::{
     TlsConnector,
 };
 
-pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + std::any::Any> Stream for T {}
 pub type BoxStream = Box<dyn Stream>;
+
+#[cfg(target_os = "linux")]
+pub(crate) fn plain_tcp(stream: &dyn Stream) -> Option<&tokio::net::TcpStream> {
+    (stream as &dyn std::any::Any).downcast_ref()
+}
 
 pub struct Tls {
     pub(crate) browser: Option<crate::browser_tls::Browser>,
-    connector: TlsConnector,
+    config: Arc<rustls::ClientConfig>,
     roots: Arc<rustls::RootCertStore>,
     verify_override: Option<Arc<crate::cert::Verify>>,
     pub ech: Option<Arc<crate::ech::Plan>>,
@@ -80,6 +85,7 @@ impl Tls {
         if alpn.iter().any(|s| s.is_empty() || s.len() > 255) {
             return Err(io::Error::other("invalid ALPN"));
         }
+        cfg.enable_secret_extraction = true;
         cfg.alpn_protocols = alpn.iter().map(|s| s.as_bytes().to_vec()).collect();
         Ok(Self {
             browser: None,
@@ -87,7 +93,7 @@ impl Tls {
             verify_override,
             ech: None,
             reality: None,
-            connector: TlsConnector::from(Arc::new(cfg)),
+            config: Arc::new(cfg),
             name: ServerName::try_from(name).map_err(io::Error::other)?,
         })
     }
@@ -134,6 +140,7 @@ impl Tls {
         if let Some(v) = &self.verify_override {
             cfg.dangerous().set_certificate_verifier(v.clone());
         }
+        cfg.enable_secret_extraction = true;
         cfg.alpn_protocols = self.config().alpn_protocols.clone();
         // 浏览器指纹：自己的 TLS 发 ECH（外层 ClientHello 也是 Chrome 的样子）
         let browser = match &self.browser {
@@ -146,12 +153,12 @@ impl Tls {
             verify_override: self.verify_override.clone(),
             ech: None,
             reality: None,
-            connector: TlsConnector::from(Arc::new(cfg)),
+            config: Arc::new(cfg),
             name: self.name.clone(),
         })
     }
     pub fn config(&self) -> &rustls::ClientConfig {
-        self.connector.config()
+        &self.config
     }
     pub fn server_name(&self) -> String {
         self.name.to_str().into_owned()
@@ -163,7 +170,10 @@ impl Tls {
             }
             return browser.connect(raw, None).await;
         }
-        Ok(Box::new(self.handshake(raw).await?))
+        if self.reality.is_some() || self.ech.is_some() {
+            return Ok(Box::new(self.handshake(raw).await?));
+        }
+        crate::tls_stream::connect(self.config.clone(), self.name.clone(), raw).await
     }
     pub async fn handshake(
         &self,
@@ -179,6 +189,8 @@ impl Tls {
                 "ECH was not configured for this handshake",
             ));
         }
-        self.connector.connect(self.name.clone(), raw).await
+        TlsConnector::from(self.config.clone())
+            .connect(self.name.clone(), raw)
+            .await
     }
 }
