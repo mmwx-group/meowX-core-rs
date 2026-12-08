@@ -60,6 +60,46 @@ fn glob(pattern: &str) -> String {
             .replace(r"\?", ".")
     )
 }
+
+/// 订阅、逻辑子规则以及规则集中的显式域名规则共用这套通配符语义。
+enum DomainRule<'a> {
+    Exact(&'a str),
+    Suffix(&'a str),
+    Wildcard(&'a str),
+}
+
+fn valid_domain(value: &str) -> bool {
+    !value.trim_start_matches("+.").trim_matches('.').is_empty()
+        && !value.contains(|c: char| c.is_whitespace() || c.is_control() || "<>\"',/".contains(c))
+}
+
+impl<'a> DomainRule<'a> {
+    fn parse(kind: &str, value: &'a str) -> io::Result<Self> {
+        let suffix = kind.eq_ignore_ascii_case("DOMAIN-SUFFIX");
+        if !suffix && !kind.eq_ignore_ascii_case("DOMAIN") {
+            return Err(invalid("unsupported domain provider entry"));
+        }
+        let value = value.trim();
+        let value = if suffix {
+            value.strip_prefix("*.")
+                .filter(|name| !name.contains(['*', '?']))
+                .unwrap_or(value)
+        } else {
+            value
+        };
+        if !valid_domain(value) {
+            return Err(invalid("invalid domain pattern"));
+        }
+        if value.contains(['*', '?']) {
+            Ok(Self::Wildcard(value))
+        } else if suffix {
+            Ok(Self::Suffix(value))
+        } else {
+            Ok(Self::Exact(value))
+        }
+    }
+}
+
 fn expression(s: &str) -> io::Result<Regex> {
     RegexBuilder::new(s)
         .case_insensitive(true)
@@ -130,13 +170,16 @@ impl Test {
             .unwrap_or(value.trim())
             .trim()
             .trim_matches('"');
-        let lower = val.trim_end_matches('.').to_ascii_lowercase();
+        let lower = |s: &str| s.trim_end_matches('.').to_ascii_lowercase();
         Ok(match op.as_str() {
             "MATCH" | "FINAL" => Self::Always,
-            "DOMAIN" => Self::Exact(lower),
-            "DOMAIN-SUFFIX" => Self::Suffix(lower),
-            "DOMAIN-KEYWORD" => Self::Contains(lower),
-            "DOMAIN-WILDCARD" => Self::Regex(expression(&glob(&lower))?),
+            "DOMAIN" | "DOMAIN-SUFFIX" => match DomainRule::parse(&op, val)? {
+                DomainRule::Exact(s) => Self::Exact(lower(s)),
+                DomainRule::Suffix(s) => Self::Suffix(lower(s)),
+                DomainRule::Wildcard(s) => Self::Regex(expression(&glob(&lower(s)))?),
+            },
+            "DOMAIN-KEYWORD" => Self::Contains(lower(val)),
+            "DOMAIN-WILDCARD" => Self::Regex(expression(&glob(&lower(val)))?),
             "DOMAIN-REGEX" => Self::Regex(expression(val)?),
             "IP-CIDR" | "IP-CIDR6" | "SRC-IP-CIDR" => Self::Net(
                 val.parse().map_err(|_| invalid("invalid rule CIDR"))?,
@@ -296,57 +339,49 @@ pub struct Domains {
     wild: RegexSet,
 }
 impl Domains {
-    fn new(lines: &[&str]) -> io::Result<Self> {
+    fn new(name: &str, lines: &[&str]) -> io::Result<(Self, usize)> {
         let bytes = lines.iter().map(|s| s.len()).sum();
         let mut builder = crate::mrs::Builder::with_capacity(bytes, lines.len());
         let mut wild = Vec::new();
-        for s in lines {
-            let pattern = s.trim();
-            if pattern.contains(|c: char| c.is_whitespace() || "<>\"'".contains(c)) {
-                return Err(invalid("invalid domain pattern"));
-            }
-            if !pattern.contains('*') {
-                builder.insert(pattern);
-                continue;
-            }
-            let all = pattern.starts_with("+.");
-            let sub = pattern.starts_with('.');
-            let name = pattern
-                .to_ascii_lowercase()
-                .trim_start_matches("+.")
-                .split('.')
-                .filter(|t| !t.is_empty())
-                .collect::<Vec<_>>()
-                .join(".");
-            if name.is_empty() {
-                continue;
-            }
-            let body = name
-                .split('.')
-                .map(|s| {
-                    if s == "*" {
-                        "[^.]+".into()
-                    } else {
-                        regex::escape(s)
+        let count = parse_entries(name, lines, |pattern| {
+            if let Some((kind, value)) = pattern.split_once(',') {
+                match DomainRule::parse(kind.trim(), value)? {
+                    DomainRule::Exact(s) => builder.insert_domain(s, false),
+                    DomainRule::Suffix(s) => builder.insert_domain(s, true),
+                    DomainRule::Wildcard(s) => {
+                        wild.push(glob(&s.trim_end_matches('.').to_ascii_lowercase()));
                     }
-                })
-                .collect::<Vec<_>>()
-                .join(r"\.");
-            let prefix = if all {
-                r"(?:[^.]+\.)*"
-            } else if sub {
-                r"(?:[^.]+\.)+"
+                }
+            } else if !valid_domain(pattern) {
+                return Err(invalid("invalid domain pattern"));
+            } else if pattern.contains('*') {
+                // 裸域名模式的 * 只匹配一个标签，和 classical 的 DOMAIN-WILDCARD 语义不同。
+                let name = pattern.trim_start_matches("+.").to_ascii_lowercase();
+                let body = name
+                    .split('.')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| if s == "*" { "[^.]+".into() } else { regex::escape(s) })
+                    .collect::<Vec<_>>()
+                    .join(r"\.");
+                let prefix = if pattern.starts_with("+.") {
+                    r"(?:[^.]+\.)*"
+                } else if pattern.starts_with('.') {
+                    r"(?:[^.]+\.)+"
+                } else {
+                    ""
+                };
+                wild.push(format!("^{prefix}{body}$"));
             } else {
-                ""
-            };
-            wild.push(format!("^{prefix}{body}$"));
-        }
+                builder.insert(pattern);
+            }
+            Ok(())
+        })?;
         let set = builder.build()?;
         let wild = regex::RegexSetBuilder::new(wild)
             .size_limit(16 << 20)
             .build()
             .map_err(|_| invalid("invalid wildcard domain set"))?;
-        Ok(Self { set, wild })
+        Ok((Self { set, wild }, count))
     }
     fn matches(&self, host: &str) -> bool {
         !host.is_empty() && (self.set.matches(host) || self.wild.is_match(host))
@@ -393,10 +428,10 @@ impl Set {
             }
         }
     }
-    pub fn decode(cfg: &Value, data: Option<&[u8]>) -> io::Result<(Self, usize)> {
+    pub fn decode(name: &str, cfg: &Value, data: Option<&[u8]>) -> io::Result<(Self, usize)> {
         let behavior = cfg["behavior"].as_str().unwrap_or("domain");
         let format = cfg["format"].as_str().unwrap_or("yaml");
-        let owned: Vec<String>;
+        let document: Value;
         let lines: Vec<&str> = if let Some(bytes) = data {
             if format == "mrs" {
                 return crate::mrs::decode(bytes, behavior);
@@ -404,8 +439,12 @@ impl Set {
             let body = std::str::from_utf8(bytes)
                 .map_err(|_| invalid("rule set is not UTF-8"))?
                 .trim_start_matches('\u{feff}');
-            if body.trim_start().starts_with('<') {
-                return Err(invalid("received HTML instead of rules"));
+            // 明确是网页时整份拒绝；列表开头单独一条写坏的条目仍交给逐条解析。
+            if let Some(markup) = body.trim_start().strip_prefix('<') {
+                let tag = markup.split(|c: char| c == '>' || c.is_whitespace()).next().unwrap_or("");
+                if ["!doctype", "html", "head", "body"].iter().any(|name| tag.eq_ignore_ascii_case(name)) {
+                    return Err(invalid("received HTML instead of rules"));
+                }
             }
             match format {
                 "text" => body
@@ -424,54 +463,92 @@ impl Set {
                 "yaml" => match payload_list(body) {
                     Some(lines) => lines,
                     None => {
-                        let v: Value = serde_yaml_ng::from_str(body)
+                        document = serde_yaml_ng::from_str(body)
                             .map_err(|_| invalid("invalid provider YAML"))?;
-                        let p = v.get("payload").ok_or(invalid("missing rule payload"))?;
-                        owned = if p.is_null() {
-                            vec![]
+                        let payload = document.get("payload").ok_or(invalid("missing rule payload"))?;
+                        if payload.is_null() {
+                            Vec::new()
                         } else {
-                            serde_json::from_value(p.clone())
-                                .map_err(|_| invalid("invalid rule payload"))?
-                        };
-                        owned.iter().map(String::as_str).collect()
+                            payload_entries(payload)?
+                        }
                     }
                 },
                 _ => return Err(invalid("unknown rule provider format")),
             }
         } else {
-            owned = serde_json::from_value(cfg["payload"].clone())
-                .map_err(|_| invalid("missing inline rule payload"))?;
-            owned.iter().map(String::as_str).collect()
+            payload_entries(&cfg["payload"])?
         };
-        let count = lines.len();
-        let set = match behavior {
-            "domain" => Self::Domains(Domains::new(&lines)?),
+        match behavior {
+            "domain" => {
+                let (domains, count) = Domains::new(name, &lines)?;
+                Ok((Self::Domains(domains), count))
+            }
             "ipcidr" => {
-                let mut rs = Vec::new();
-                for s in &lines {
-                    let n = s
-                        .parse::<IpNet>()
-                        .map_err(|_| invalid("invalid provider CIDR"))?;
-                    rs.push(match n {
+                let mut ranges = Vec::new();
+                let count = parse_entries(name, &lines, |line| {
+                    let cidr = if let Some((op, args)) = line.split_once(',') {
+                        let op = op.trim();
+                        if !op.eq_ignore_ascii_case("IP-CIDR") && !op.eq_ignore_ascii_case("IP-CIDR6") {
+                            return Err(invalid("unsupported CIDR provider entry"));
+                        }
+                        args.split(',').next().unwrap_or_default().trim()
+                    } else {
+                        line
+                    };
+                    let net = cidr.parse::<IpNet>().map_err(|_| invalid("invalid provider CIDR"))?;
+                    ranges.push(match net {
                         IpNet::V4(v) => (
                             u128::from(v.network().to_ipv6_mapped()),
                             u128::from(v.broadcast().to_ipv6_mapped()),
                         ),
                         IpNet::V6(v) => (u128::from(v.network()), u128::from(v.broadcast())),
                     });
-                }
-                Self::Ranges(merge(rs))
+                    Ok(())
+                })?;
+                Ok((Self::Ranges(merge(ranges)), count))
             }
-            "classical" => Self::Classical(
-                lines
-                    .iter()
-                    .map(|s| Test::parse(s))
-                    .collect::<io::Result<_>>()?,
-            ),
-            _ => return Err(invalid("unknown rule provider behavior")),
-        };
-        Ok((set, count))
+            "classical" => {
+                let mut rules = Vec::new();
+                let count = parse_entries(name, &lines, |line| {
+                    rules.push(Test::parse(line)?);
+                    Ok(())
+                })?;
+                Ok((Self::Classical(rules), count))
+            }
+            _ => Err(invalid("unknown rule provider behavior")),
+        }
     }
+}
+
+fn payload_entries(payload: &Value) -> io::Result<Vec<&str>> {
+    let entries = payload.as_array().ok_or(invalid("invalid rule payload"))?;
+    // 非字符串条目同空条目一起计入本次警告；保留原位置。
+    Ok(entries.iter().map(|v| v.as_str().unwrap_or_default()).collect())
+}
+
+fn parse_entries(
+    name: &str,
+    lines: &[&str],
+    mut insert: impl FnMut(&str) -> io::Result<()>,
+) -> io::Result<usize> {
+    let mut skipped = 0;
+    let mut first_error = None;
+    for (index, line) in lines.iter().enumerate() {
+        if let Err(error) = insert(line.trim()) {
+            skipped += 1;
+            first_error.get_or_insert((index + 1, error));
+        }
+    }
+    // 空列表可以显式清空规则；有条目却全都无法识别时，保留上一份可用缓存。
+    let accepted = lines.len() - skipped;
+    if let Some((index, error)) = first_error {
+        let detail = format!("规则集 {name} 跳过 {skipped} 条，保留 {accepted} 条；第 {index} 条：{error}");
+        if accepted == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, detail));
+        }
+        crate::observe::log("warning", &detail);
+    }
+    Ok(accepted)
 }
 /// 规则集 YAML 最常见的写法（顶层只有 `payload:`，下面一行一个 `- 条目`，条目可带单 / 双引号）直接逐行切出来，
 /// 不经 serde 建整棵值树（20 万条的列表那样解析一遍峰值 50MB+）。有别的写法（转义、流式列表、多行、
@@ -654,7 +731,7 @@ mod domain_tests {
     fn compare(entries: &[&str], label: &str) {
         let owned: Vec<String> = entries.iter().map(|s| s.to_string()).collect();
         let old = OldDomains::new(&owned).unwrap();
-        let new = Domains::new(entries).unwrap();
+        let (new, _) = Domains::new(label, entries).unwrap();
         let mut seed = 0x9E3779B97F4A7C15;
         let qs = queries(entries, &mut seed);
         let mut hits = 0;
@@ -725,7 +802,7 @@ mod memory_tests {
             let cfg = serde_json::json!({"behavior": behavior});
             let before = crate::heap::in_use();
             crate::heap::reset_peak();
-            let (set, count) = super::Set::decode(&cfg, Some(&bytes)).unwrap();
+            let (set, count) = super::Set::decode(&name, &cfg, Some(&bytes)).unwrap();
             let after = crate::heap::in_use();
             println!("{name:14} {count:7} 条  原文 {:6} KB  常驻 {:7} KB  峰值 {:7} KB",
                 bytes.len() / 1024, (after - before) / 1024, (crate::heap::peak() - before) / 1024);

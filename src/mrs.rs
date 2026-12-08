@@ -176,6 +176,12 @@ impl Builder {
         } else {
             (0, pattern)
         };
+        self.insert_labels(k, rest);
+    }
+    pub fn insert_domain(&mut self, domain: &str, include_subdomains: bool) {
+        self.insert_labels(u8::from(include_subdomains), domain);
+    }
+    fn insert_labels(&mut self, k: u8, rest: &str) {
         let mark = self.bytes.len();
         let mut wrote = false;
         for label in rest.rsplit('.') {

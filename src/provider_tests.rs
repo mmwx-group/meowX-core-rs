@@ -50,9 +50,9 @@ fn flow<'a>(host: &'a str, dst: &str) -> Flow<'a> {
 fn same_mrs_fixtures_as_swift() {
     let bytes = include_bytes!("../tests/resources/google.mrs");
     let (binary, _) =
-        Set::decode(&json!({"format":"mrs","behavior":"domain"}), Some(bytes)).unwrap();
+        Set::decode("fixture", &json!({"format":"mrs","behavior":"domain"}), Some(bytes)).unwrap();
     let (text, _) = Set::decode(
-        &json!({"format":"text","behavior":"domain"}),
+        "fixture", &json!({"format":"text","behavior":"domain"}),
         Some(include_bytes!("../tests/resources/google.list")),
     )
     .unwrap();
@@ -75,7 +75,7 @@ fn same_mrs_fixtures_as_swift() {
     }
     assert!(binary.matches(&flow("firebase.google.com", "127.0.0.1:80")));
     let (ranges, _) = Set::decode(
-        &json!({"format":"mrs","behavior":"ipcidr"}),
+        "fixture", &json!({"format":"mrs","behavior":"ipcidr"}),
         Some(include_bytes!("../tests/resources/telegram.mrs")),
     )
     .unwrap();
@@ -88,9 +88,9 @@ fn same_mrs_fixtures_as_swift() {
         }
     }
     assert!(!ranges.matches(&flow("", "8.8.8.8:443")));
-    assert!(Set::decode(&json!({"format":"mrs","behavior":"ipcidr"}), Some(bytes)).is_err());
+    assert!(Set::decode("fixture", &json!({"format":"mrs","behavior":"ipcidr"}), Some(bytes)).is_err());
     assert!(Set::decode(
-        &json!({"format":"mrs","behavior":"domain"}),
+        "fixture", &json!({"format":"mrs","behavior":"domain"}),
         Some(&bytes[..20])
     )
     .is_err());
@@ -134,6 +134,109 @@ fn domain_classical_subrules_and_order() {
     }
     assert!(!select("example.org", 500));
 }
+
+#[test]
+fn china_company_ip_accepts_classical_cidrs_and_preserves_last_good_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = json!({"rule-providers": {"ChinaCompanyIp": {
+        "type": "http", "behavior": "ipcidr", "format": "text", "path": "rules/china.list"
+    }}});
+    let catalog = Catalog::new(&raw, dir.path()).unwrap();
+    let provider = catalog.get("ChinaCompanyIp").unwrap();
+    let list = b"# ACL4SSR-style list\nIP-CIDR,8.128.0.0/10,no-resolve\n\
+        ip-cidr6, 2400:3200::/32 ,no-resolve\n203.0.113.0/24\nDOMAIN,a.test\nbad-cidr\n";
+    assert!(provider.sideload(list).unwrap());
+    assert_eq!(provider.status()["count"], 3);
+    for dst in ["8.128.0.1:443", "[2400:3200::1]:443", "203.0.113.7:443"] {
+        assert!(provider.matches(&flow("", dst)), "{dst}");
+    }
+    assert!(!provider.matches(&flow("", "8.127.255.255:443")));
+    let err = provider.sideload(b"garbage\nIP-CIDR,broken,no-resolve").unwrap_err();
+    assert!(err.to_string().contains("ChinaCompanyIp"));
+    assert_eq!(provider.status()["count"], 3);
+    assert!(provider.matches(&flow("", "8.128.0.1:443")));
+    assert_eq!(std::fs::read(dir.path().join("rules/china.list")).unwrap(), list);
+}
+
+#[test]
+fn domain_provider_accepts_typed_rules_without_changing_bare_globs() {
+    let cfg = json!({"behavior": "domain"});
+    let yaml = br"payload:
+  - 'domain, exact.org'
+  - 'DOMAIN-SUFFIX,*.example.com'
+  - 'DOMAIN,*novelapp.ixigua.com'
+  - 'DOMAIN-SUFFIX,*.ad?.net'
+  - '*.one.test'
+  - '+.plus.net'
+  - 'DOMAIN-KEYWORD,ads'
+  - 'DOMAIN,'
+  - 'IP-CIDR,8.0.0.0/8'
+";
+    let (set, count) = Set::decode("sites", &cfg, Some(yaml)).unwrap();
+    assert_eq!(count, 6);
+    for (host, expected) in [
+        ("exact.org", true), ("x.exact.org", false),
+        ("example.com", true), ("deep.a.example.com", true), ("notexample.com", false),
+        ("novelapp.ixigua.com", true), ("deep.a.novelapp.ixigua.com", true),
+        ("foo.bar.ad1.net", true), ("x.ad12.net", false),
+        ("one.test", false), ("a.one.test", true), ("a.b.one.test", false),
+        ("plus.net", true), ("a.b.plus.net", true), ("ads.test", false),
+    ] {
+        assert_eq!(set.matches(&flow(host, "127.0.0.1:443")), expected, "{host}");
+    }
+}
+
+#[test]
+fn wildcard_predicates_route_in_subscriptions_classical_sets_and_logic() {
+    let raw = json!({
+        "rule-providers": {"mixed": {"type": "inline", "behavior": "classical", "payload": [
+            "FOO-BAR,xyz", "OR,((DOMAIN-SUFFIX,*.group.test),(DOMAIN,api?.set.test))",
+            "DOMAIN,*novelapp.ixigua.com", "IP-CIDR,not-a-cidr"
+        ]}},
+        "rules": [
+            "DOMAIN,prefix*.route.test,REJECT",
+            "DOMAIN-SUFFIX,*.suffix.test,REJECT",
+            "AND,((NETWORK,tcp),(OR,((DOMAIN,?.logic.test),(DOMAIN-SUFFIX,*.nested.test)))),REJECT",
+            "RULE-SET,mixed,REJECT", "MATCH,DIRECT"
+        ]
+    });
+    let cfg = Config::parse(&serde_json::to_vec(&raw).unwrap()).unwrap();
+    let src = "127.0.0.1:10000".parse().unwrap();
+    let dst = "127.0.0.1:443".parse().unwrap();
+    for (host, reject) in [
+        ("prefix.a.b.route.test", true), ("unrelated.route.test", false),
+        ("suffix.test", true), ("a.b.suffix.test", true), ("notsuffix.test", false),
+        ("a.logic.test", true), ("ab.logic.test", false), ("nested.test", true),
+        ("group.test", true), ("x.group.test", true), ("api2.set.test", true),
+        ("api12.set.test", false), ("x.y.novelapp.ixigua.com", true),
+    ] {
+        assert_eq!(matches!(cfg.select_host(src, dst, false, host), Target::Reject), reject, "{host}");
+    }
+    assert!(!matches!(cfg.select_host(src, dst, true, "a.logic.test"), Target::Reject));
+}
+
+#[test]
+fn invalid_entries_are_skipped_but_malformed_documents_and_all_invalid_sets_fail() {
+    for (behavior, valid) in [("domain", "DOMAIN,good.test"), ("ipcidr", "10.0.0.0/8"), ("classical", "DST-PORT,443")] {
+        let cfg = json!({"behavior": behavior});
+        let invalid = "UNKNOWN,garbage";
+        let mixed = format!("payload: ['{invalid}', {{bad: item}}, '{valid}']");
+        let (_, count) = Set::decode("mixed", &cfg, Some(mixed.as_bytes())).unwrap();
+        assert_eq!(count, 1, "{behavior}");
+        assert!(Set::decode("broken", &cfg, Some(b"payload: [")).is_err());
+        assert!(Set::decode("broken", &cfg, Some(b"payload: not-a-list")).is_err());
+        let text_cfg = json!({"behavior": behavior, "format": "text"});
+        let first_invalid = format!("<bad-entry>\n{valid}");
+        assert_eq!(Set::decode("mixed", &text_cfg, Some(first_invalid.as_bytes())).unwrap().1, 1);
+        let html = format!("<HTML lang='en'>\n{valid}\n</HTML>");
+        assert!(Set::decode("webpage", &text_cfg, Some(html.as_bytes())).is_err());
+        let only_invalid = json!({"behavior": behavior, "payload": [invalid, ""]});
+        assert!(Set::decode("broken", &only_invalid, None).is_err());
+        let empty = json!({"behavior": behavior, "payload": []});
+        assert_eq!(Set::decode("empty", &empty, None).unwrap().1, 0);
+    }
+}
+
 #[test]
 fn http_refresh_preserves_last_good_file_offline() {
     let dir = tempfile::tempdir().unwrap();
