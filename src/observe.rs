@@ -8,7 +8,7 @@ use std::{
     io::{self, IoSlice},
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::Relaxed},
         Arc, LazyLock, Mutex,
     },
     task::{Context, Poll},
@@ -64,6 +64,23 @@ pub fn clear_history() {
 static TOTAL: LazyLock<[Counts; 2]> = LazyLock::new(Default::default);
 static EVENTS: LazyLock<Mutex<VecDeque<Value>>> = LazyLock::new(Default::default);
 static LOG: AtomicBool = AtomicBool::new(false);
+// The subscription and configured verbosity have separate lifetimes.
+const fn severity(level: &str) -> u8 {
+    match level.as_bytes() {
+        b"debug" => 0,
+        b"info" => 1,
+        b"error" => 3,
+        b"silent" => 4,
+        _ => 2, // warning, also the default for profiles without log-level
+    }
+}
+static MIN_LEVEL: AtomicU8 = AtomicU8::new(severity("warning"));
+pub(crate) fn set_log_level(level: &str) {
+    MIN_LEVEL.store(severity(level), Relaxed);
+}
+pub(crate) fn log_enabled(level: &str) -> bool {
+    LOG.load(Relaxed) && severity(level) >= MIN_LEVEL.load(Relaxed)
+}
 static RATE: LazyLock<Mutex<[(Instant, u64, u64); 2]>> =
     LazyLock::new(|| Mutex::new([(Instant::now(), 0, 0); 2]));
 pub fn now() -> String {
@@ -75,7 +92,7 @@ pub fn logging(on: bool) {
     LOG.store(on, Relaxed);
 }
 pub fn log(level: &str, message: &str) {
-    if LOG.load(Relaxed) {
+    if log_enabled(level) {
         push(
             "log",
             json!({"LogLevel":level,"Payload":message,"dateTime":now()}),
@@ -84,7 +101,7 @@ pub fn log(level: &str, message: &str) {
 }
 /// panic 钩子用：拿不到锁就放弃，不在钩子里等锁，也不因锁中毒再 panic
 pub(crate) fn try_log(level: &str, message: &str) {
-    if !LOG.load(Relaxed) {
+    if !log_enabled(level) {
         return;
     }
     let data = json!({"LogLevel":level,"Payload":message,"dateTime":now()});
@@ -322,6 +339,20 @@ impl Traffic {
             .as_deref()
             .map(|(r, p)| (r.as_str(), p.as_str()))
             .unwrap_or(("", ""));
+        if log_enabled("info") {
+            let destination = if host.is_empty() { dst.to_string() } else { format!("{host}:{}", dst.port()) };
+            let outbound = match chains.last() {
+                Some(group) if chains.len() > 1 => format!("{group}[{name}]"),
+                _ => name.to_owned(),
+            };
+            let matched = match (rule, payload) {
+                ("", _) => "default".to_owned(),
+                (_, "") => rule.to_owned(),
+                _ => format!("{rule}({payload})"),
+            };
+            log("info", &format!("[{}] {src} --> {destination} match {matched} using {outbound} · {inbound} #{id}",
+                network.to_ascii_uppercase()));
+        }
         let (stop, rx) = oneshot::channel();
         let owner = crate::flow_context::INBOUND
             .try_with(|ctx| ctx.owner().clone())
@@ -412,6 +443,12 @@ impl Drop for Traffic {
         if let Some(activity) = &self.provider { activity.leave(); }
         ACTIVE.lock().unwrap().remove(&self.id);
         ledger::closed(&self.entry);
+        if log_enabled("debug") {
+            let (up, down) = self.bytes();
+            let reason = self.entry.reason.lock().unwrap();
+            log("debug", &format!("[连接] #{} {} · 上传 {up} B / 下载 {down} B · {} ms",
+                self.id, reason.as_deref().unwrap_or("会话结束"), self.age().as_millis()));
+        }
         let mut history = HISTORY.lock().unwrap();
         if self.id >= history.first_id {
             let mut snapshot = entry(&self.entry);

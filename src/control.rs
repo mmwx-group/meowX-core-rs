@@ -79,7 +79,7 @@ static START: AtomicU64 = AtomicU64::new(0);
 pub fn started() {
     crate::event_log::running(true);
     crate::panel::running(true);
-    let _ = START.compare_exchange(
+    if START.compare_exchange(
         0,
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -87,7 +87,9 @@ pub fn started() {
             .as_millis() as u64,
         Ordering::Relaxed,
         Ordering::Relaxed,
-    );
+    ).is_ok() {
+        observe::log("info", "[内核] 已启动");
+    }
 }
 pub fn stopped() {
     observe::ledger::flush();
@@ -96,7 +98,9 @@ pub fn stopped() {
     crate::carrier::invalidate_grpc();
     crate::panel::running(false);
     crate::event_log::running(false);
-    START.store(0, Ordering::Relaxed);
+    if START.swap(0, Ordering::Relaxed) != 0 {
+        observe::log("info", "[内核] 已停止");
+    }
 }
 pub fn config() -> Option<Arc<Config>> {
     state().config.clone()
@@ -458,6 +462,7 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     let cfg = Arc::new(cfg);
     #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
     #[cfg(any(target_os="linux", windows))] s.mixed_mesh.replace(&cfg, s.listening && s.desktop.is_none());
+    observe::set_log_level(raw["log-level"].as_str().unwrap_or("warning"));
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
     s.checks.update(&cfg,&catalog,&view);
     if let Some(old) = &s.config {
@@ -742,7 +747,10 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             }))
         }
         crate::event_log::record("订阅配置已加载", "");
-        observe::log("info", "Rust 已加载配置");
+        if observe::log_enabled("info") {
+            observe::log("info", &format!("[配置] Rust 已加载配置 · {} 个节点 / {} 个代理组 / {} 条规则",
+                rows(&s.view, "proxies").len(), rows(&s.view, "proxy-groups").len(), rows(&s.view, "rules").len()));
+        }
         return Ok(json!(""));
     }
     if matches!(
@@ -1095,7 +1103,12 @@ fn action(raw: &[u8]) -> String {
     let id = string(&v, "id");
     let (data, code) = match ret {
         Ok(v) => (v, 0),
-        Err(e) => (json!(e.to_string()), -1),
+        Err(e) => {
+            if matches!(m, "initClash" | "setupConfig" | "updateConfig" | "startListener" | "stopListener") {
+                observe::log("warning", &format!("[内核] {m} 失败 · {e}"));
+            }
+            (json!(e.to_string()), -1)
+        }
     };
     serde_json::to_string(&Reply {
         id,
