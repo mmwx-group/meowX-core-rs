@@ -764,6 +764,8 @@ mod tests {
     use super::*;
     use futures_util::future::poll_fn;
 
+    // 服务端任务特意把连接驱动的句柄交回来，读完后由测试 abort；不是漏了 await
+    #[allow(clippy::async_yields_async)]
     #[tokio::test]
     async fn h2_stream_one_queues_partial_data_and_releases_window_capacity() {
         let exchange = async {
