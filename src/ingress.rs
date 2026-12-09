@@ -393,7 +393,19 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
         && !target.as_ref().is_some_and(|r|r.target.rejects())
         && (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
     {
-        match timeout(Duration::from_secs(8), endpoint(&req.host, req.port)).await {
+        let started = std::time::Instant::now();
+        let resolved = timeout(Duration::from_secs(8), endpoint(&req.host, req.port)).await;
+        if crate::observe::log_enabled("debug") {
+            let outcome = match &resolved {
+                Ok(Ok(addr)) => addr.ip().to_string(),
+                Ok(Err(e)) => e.kind().to_string(),
+                Err(_) => "超时".to_owned(),
+            };
+            crate::observe::log("debug", &format!(
+                "[DNS] {} A · 混合端口 · {outcome} · {} ms", req.host, started.elapsed().as_millis()
+            ));
+        }
+        match resolved {
             Ok(Ok(real)) => {
                 dst = real;
                 if target.is_none() { target = select(dst, true); }

@@ -1476,6 +1476,21 @@ fn refresh<N: Network>(cfg: Arc<Config>, query: Vec<u8>, net: N) {
 /// 同时在后台刷新；以前过期即删、每次都同步等上游，弱网下一次解析要卡几秒甚至超时（同 concord 的做法）。
 /// 没有它（内核自己的一次性查询）时过期按未命中处理。
 async fn lookup_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8], net: &impl Network) -> io::Result<Answer> {
+    if !crate::observe::log_enabled("debug") {
+        return resolve_answer(cfg, owner, query, net).await;
+    }
+    let start = Instant::now();
+    let result = resolve_answer(cfg, owner, query, net).await;
+    let (name, _, kind) = crate::mesh_dns::question(query).unwrap_or_default();
+    let detail = match &result {
+        Ok(answer) => format!("{} · RCODE {}", answer.source, answer.wire[3] & 15),
+        Err(error) => format!("解析失败 · {}", error.kind()),
+    };
+    crate::observe::log("debug", &format!("[DNS] {name} {} · {detail} · {} ms",
+        hickory_proto::rr::RecordType::from(kind), start.elapsed().as_millis()));
+    result
+}
+async fn resolve_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8], net: &impl Network) -> io::Result<Answer> {
     let local = |wire, source: &str| {
         Ok(Answer {
             wire,
@@ -2166,6 +2181,35 @@ mod parity_tests {
     }
     fn answers_count(reply: &[u8]) -> u16 {
         u16::from_be_bytes([reply[6], reply[7]])
+    }
+
+    #[tokio::test]
+    async fn detailed_log_respects_the_threshold_for_dns_and_connections() {
+        use crate::observe;
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let host = "diagnostic-log.example";
+        let cfg = Config::parse(b"hosts: {diagnostic-log.example: 127.0.0.1}\nrules: ['MATCH,DIRECT']").unwrap();
+        let flow = crate::nat::Flow {
+            src: "127.0.0.1:43210".parse().unwrap(),
+            dst: "127.0.0.1:443".parse().unwrap(),
+        };
+        observe::logging(true);
+        for (level, route, dns) in [("warning", false, false), ("info", true, false), ("debug", true, true)] {
+            observe::set_log_level(level);
+            drop(observe::Traffic::new(flow, &cfg, Target::Direct, "Tun", host, "tcp"));
+            lookup(&cfg, &query(host, 1), &NoNet).await.unwrap();
+            let events = observe::events();
+            let messages: Vec<_> = events.as_array().unwrap().iter()
+                .filter(|e| e["data"]["type"] == "log")
+                .filter_map(|e| e["data"]["data"]["Payload"].as_str())
+                .collect();
+            assert_eq!(messages.iter().any(|m| m.contains("diagnostic-log.example:443 match default using DIRECT")), route);
+            assert_eq!(messages.iter().any(|m| m.contains("[DNS] diagnostic-log.example A · hosts · RCODE 0")), dns);
+        }
+        observe::set_log_level("silent");
+        assert!(!observe::log_enabled("error"));
+        observe::set_log_level("warning");
+        observe::logging(false);
     }
 
     #[tokio::test]
