@@ -345,6 +345,22 @@ fn proxies(raw: &V, sel: &V) -> V {
     }
     V::Object(map)
 }
+fn stop_listeners(s: &mut State) {
+    s.listening = false;
+    if let Some(l) = s.listener.take() {
+        l.task.abort();
+    }
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        s.mixed_mesh = Default::default();
+        s.desktop.take();
+    }
+    observe::close(None);
+    observe::clear_history();
+    #[cfg(not(target_os = "android"))]
+    stopped();
+}
+
 fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
     if !s.listening {
         return Ok(());
@@ -445,7 +461,6 @@ fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
 fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<()> {
     let Prepared { catalog, cfg, view } = prepared;
     crate::socket::configure_keepalive(&raw);
-    configure_listener(s, &raw)?;
     crate::fake_ip::configure_sets(
         &raw["dns"],
         &catalog.rules,
@@ -460,7 +475,28 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
         cfg
     };
     let cfg = Arc::new(cfg);
-    #[cfg(any(target_os="linux", windows))] crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT)?;
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        let had_tun = s.desktop.is_some();
+        if let Err(e) = crate::desktop::configure(&mut s.desktop, &raw, &cfg, s.listening, &RT) {
+            // A failed first TUN leaves an already running mixed proxy usable.
+            // Replacing an active adapter may have removed its routes.
+            if had_tun && s.desktop.is_none() {
+                stop_listeners(s);
+            }
+            return Err(e);
+        }
+    }
+    if let Err(e) = configure_listener(s, &raw) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(previous) = &s.config {
+            if let Err(restore) = crate::desktop::configure(&mut s.desktop, &s.raw, previous, s.listening, &RT) {
+                stop_listeners(s);
+                return Err(io::Error::other(format!("{e}；恢复虚拟网卡失败：{restore}")));
+            }
+        }
+        return Err(e);
+    }
     #[cfg(any(target_os="linux", windows))] s.mixed_mesh.replace(&cfg, s.listening && s.desktop.is_none());
     observe::set_log_level(raw["log-level"].as_str().unwrap_or("warning"));
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
@@ -622,7 +658,25 @@ fn kernel_version() -> String {
     format!("{} {display}", env!("CARGO_PKG_NAME"))
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub(super) fn desktop_disconnected(generation: u64) {
+    let mut s = state();
+    if s.desktop.as_ref().is_some_and(|tun| tun.generation == generation) {
+        stop_listeners(&mut s);
+    }
+}
+
 fn dispatch(m: &str, data: &V) -> io::Result<V> {
+    // Independent of the lifecycle lock, including while the broker awaits consent.
+    #[cfg(any(windows, target_os = "linux"))]
+    if m == "getDesktopRuntime" {
+        let start = START.load(Ordering::Relaxed);
+        return Ok(json!({"start": start, "tun": start != 0 && crate::desktop::active()}));
+    }
+    if m == "getRunTime" {
+        let n = START.load(Ordering::Relaxed);
+        return Ok(json!(if n == 0 { String::new() } else { n.to_string() }));
+    }
     let arg = match data.as_str() {
         Some(s) => serde_json::from_str(s).unwrap_or_else(|_| data.clone()),
         None => data.clone(),
@@ -936,15 +990,21 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         }
         "getMode" => json!(s.raw["mode"].as_str().unwrap_or("rule")),
         "startListener" => {
-            s.listening = true;
             let raw = s.raw.clone();
-            configure_listener(&mut s, &raw)?;
-            #[cfg(any(target_os="linux", windows))] if let Some(cfg)=s.config.clone() {
-                if let Err(e)=crate::desktop::configure(&mut s.desktop,&raw,&cfg,true,&RT) {
-                    s.listening=false;
-                    if let Some(l)=s.listener.take(){l.task.abort();}
-                    return Err(e);
-                }
+            #[cfg(any(target_os = "linux", windows))]
+            let cfg = s.config.clone().ok_or(invalid("no active profile"))?;
+            #[cfg(any(target_os = "linux", windows))]
+            if let Err(e) = crate::desktop::configure(&mut s.desktop, &raw, &cfg, true, &RT) {
+                stop_listeners(&mut s);
+                return Err(e);
+            }
+            s.listening = true;
+            if let Err(e) = configure_listener(&mut s, &raw) {
+                stop_listeners(&mut s);
+                return Err(e);
+            }
+            #[cfg(any(target_os = "linux", windows))]
+            {
                 let mixed = s.desktop.is_none();
                 s.mixed_mesh.replace(&cfg, mixed);
             }
@@ -955,22 +1015,10 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             json!(true)
         }
         "stopListener" => {
-            #[cfg(any(target_os="linux", windows))] {s.desktop.take(); s.mixed_mesh = Default::default();}
-            s.listening = false;
-            if let Some(l) = s.listener.take() {
-                l.task.abort();
-            }
-            observe::close(None);
-            observe::clear_history();
-            #[cfg(not(target_os = "android"))]
-            stopped();
+            stop_listeners(&mut s);
             json!(true)
         }
         "getCurrentProfileName" => json!(string(&s.state, "current-profile-name")),
-        "getRunTime" => {
-            let n = START.load(Ordering::Relaxed);
-            json!(if n == 0 { String::new() } else { n.to_string() })
-        }
         "getAndroidVpnOptions" => {
             let v = &s.state["vpn-props"];
             text(
@@ -1222,7 +1270,6 @@ mod tests {
         let dst = origin.local_addr().unwrap();
         let spare = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = spare.local_addr().unwrap();
-        drop(spare);
         let tmp = std::env::temp_dir().join(format!(
             "meow-rust-control-{}-{}",
             std::process::id(),
@@ -1261,7 +1308,33 @@ mod tests {
         );
 
         dispatch("setupConfig", &json!({})).unwrap();
+        // A bind failure must leave no latent listener for future config updates.
+        assert!(dispatch("startListener", &V::Null).is_err());
+        assert!(!state().listening);
+        assert_eq!(dispatch("getRunTime", &V::Null).unwrap(), "");
+        drop(spare);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let mut s = state();
+            s.raw["tun"] = json!({"enable":true,"route-address":["invalid-route"]});
+            drop(s);
+            assert!(dispatch("startListener", &V::Null).is_err());
+            assert!(!state().listening);
+            assert!(state().listener.is_none());
+            assert!(TcpStream::connect(proxy).is_err());
+            assert_eq!(dispatch("getDesktopRuntime", &V::Null).unwrap(), json!({"start":0,"tun":false}));
+            state().raw["tun"] = json!({"enable":false});
+        }
         dispatch("startListener", &V::Null).unwrap();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            // A rejected hot update keeps the working mixed bind and old profile.
+            let other = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let change = json!({"mixed-port":other.port(),"tun":{"enable":true,"route-address":["invalid-route"]}});
+            assert!(dispatch("updateConfig", &change).is_err());
+            assert_eq!(state().listener.as_ref().unwrap().address, proxy);
+            assert!(state().listening);
+        }
         let echo = std::thread::spawn(move || {
             for _ in 0..2 {
                 let (mut s, _) = origin.accept().unwrap();

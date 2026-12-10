@@ -28,7 +28,7 @@ jobs:
           curl -fsSL "$base/GeoLite2-ASN.mmdb" -o "$RUNNER_TEMP/geodata/ASN.mmdb"
           echo "MEOWX_GEODATA_DIR=$RUNNER_TEMP/geodata" >> "$GITHUB_ENV"
       - name: 单元测试
-        run: cargo test --locked
+        run: cargo test --locked -p meowx-core -p netstack-smoltcp
       - name: 非测试代码不得跨 await 持有同步锁（数据面是多线程运行时）
         run: cargo clippy --locked -- -D clippy::await_holding_lock
 

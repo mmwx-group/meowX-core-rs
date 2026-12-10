@@ -24,9 +24,10 @@ struct Interfaces {
     v4: u32,
     v6: u32,
     tun: u32,
-    generation: u64,
     #[cfg(windows)] strict_dns:bool,
 }
+// The helper owns system routes from the first plan write through process exit.
+static EGRESS: Mutex<Option<Interfaces>> = Mutex::new(None);
 static ACTIVE: Mutex<Option<Interfaces>> = Mutex::new(None);
 
 pub(crate) fn physical_index() -> Option<u32> {
@@ -55,7 +56,6 @@ fn indexes() -> io::Result<Interfaces> {
         v4: index("-4"),
         v6: index("-6"),
         tun: 0,
-        generation: 0,
     })
 }
 #[cfg(windows)]
@@ -71,12 +71,11 @@ fn indexes() -> io::Result<Interfaces> {
         v4,
         v6,
         tun: 0,
-        generation: 0,
         strict_dns: false,
     })
 }
 #[cfg(windows)]
-pub fn strict_dns()->bool {ACTIVE.lock().unwrap().is_some_and(|i|i.strict_dns)}
+pub fn strict_dns()->bool {EGRESS.lock().unwrap().is_some_and(|i|i.strict_dns)}
 #[cfg(target_os = "linux")]
 fn bind_interface(fd: Handle, if4: u32, if6: u32) -> io::Result<()> {
     let mut family = 0i32;
@@ -152,7 +151,7 @@ pub fn active() -> bool {
     ACTIVE.lock().unwrap().is_some()
 }
 pub fn protect(fd: Handle) -> io::Result<()> {
-    if let Some(i) = *ACTIVE.lock().unwrap() {
+    if let Some(i) = *EGRESS.lock().unwrap() {
         bind_interface(fd, i.v4, i.v6)
     } else {
         Ok(())
@@ -361,9 +360,30 @@ mod elevated {
         Ok(Child(info.hProcess))
     }
 }
-fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExit)> {
+struct Broker {
+    stream: std::net::TcpStream,
+    exited: BrokerExit,
+}
+
+impl Drop for Broker {
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Both);
+        let _ = self.exited.recv_timeout(Duration::from_secs(6));
+    }
+}
+
+fn broker(plan: &Plan) -> io::Result<(Broker, Interfaces)> {
     use ring::rand::{SecureRandom, SystemRandom};
+    // configure is serialized by the control lock. A slow previous helper
+    // keeps its physical binding until the system has removed its routes.
+    if EGRESS.lock().unwrap().is_some() {
+        return Err(invalid("上一轮虚拟网卡仍在清理，请稍后再试"));
+    }
     let mut idx = indexes()?;
+    if idx.v4 == 0 && idx.v6 == 0 {
+        return Err(invalid("未找到可用于虚拟网卡出站的物理网卡"));
+    }
+    #[cfg(windows)] let mut physical_dns = None;
     #[cfg(windows)]
     if plan.strict_route{
         let script=format!("$ErrorActionPreference='Stop'; Get-DnsClientServerAddress | Where-Object {{ $_.InterfaceIndex -in @({},{}) }} | ForEach-Object {{ $_.ServerAddresses }}",idx.v4,idx.v6);
@@ -371,7 +391,7 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
         if !r.status.success(){return Err(invalid("无法读取物理网卡 DNS"));}
         let servers=String::from_utf8_lossy(&r.stdout).split_whitespace().filter_map(|s|s.parse::<std::net::IpAddr>().ok())
             .filter(|ip|!ip.is_unspecified() && *ip!=std::net::IpAddr::V4(*crate::config::Config::DNS_ADDRESS.ip())).map(|ip|ip.to_string()).collect::<Vec<_>>().join(",");
-        crate::dns::set_servers(&servers);
+        physical_dns = Some(servers);
         idx.strict_dns=true;
     }
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
@@ -404,10 +424,9 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
     };
     #[cfg(windows)]
     let mut child = launch(&helper, &port, &token)?;
-    // 等组件连回来（含用户点 UAC）最多 50 秒：要比界面等「开始监听」的 60 秒短，界面才拿得到真实结果，
-    // 不会把还在等的启动当成已经成功（那样会显示已连接、设上系统代理，实际没有在监听）
+    // 服务或提权进程启动后，等待它连接本地控制通道。
     let deadline = Instant::now() + Duration::from_secs(50);
-    let mut conn = loop {
+    let conn = loop {
         if Instant::now() > deadline {
             return Err(io::ErrorKind::TimedOut.into());
         }
@@ -432,10 +451,18 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
         }
     };
     let (stopped, exited) = std::sync::mpsc::channel();
+    #[cfg(windows)]
+    if let Some(servers) = physical_dns { crate::dns::set_servers(&servers); }
+    *EGRESS.lock().unwrap() = Some(idx);
     std::thread::spawn(move || {
         let _ = child.wait();
+        let mut route = EGRESS.lock().unwrap();
+        #[cfg(windows)] if idx.strict_dns { crate::dns::set_servers(""); }
+        *route = None;
         let _ = stopped.send(());
     });
+    let mut broker = Broker { stream: conn, exited };
+    let conn = &mut broker.stream;
     conn.set_read_timeout(Some(Duration::from_secs(60)))?;
     conn.set_nodelay(true)?;
     let data = serde_json::to_vec(plan)?;
@@ -460,25 +487,25 @@ fn broker(plan: &Plan) -> io::Result<(std::net::TcpStream, Interfaces, BrokerExi
         // 按网卡名取序号（IP Helper），不再起 PowerShell（以前约 1 秒）
         idx.tun = crate::desktop_windows_route::index_of(NAME)?;
     }
+    if idx.tun == 0 {
+        return Err(invalid("找不到已启动的虚拟网卡"));
+    }
     conn.set_read_timeout(None)?;
     conn.set_nonblocking(true)?;
-    Ok((conn, idx, exited))
+    Ok((broker, idx))
 }
 pub struct Session {
+    pub(super) generation: u64,
     plan: Plan,
     task: JoinHandle<()>,
     config: watch::Sender<Arc<Config>>,
-    close: std::net::TcpStream,
-    exited: BrokerExit,
+    _broker: Broker,
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        #[cfg(windows)] if self.plan.strict_route{crate::dns::set_servers("");}
         *ACTIVE.lock().unwrap() = None;
         crate::observe::ledger::network(String::new());
-        let _ = self.close.shutdown(std::net::Shutdown::Both);
         self.task.abort();
-        let _ = self.exited.recv_timeout(Duration::from_secs(6));
     }
 }
 pub fn configure(
@@ -501,12 +528,11 @@ pub fn configure(
         return Ok(());
     }
     slot.take();
-    let (sock, mut index, exited) = broker(&plan)?;
+    let (broker, index) = broker(&plan)?;
     static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    index.generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let close = sock.try_clone()?;
+    let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let _entered = rt.enter();
-    let conn = TcpStream::from_std(sock)?;
+    let conn = TcpStream::from_std(broker.stream.try_clone()?)?;
     let (tx, rx) = watch::channel(cfg.clone());
     let mtu = usize::from(plan.mtu);
     *ACTIVE.lock().unwrap() = Some(index);
@@ -515,17 +541,15 @@ pub fn configure(
         if let Err(e) = run(conn, rx, mtu).await {
             crate::observe::log("error", &format!("虚拟网卡已停止：{e}"));
         }
-        let mut slot = ACTIVE.lock().unwrap();
-        if slot.is_some_and(|i| i.generation == index.generation) {
-            *slot = None;
-        }
+        // Session::drop waits for the helper, so perform cleanup off the async runtime.
+        tokio::task::spawn_blocking(move || crate::control::desktop_disconnected(generation));
     });
     *slot = Some(Session {
+        generation,
         plan,
         task,
         config: tx,
-        close,
-        exited,
+        _broker: broker,
     });
     Ok(())
 }
@@ -715,5 +739,28 @@ pub fn identity_blob(data: &[u8], seal: bool) -> io::Result<Vec<u8>> {
         zeroize::Zeroize::zeroize(memory);
         LocalFree(out.pbData.cast());
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod broker_tests {
+    use super::*;
+
+    #[test]
+    fn broker_drop_closes_ipc_and_waits_for_route_cleanup() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut helper, _) = listener.accept().unwrap();
+        helper.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let (stopped, exited) = std::sync::mpsc::channel();
+        let (cleaned, observed) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            assert_eq!(helper.read(&mut [0]).unwrap(), 0);
+            cleaned.send(()).unwrap();
+            stopped.send(()).unwrap();
+        });
+        drop(Broker { stream, exited });
+        assert!(observed.try_recv().is_ok());
+        worker.join().unwrap();
     }
 }
