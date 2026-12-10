@@ -4,6 +4,8 @@ meowX-core-rs（MeowX 的跨平台 Rust 代理内核）以 GNU General Public Li
 
 Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The Hickory DNS Developers，© 2017 Google LLC），使用 chrono 0.4.45 记录本地日期（Copyright © 2014–2026 Kang Seonghoon and contributors）。两者均以 MIT 或 Apache-2.0 发布，MIT 许可正文见本文件。
 
+内核随附 netstack-smoltcp 0.2.5（上游提交 `0dd8eac3`），本地修改限制 TUN 的 TCP 套接字和收包队列。原始许可证保存在 `vendor/netstack-smoltcp/LICENSE-MIT` 和 `LICENSE-APACHE`。
+
 ## 内核随附的第三方许可正文
 
 AEAD 加解密（VMess、记录层）使用 BoringSSL（boring / boring-sys），Android 包随附 NDK 的 libc++ 共享运行库。

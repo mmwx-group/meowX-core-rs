@@ -88,6 +88,11 @@ pub async fn run<N: Network>(
     let mut cfg: Arc<Config> = live.borrow_and_update().clone();
     let mut watching = true;
     let (stack, runner, udp, tcp) = netstack_smoltcp::StackBuilder::default()
+        // Two protocol buffers and two stream buffers per socket: 256 MiB
+        // maximum per stack, including pending handshakes and closing sockets.
+        .tcp_recv_buffer_size(128 * 1024)
+        .tcp_send_buffer_size(128 * 1024)
+        .tcp_socket_limit(crate::socket::flow_limit().min(512))
         .enable_tcp(true)
         .enable_udp(true)
         .mtu(mtu)
