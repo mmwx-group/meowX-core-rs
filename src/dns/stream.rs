@@ -51,6 +51,14 @@ impl Connection {
             Self::Quic(s) => s.query(uri, q).await,
             Self::Framed(stream) => framed(stream.as_mut(), q).await,
             Self::Http(_) | Self::H2(_) => {
+                // RFC 8484 §4.1: send ID 0 and put the caller's ID back on the answer. Some DoH servers
+                // (xns.one) answer with ID 0 whatever the query carried, and `matches_question` would
+                // otherwise throw every answer from them away.
+                if q.len() < 12 {
+                    return Err(invalid("short DNS query"));
+                }
+                let mut wire = q.to_vec();
+                wire[..2].copy_from_slice(&[0, 0]);
                 let path = uri
                     .path_and_query()
                     .map(|p| p.as_str())
@@ -66,7 +74,7 @@ impl Connection {
                     .header("host", authority.as_str())
                     .header("content-type", "application/dns-message")
                     .header("accept", "application/dns-message")
-                    .body(Full::new(Bytes::copy_from_slice(q)))
+                    .body(Full::new(Bytes::from(wire)))
                     .map_err(io::Error::other)?;
                 let reply = match self {
                     Self::Http(s) => {
@@ -87,7 +95,12 @@ impl Connection {
                     .collect()
                     .await
                     .map_err(io::Error::other)?;
-                Ok(body.to_bytes().to_vec())
+                let mut reply = body.to_bytes().to_vec();
+                if reply.len() < 12 {
+                    return Err(invalid("short DoH response"));
+                }
+                reply[..2].copy_from_slice(&q[..2]);
+                Ok(reply)
             }
         }
     }
