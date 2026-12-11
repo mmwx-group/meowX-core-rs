@@ -775,10 +775,15 @@ type ResolvedKey = (u64, Vec<String>, String);
 static RESOLVED: LazyLock<std::sync::Mutex<HashMap<ResolvedKey, (Vec<Ipv4Addr>, Instant)>>> =
     LazyLock::new(Default::default);
 
-/// 用指定的一组上游解析 IPv4（并发问，取第一个有 A 记录的应答）；这组为空时用系统解析
+/// 照主解析器解析（没有专用上游的直连 / 节点域名）时带上的 fallback 与「只问 fallback」标记；None = 不套
+type Backup = Option<(Vec<String>, bool)>;
+
+/// 用指定的一组上游解析 IPv4（并发问，取第一个有 A 记录的应答）；这组为空时用系统解析。
+/// `backup` 有值时照主解析器的 fallback 语义来（见 fallback_race）
 async fn resolve_with(
     cfg: &Config,
     configured: &[String],
+    backup: Backup,
     host: &str,
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
@@ -793,59 +798,77 @@ async fn resolve_with(
     if servers.is_empty() {
         return net.resolve(host).await;
     }
-    let key = (
-        *NETWORK_EPOCH.borrow(),
-        servers.clone(),
-        host.to_ascii_lowercase(),
-    );
+    let backup = backup.filter(|(fallback, _)| !fallback.is_empty());
+    let mut asked = servers.clone();
+    if let Some((fallback, _)) = &backup {
+        asked.push("fallback".into());
+        asked.extend(fallback.iter().cloned());
+    }
+    let key = (*NETWORK_EPOCH.borrow(), asked, host.to_ascii_lowercase());
     if let Some((ips, until)) = RESOLVED.lock().unwrap().get(&key) {
         if *until > Instant::now() {
             return Ok(ips.clone());
         }
     }
     let q = build_query(host, 1).ok_or(invalid("invalid hostname"))?;
-    use futures_util::stream::{self, StreamExt};
-    let attempts = stream::iter(servers.clone())
-        .map(|endpoint| {
-            let q = &q;
-            async move {
-                tokio::time::timeout(
-                    Duration::from_secs(4),
-                    exchange(
-                        &endpoint,
-                        q,
-                        net,
-                        cfg,
-                        None,
-                    ),
-                )
-                .await
-            }
-        })
-        .buffer_unordered(8);
-    tokio::pin!(attempts);
-    while let Some(attempt) = attempts.next().await {
-        if let Ok(Ok(reply)) = attempt {
-            let found = parse_ipv4(&reply, &q);
-            if !found.is_empty() {
-                let ttl = found.iter().map(|v| v.1).min().unwrap_or(60).clamp(30, 600);
-                let ips: Vec<_> = found.into_iter().map(|v| v.0).collect();
-                let mut cache = RESOLVED.lock().unwrap();
-                if cache.len() >= 1024 {
-                    cache.clear();
+    let found = if let Some((fallback, forced)) = backup {
+        let (_, end, _) = crate::mesh_dns::question(&q).ok_or(invalid("invalid hostname"))?;
+        fallback_race(cfg, &servers, &fallback, forced, &q, end, net)
+            .await
+            .map(|answer| parse_ipv4(&answer.wire, &q))
+            .unwrap_or_default()
+    } else {
+        use futures_util::stream::{self, StreamExt};
+        let attempts = stream::iter(servers.clone())
+            .map(|endpoint| {
+                let q = &q;
+                async move {
+                    tokio::time::timeout(Duration::from_secs(4), exchange(&endpoint, q, net, cfg, None)).await
                 }
-                cache.insert(
-                    key,
-                    (
-                        ips.clone(),
-                        Instant::now() + Duration::from_secs(ttl.into()),
-                    ),
-                );
-                return Ok(ips);
+            })
+            .buffer_unordered(8);
+        tokio::pin!(attempts);
+        let mut found = Vec::new();
+        while let Some(attempt) = attempts.next().await {
+            if let Ok(Ok(reply)) = attempt {
+                found = parse_ipv4(&reply, &q);
+                if !found.is_empty() {
+                    break;
+                }
             }
         }
+        found
+    };
+    if found.is_empty() {
+        return Err(invalid("no IPv4 address"));
     }
-    Err(invalid("no IPv4 address"))
+    let ttl = found.iter().map(|v| v.1).min().unwrap_or(60).clamp(30, 600);
+    let ips: Vec<_> = found.into_iter().map(|v| v.0).collect();
+    let mut cache = RESOLVED.lock().unwrap();
+    if cache.len() >= 1024 {
+        cache.clear();
+    }
+    cache.insert(key, (ips.clone(), Instant::now() + Duration::from_secs(ttl.into())));
+    Ok(ips)
+}
+
+/// 照主解析器解析这个域名时要不要套 fallback：没命中 nameserver-policy 且写了 fallback 才套（同 resolve_answer）
+fn main_backup(cfg: &Config, host: &str) -> Backup {
+    let policy = &cfg.dns_policy;
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    if policy.names.select(&policy.sets, host).is_some() {
+        return None;
+    }
+    let (fallback, forced) = main_fallback(cfg, host);
+    (!fallback.is_empty()).then_some((fallback, forced))
+}
+
+/// 直连解析的 fallback：只在照主解析器（没写 direct-nameserver）时套，写了 direct-nameserver 就只问它（同 mihomo）
+fn direct_backup(cfg: &Config, host: &str) -> Backup {
+    if !cfg.dns_servers.direct.is_empty() {
+        return None;
+    }
+    main_backup(cfg, host)
 }
 
 /// 主解析器对这个域名用哪组上游：nameserver-policy 点名的那组（按 hosts 别名指向的名字），否则 nameserver
@@ -860,7 +883,7 @@ fn main_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
 }
 
 /// 直连要拨的域名用哪组上游（同 mihomo，2026-12 黑盒逐项对过）：没写 direct-nameserver 时照主解析器
-/// （nameserver-policy → nameserver）；写了就只问它、不看策略，开了 `direct-nameserver-follow-policy` 才先看
+/// （nameserver-policy → nameserver，没命中策略时套 fallback，见 direct_backup）；写了就只问它、不看策略，开了 `direct-nameserver-follow-policy` 才先看
 /// nameserver-policy、命中就用它点名的那组。default-nameserver 只用来解析上游自己的域名，不在这条链上——
 /// 以前没写 direct-nameserver 时退到它，订阅特意把 nameserver 配成某家 DNS 服务时直连域名就绕开了那家服务
 fn direct_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
@@ -880,7 +903,7 @@ fn direct_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
 /// 直连要拨的域名：上游见 direct_servers，都没写用系统解析
 pub(crate) async fn resolve_rule(cfg:&Config,host:&str,net:&impl Network)->io::Result<Vec<Ipv4Addr>>{
     crate::dns_trace::start("分流规则解析");
-    resolve_with(cfg,direct_servers(cfg,host),host,net).await
+    resolve_with(cfg,direct_servers(cfg,host),direct_backup(cfg,host),host,net).await
 }
 pub async fn resolve_direct(
     cfg: &Config,
@@ -888,12 +911,12 @@ pub async fn resolve_direct(
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("直连解析");
-    resolve_with(cfg, direct_servers(cfg, host), host, net).await
+    resolve_with(cfg, direct_servers(cfg, host), direct_backup(cfg, host), host, net).await
 }
 
 /// 节点服务器的域名用哪组上游：先看 proxy-server-nameserver-policy（按 hosts 别名指向的名字；域名 / geosite: / rule-set:
 /// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；否则写了 proxy-server-nameserver
-/// 就用它；两样都没有时照主解析器（nameserver-policy → nameserver，同 mihomo）。不再退到 direct-nameserver /
+/// 就用它；两样都没有时照主解析器（nameserver-policy → nameserver，没命中策略时套 fallback，同 mihomo）。不再退到 direct-nameserver /
 /// default-nameserver。普通查询与直连解析不看节点策略
 fn proxy_server_upstreams<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
     node_upstreams(cfg, host).unwrap_or_else(|| main_servers(cfg, host))
@@ -935,7 +958,7 @@ pub(crate) fn resolve_node_server<'a>(
         match node_upstreams(cfg, host) {
             Some(servers) => {
                 crate::dns_trace::start("代理节点解析");
-                resolve_with(cfg, servers, host, net).await
+                resolve_with(cfg, servers, None, host, net).await
             }
             None => net.resolve(host).await,
         }
@@ -1032,14 +1055,17 @@ pub async fn resolve_proxy_server(
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("代理节点解析");
     if let Some(servers) = node_upstreams(cfg, host) {
-        return resolve_with(cfg, servers, host, net).await;
+        return resolve_with(cfg, servers, None, host, net).await;
     }
-    let direct: Vec<String> = main_servers(cfg, host)
-        .iter()
-        .filter(|entry| split_outbound(entry).1.is_none_or(|via| via.eq_ignore_ascii_case("DIRECT")))
-        .cloned()
-        .collect();
-    resolve_with(cfg, &direct, host, net).await
+    let unproxied = |entries: &[String]| -> Vec<String> {
+        entries
+            .iter()
+            .filter(|entry| split_outbound(entry).1.is_none_or(|via| via.eq_ignore_ascii_case("DIRECT")))
+            .cloned()
+            .collect()
+    };
+    let backup = main_backup(cfg, host).map(|(fallback, forced)| (unproxied(&fallback), forced));
+    resolve_with(cfg, &unproxied(main_servers(cfg, host)), backup, host, net).await
 }
 
 /// mihomo 写法 `地址#出站&参数=值`：`#` 之后按 `&` 分段，不带 `=` 的那段是出站名，带 `=` 的是参数（ecs / h3 等，这里不认、忽略）。
@@ -1646,49 +1672,12 @@ async fn resolve_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8],
         let Ok(_slot) = SLOTS.try_acquire() else {
             return local(header_reply(query, end, 2), "DNS 并发已满");
         };
-        let fallback = if matched.is_some() || !matches!(kind, 1 | 28) {
-            Vec::new()
+        let (fallback, forced) = if matched.is_some() || !matches!(kind, 1 | 28) {
+            (Vec::new(), false)
         } else {
-            expand(&policy.fallback)
+            main_fallback(cfg, &host)
         };
-        let forced = !fallback.is_empty()
-            && policy
-                .domains
-                .iter()
-                .any(|d| crate::fake_ip::matches(&host, d, &policy.sets));
-        let primary = race(cfg, &servers, query, end, net);
-        let backup = race(cfg, &fallback, query, end, net);
-        let result = if fallback.is_empty() {
-            primary.await
-        } else if forced {
-            backup.await
-        } else {
-            tokio::pin!(primary, backup);
-            // A fast backup must never outrank a valid primary. Dropping the losing
-            // future also cancels its socket while a network change is in flight.
-            let (main, early_backup) = if policy.lazy {
-                (primary.await, None)
-            } else {
-                tokio::select! {
-                    biased;
-                    main = &mut primary => (main, None),
-                    other = &mut backup => (primary.await, Some(other)),
-                }
-            };
-            let acceptable = main.as_ref().is_some_and(|a| {
-                let mut ips = answer_ips(&a.wire, end).peekable();
-                a.wire[3] & 15 == 0
-                    && ips.peek().is_some()
-                    && ips.all(|ip| !policy.rejects_address(ip))
-            });
-            if acceptable {
-                main
-            } else if let Some(other) = early_backup {
-                other
-            } else {
-                backup.await
-            }
-        };
+        let result = fallback_race(cfg, &servers, &fallback, forced, query, end, net).await;
         if let Some(answer) = result {
             if cacheable {
                 let current = NETWORK_EPOCH.borrow();
@@ -1710,6 +1699,66 @@ async fn resolve_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8],
     answer.wire[..2].copy_from_slice(&query[..2]);
     answers(&mut answer.wire, query, &host, end)?;
     Ok(answer)
+}
+
+/// fallback 那组上游，以及这个域名是不是只问 fallback（fallback-filter 的 domain / geosite 命中）；没写 fallback 时是空的。
+/// 调用处自己判断该不该套（只管 A / AAAA、nameserver-policy 命中的不套）
+fn main_fallback(cfg: &Config, host: &str) -> (Vec<String>, bool) {
+    let policy = &cfg.dns_policy;
+    let fallback = expand(&policy.fallback);
+    let forced = !fallback.is_empty()
+        && policy
+            .domains
+            .iter()
+            .any(|d| crate::fake_ip::matches(host, d, &policy.sets));
+    (fallback, forced)
+}
+
+/// 主解析器问上游的那一轮（mihomo 的 fallback 语义）：`fallback` 为空只问 `servers`；`forced` 只问 fallback；否则两边都问
+/// （fallback-lazy-query 时先只问 servers），servers 的应答出错、没有地址、或有地址落在 fallback-filter 里时用 fallback 的
+async fn fallback_race(
+    cfg: &Config,
+    servers: &[String],
+    fallback: &[String],
+    forced: bool,
+    query: &[u8],
+    end: usize,
+    net: &impl Network,
+) -> Option<Answer> {
+    let policy = &cfg.dns_policy;
+    let primary = race(cfg, servers, query, end, net);
+    if fallback.is_empty() {
+        return primary.await;
+    }
+    let backup = race(cfg, fallback, query, end, net);
+    if forced {
+        return backup.await;
+    }
+    tokio::pin!(primary, backup);
+    // A fast backup must never outrank a valid primary. Dropping the losing
+    // future also cancels its socket while a network change is in flight.
+    let (main, early_backup) = if policy.lazy {
+        (primary.await, None)
+    } else {
+        tokio::select! {
+            biased;
+            main = &mut primary => (main, None),
+            other = &mut backup => (primary.await, Some(other)),
+        }
+    };
+    let acceptable = main.as_ref().is_some_and(|a| {
+        let mut ips = answer_ips(&a.wire, end).peekable();
+        a.wire[3] & 15 == 0
+            && ips.peek().is_some()
+            && ips.all(|ip| !policy.rejects_address(ip))
+    });
+    if acceptable {
+        main
+    } else if let Some(other) = early_backup {
+        other
+    } else {
+        backup.await
+    }
 }
 
 fn answer_ips(wire: &[u8], pos: usize) -> impl Iterator<Item = IpAddr> + '_ {
@@ -1842,7 +1891,10 @@ pub(crate) async fn direct6(
     let (_, end, _) = crate::mesh_dns::question(&query).ok_or(invalid("invalid IPv6 query"))?;
     let wire = if let Some(answer) = cfg.hosts.answer(&query, host, end, 28) {
         answer
-    } else if let Some(answer) = race(cfg, &servers, &query, end, net).await {
+    } else if let Some(answer) = match direct_backup(cfg, host) {
+        Some((fallback, forced)) => fallback_race(cfg, &servers, &fallback, forced, &query, end, net).await,
+        None => race(cfg, &servers, &query, end, net).await,
+    } {
         answer.wire
     } else {
         system_answer(configured, &query, end, 28, host, net)
@@ -2613,6 +2665,43 @@ mod parity_tests {
             assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(2));
             assert_eq!(resolve_rule(&no_direct, "www.other.example", &NoNet).await.unwrap(), v4(3));
         }
+    }
+
+    /// 照主解析器解析的直连 / 节点域名也套 fallback（同 mihomo）：nameserver 的地址落在 fallback-filter 里就用 fallback 的，
+    /// fallback-filter 的 domain 命中只问 fallback，nameserver-policy 命中的不套；写了专用上游的只问专用那组
+    #[tokio::test]
+    async fn direct_and_node_names_use_fallback_when_following_the_main_resolver() {
+        let clean = fake_dns(Ipv4Addr::new(192, 0, 2, 20)).await;      // 应答可用
+        let polluted = fake_dns(Ipv4Addr::new(203, 0, 113, 7)).await;  // 应答落在 fallback-filter 的 ipcidr 里
+        let fallback = fake_dns(Ipv4Addr::new(198, 51, 100, 20)).await;
+        let direct = fake_dns(Ipv4Addr::new(203, 0, 113, 8)).await;
+        let config = |nameserver: SocketAddrV4, extra: &str| {
+            let yaml = format!(
+                "dns: {{nameserver: ['udp://{nameserver}'], fallback: ['udp://{fallback}'], fallback-filter: {{geoip: false, ipcidr: ['203.0.113.0/24'], domain: ['+.forced.example']}}, nameserver-policy: {{'+.policy.example': 'udp://{polluted}'}}{extra}}}\nrules: ['MATCH,DIRECT']\n"
+            );
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let (bad, good, backup) = (Ipv4Addr::new(203, 0, 113, 7), Ipv4Addr::new(192, 0, 2, 20), Ipv4Addr::new(198, 51, 100, 20));
+
+        let polluted_main = config(polluted, "");
+        assert_eq!(resolve_direct(&polluted_main, "a.example", &NoNet).await.unwrap(), [backup]);
+        assert_eq!(resolve_rule(&polluted_main, "b.example", &NoNet).await.unwrap(), [backup]);
+        assert_eq!(resolve_proxy_server(&polluted_main, "node.example", &NoNet).await.unwrap(), [backup]);
+        // nameserver-policy 命中：用策略的那组，不套 fallback
+        assert_eq!(resolve_direct(&polluted_main, "www.policy.example", &NoNet).await.unwrap(), [bad]);
+        assert_eq!(resolve_proxy_server(&polluted_main, "hk.policy.example", &NoNet).await.unwrap(), [bad]);
+
+        let clean_main = config(clean, "");
+        assert_eq!(resolve_direct(&clean_main, "c.example", &NoNet).await.unwrap(), [good]);
+        assert_eq!(resolve_proxy_server(&clean_main, "node2.example", &NoNet).await.unwrap(), [good]);
+        // fallback-filter 的 domain：只问 fallback
+        assert_eq!(resolve_direct(&clean_main, "x.forced.example", &NoNet).await.unwrap(), [backup]);
+        assert_eq!(resolve_proxy_server(&clean_main, "y.forced.example", &NoNet).await.unwrap(), [backup]);
+
+        // 写了专用上游：只问它，落在 ipcidr 里也照用
+        let dedicated = config(clean, &format!(", direct-nameserver: ['udp://{direct}'], proxy-server-nameserver: ['udp://{direct}']"));
+        assert_eq!(resolve_direct(&dedicated, "d.example", &NoNet).await.unwrap(), [Ipv4Addr::new(203, 0, 113, 8)]);
+        assert_eq!(resolve_proxy_server(&dedicated, "node3.example", &NoNet).await.unwrap(), [Ipv4Addr::new(203, 0, 113, 8)]);
     }
 
     /// 没写专用上游时直连 / 节点域名都照主解析器（同 mihomo）：default-nameserver 不在这条链上，direct-nameserver 也不管节点；
