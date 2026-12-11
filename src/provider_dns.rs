@@ -140,14 +140,14 @@ impl NameserverPolicy {
 }
 
 /// 写了 proxy-server-nameserver-policy 却没写 proxy-server-nameserver：mihomo 整份配置报错；这里照常载入，策略照样生效，
-/// 没命中的节点域名走 DnsServers::proxy_server_chain 剩下的回退，只记一条告警（日志与订阅告警用同一句）
+/// 没命中的节点域名照主解析器（nameserver-policy → nameserver），只记一条告警（日志与订阅告警用同一句）
 pub fn proxy_server_policy_lacks_nameserver(dns: &Value) -> bool {
     dns["proxy-server-nameserver-policy"]
         .as_object()
         .is_some_and(|map| !map.is_empty())
         && servers(&dns["proxy-server-nameserver"]).is_empty()
 }
-pub const PROXY_SERVER_POLICY_LACKS_NAMESERVER: &str = "写了 proxy-server-nameserver-policy 但没写 proxy-server-nameserver：没命中策略的节点域名按 direct-nameserver → default-nameserver → nameserver 解析";
+pub const PROXY_SERVER_POLICY_LACKS_NAMESERVER: &str = "写了 proxy-server-nameserver-policy 但没写 proxy-server-nameserver：没命中策略的节点域名按 nameserver 解析";
 
 pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
     NameserverPolicy::new(dns)
@@ -156,8 +156,9 @@ pub fn upstreams(dns: &Value, sets: &List, name: &str) -> Vec<String> {
         .unwrap_or_else(|| servers(&dns["nameserver"]))
 }
 
-/// dns 段里几组专用上游（同 iOS DNSConfig 的 directVariant / proxyServerVariant）。都不套 nameserver-policy；
-/// 节点服务器的域名另有自己的一份策略 proxy-server-nameserver-policy（NameserverPolicy::proxy_server）
+/// dns 段里几组上游。谁用哪组见 dns::direct_servers / dns::proxy_server_upstreams（同 mihomo：没写专用的那组就照主解析器，
+/// default-nameserver 只解析上游自己的域名）；节点服务器的域名另有自己的一份策略 proxy-server-nameserver-policy
+/// （NameserverPolicy::proxy_server）
 #[derive(Default, Clone, Debug, PartialEq)]
 pub struct DnsServers {
     pub nameserver: Vec<String>,
@@ -178,25 +179,6 @@ impl DnsServers {
                 .as_bool()
                 .unwrap_or(false),
         }
-    }
-    /// 直连要拨的域名用哪组：direct-nameserver → default-nameserver → nameserver
-    pub fn direct_chain(&self) -> &[String] {
-        [&self.direct, &self.default, &self.nameserver]
-            .into_iter()
-            .find(|v| !v.is_empty())
-            .map_or(&[][..], Vec::as_slice)
-    }
-    /// 节点服务器的域名用哪组：proxy-server-nameserver → direct-nameserver → default-nameserver → nameserver
-    pub fn proxy_server_chain(&self) -> &[String] {
-        [
-            &self.proxy_server,
-            &self.direct,
-            &self.default,
-            &self.nameserver,
-        ]
-        .into_iter()
-        .find(|v| !v.is_empty())
-        .map_or(&[][..], Vec::as_slice)
     }
 }
 
@@ -251,7 +233,7 @@ mod chain_tests {
     }
 
     #[test]
-    fn direct_and_proxy_server_chains_follow_ios_priority() {
+    fn dns_servers_are_read_per_role() {
         let s = |v: serde_json::Value| DnsServers::new(&v);
         let all = s(serde_json::json!({
             "nameserver":["https://8.8.8.8/dns-query#PROXY"],
@@ -259,15 +241,12 @@ mod chain_tests {
             "direct-nameserver":["https://120.53.53.53/dns-query"],
             "proxy-server-nameserver":"https://1.12.12.12/dns-query"
         }));
-        assert_eq!(all.direct_chain(), ["https://120.53.53.53/dns-query"]);
-        assert_eq!(all.proxy_server_chain(), ["https://1.12.12.12/dns-query"]);
+        assert_eq!(all.direct, ["https://120.53.53.53/dns-query"]);
+        assert_eq!(all.proxy_server, ["https://1.12.12.12/dns-query"]);
+        assert_eq!(all.default, ["223.5.5.5"]);
         let only_default =
             s(serde_json::json!({"nameserver":["1.1.1.1"],"default-nameserver":["223.5.5.5"]}));
-        assert_eq!(only_default.direct_chain(), ["223.5.5.5"]);
-        assert_eq!(only_default.proxy_server_chain(), ["223.5.5.5"]);
-        let only_ns = s(serde_json::json!({"nameserver":["1.1.1.1"]}));
-        assert_eq!(only_ns.direct_chain(), ["1.1.1.1"]);
-        assert!(s(serde_json::json!({})).direct_chain().is_empty());
+        assert!(only_default.direct.is_empty() && only_default.proxy_server.is_empty());
         // direct-nameserver-follow-policy：缺省关，只认布尔值
         assert!(!all.direct_follow_policy);
         let follow = |v: serde_json::Value| {

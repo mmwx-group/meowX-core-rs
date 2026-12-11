@@ -848,18 +848,33 @@ async fn resolve_with(
     Err(invalid("no IPv4 address"))
 }
 
-/// 直连要拨的域名用哪组上游：direct-nameserver → default-nameserver → nameserver，缺省不套 nameserver-policy。
-/// 写了 direct-nameserver 又开了 `direct-nameserver-follow-policy` 时先看 nameserver-policy（按 hosts 别名指向的名字），
-/// 命中就用它点名的那组（同 mihomo；没写 direct-nameserver 时这个开关不起作用）
+/// 主解析器对这个域名用哪组上游：nameserver-policy 点名的那组（按 hosts 别名指向的名字），否则 nameserver
+/// （与 resolve_answer 里的选法相同）
+fn main_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
+    let policy = &cfg.dns_policy;
+    let host = cfg.hosts.alias(host).unwrap_or(host);
+    policy
+        .names
+        .select(&policy.sets, host)
+        .unwrap_or(&cfg.dns_servers.nameserver)
+}
+
+/// 直连要拨的域名用哪组上游（同 mihomo，2026-12 黑盒逐项对过）：没写 direct-nameserver 时照主解析器
+/// （nameserver-policy → nameserver）；写了就只问它、不看策略，开了 `direct-nameserver-follow-policy` 才先看
+/// nameserver-policy、命中就用它点名的那组。default-nameserver 只用来解析上游自己的域名，不在这条链上——
+/// 以前没写 direct-nameserver 时退到它，订阅特意把 nameserver 配成某家 DNS 服务时直连域名就绕开了那家服务
 fn direct_servers<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
     let (servers, policy) = (&cfg.dns_servers, &cfg.dns_policy);
-    if servers.direct_follow_policy && !servers.direct.is_empty() {
+    if servers.direct.is_empty() {
+        return main_servers(cfg, host);
+    }
+    if servers.direct_follow_policy {
         let host = cfg.hosts.alias(host).unwrap_or(host);
         if let Some(matched) = policy.names.select(&policy.sets, host) {
             return matched;
         }
     }
-    servers.direct_chain()
+    &servers.direct
 }
 
 /// 直连要拨的域名：上游见 direct_servers，都没写用系统解析
@@ -877,10 +892,11 @@ pub async fn resolve_direct(
 }
 
 /// 节点服务器的域名用哪组上游：先看 proxy-server-nameserver-policy（按 hosts 别名指向的名字；域名 / geosite: / rule-set:
-/// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；没写、没命中、或那组里没有一个
-/// 认得的上游时，照旧 proxy-server-nameserver → direct → default → nameserver。普通查询与直连解析不看这份策略
+/// 的写法与分段顺序同 nameserver-policy，上游同样可带 `#出站`），命中就用它点名的那组；否则写了 proxy-server-nameserver
+/// 就用它；两样都没有时照主解析器（nameserver-policy → nameserver，同 mihomo）。不再退到 direct-nameserver /
+/// default-nameserver。普通查询与直连解析不看节点策略
 fn proxy_server_upstreams<'a>(cfg: &'a Config, host: &str) -> &'a [String] {
-    proxy_server_policy_match(cfg, host).unwrap_or(cfg.dns_servers.proxy_server_chain())
+    node_upstreams(cfg, host).unwrap_or_else(|| main_servers(cfg, host))
 }
 
 /// proxy-server-nameserver-policy 对这个域名点名的那组上游；没写、没命中、或那组里没有一个认得的上游时是 None
@@ -899,7 +915,7 @@ fn proxy_server_policy_match<'a>(cfg: &'a Config, host: &str) -> Option<&'a [Str
 /// 以前一直用系统解析的那几处节点地址——hysteria2、WireGuard、走 UDP 的节点（SS / SOCKS5 / Mieru 的 UDP）、XHTTP、
 /// 前置节点带不了域名时的 dialer-proxy 出口节点，以及各处节点域名的 AAAA——用哪组上游：命中 proxy-server-nameserver-policy
 /// 用它点名的那组，否则写了 proxy-server-nameserver 就用它；两样都没有是 None，调用处照旧系统解析。
-/// 不像 proxy_server_upstreams 那样再退到 direct / default / nameserver：这几处以前不看 dns 段，nameserver 又常写成经代理查
+/// 不像 proxy_server_upstreams 那样再照主解析器的 nameserver：这几处以前不看 dns 段，nameserver 又常写成经代理查
 /// （#组名），退过去会让没写这两个键的配置换一种解析结果、甚至成环（节点靠自己解析自己）
 fn node_upstreams<'a>(cfg: &'a Config, host: &str) -> Option<&'a [String]> {
     proxy_server_policy_match(cfg, host).or_else(|| {
@@ -1006,14 +1022,24 @@ async fn resolve_with6(
     Err(invalid("no IPv6 address"))
 }
 
-/// 节点服务器的域名：上游见 proxy_server_upstreams，都没写用系统解析
+/// 节点服务器的域名：上游见 proxy_server_upstreams，都没写用系统解析。
+/// 没有专用上游、照主解析器那组时跳过经代理查的上游（`#组名` / `#RULES`）：解析节点的域名不能反过来依赖节点
+/// （mihomo 在这种配置下节点域名解析不出来，它的文档管这叫鸡蛋问题）；一台都不剩就用系统解析
 pub async fn resolve_proxy_server(
     cfg: &Config,
     host: &str,
     net: &impl Network,
 ) -> io::Result<Vec<Ipv4Addr>> {
     crate::dns_trace::start("代理节点解析");
-    resolve_with(cfg, proxy_server_upstreams(cfg, host), host, net).await
+    if let Some(servers) = node_upstreams(cfg, host) {
+        return resolve_with(cfg, servers, host, net).await;
+    }
+    let direct: Vec<String> = main_servers(cfg, host)
+        .iter()
+        .filter(|entry| split_outbound(entry).1.is_none_or(|via| via.eq_ignore_ascii_case("DIRECT")))
+        .cloned()
+        .collect();
+    resolve_with(cfg, &direct, host, net).await
 }
 
 /// mihomo 写法 `地址#出站&参数=值`：`#` 之后按 `&` 分段，不带 `=` 的那段是出站名，带 `=` 的是参数（ecs / h3 等，这里不认、忽略）。
@@ -2547,8 +2573,8 @@ mod parity_tests {
         );
     }
 
-    /// direct-nameserver-follow-policy：缺省直连解析不看 nameserver-policy；打开后命中策略的域名用策略点名的上游，
-    /// 没命中的仍用 direct-nameserver；没写 direct-nameserver 时开关不起作用
+    /// direct-nameserver-follow-policy：写了 direct-nameserver 时缺省直连解析不看 nameserver-policy；打开后命中策略的域名
+    /// 用策略点名的上游，没命中的仍用 direct-nameserver；没写 direct-nameserver 时直连解析就是主解析器那套
     #[tokio::test]
     async fn direct_resolution_follows_nameserver_policy_only_when_asked() {
         let direct = fake_dns(Ipv4Addr::new(10, 0, 1, 1)).await;
@@ -2580,10 +2606,49 @@ mod parity_tests {
         assert_eq!(resolve_rule(&on, "www.policy.example", &NoNet).await.unwrap(), v4(2));
         assert_eq!(resolve_direct(&on, "www.other.example", &NoNet).await.unwrap(), v4(1));
 
-        // 没写 direct-nameserver：开关不起作用，直连解析照旧用 nameserver、不看策略
-        let no_direct = config(", direct-nameserver-follow-policy: true");
-        assert_eq!(direct_servers(&no_direct, "www.policy.example"), [format!("udp://{main}")]);
-        assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(3));
+        // 没写 direct-nameserver：直连解析照主解析器（策略命中用策略的，否则 nameserver），开关写不写都一样
+        for no_direct in [config(", direct-nameserver-follow-policy: true"), config("")] {
+            assert_eq!(direct_servers(&no_direct, "www.policy.example"), [format!("udp://{policy}")]);
+            assert_eq!(direct_servers(&no_direct, "alias.test"), [format!("udp://{policy}")]);
+            assert_eq!(resolve_direct(&no_direct, "www.policy.example", &NoNet).await.unwrap(), v4(2));
+            assert_eq!(resolve_rule(&no_direct, "www.other.example", &NoNet).await.unwrap(), v4(3));
+        }
+    }
+
+    /// 没写专用上游时直连 / 节点域名都照主解析器（同 mihomo）：default-nameserver 不在这条链上，direct-nameserver 也不管节点；
+    /// nameserver-policy 对两者都生效；节点解析跳过经代理查的上游，一台都不剩时用系统解析
+    #[tokio::test]
+    async fn direct_and_node_names_follow_the_main_resolver_without_dedicated_servers() {
+        let bootstrap = fake_dns(Ipv4Addr::new(10, 0, 6, 1)).await;
+        let main = fake_dns(Ipv4Addr::new(10, 0, 6, 2)).await;
+        let direct = fake_dns(Ipv4Addr::new(10, 0, 6, 3)).await;
+        let policy = fake_dns(Ipv4Addr::new(10, 0, 6, 4)).await;
+        let config = |nameserver: &str, extra: &str| {
+            let yaml = format!(
+                "dns: {{default-nameserver: ['udp://{bootstrap}'], nameserver: [{nameserver}], nameserver-policy: {{'+.policy.example': 'udp://{policy}'}}{extra}}}\nproxies: [{{name: node, type: socks5, server: 127.0.0.1, port: 9}}]\nproxy-groups: [{{name: PROXY, type: select, proxies: [node]}}]\nrules: ['MATCH,DIRECT']\n"
+            );
+            Config::parse(yaml.as_bytes()).unwrap()
+        };
+        let v4 = |d: u8| vec![Ipv4Addr::new(10, 0, 6, d)];
+
+        let plain = config(&format!("'udp://{main}'"), "");
+        assert_eq!(resolve_direct(&plain, "cn.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_proxy_server(&plain, "node.example", &NoNet).await.unwrap(), v4(2));
+        assert_eq!(resolve_direct(&plain, "www.policy.example", &NoNet).await.unwrap(), v4(4));
+        assert_eq!(resolve_proxy_server(&plain, "hk.policy.example", &NoNet).await.unwrap(), v4(4));
+
+        // 写了 direct-nameserver：只管直连，节点域名仍照主解析器
+        let with_direct = config(&format!("'udp://{main}'"), &format!(", direct-nameserver: ['udp://{direct}']"));
+        assert_eq!(resolve_direct(&with_direct, "cn.example", &NoNet).await.unwrap(), v4(3));
+        assert_eq!(resolve_proxy_server(&with_direct, "node.example", &NoNet).await.unwrap(), v4(2));
+
+        // nameserver 里经代理查的那台对节点解析不算数：剩下直连的那台来答
+        let mixed = config(&format!("'udp://127.0.0.1:9#PROXY', 'udp://{main}'"), "");
+        assert_eq!(proxy_server_upstreams(&mixed, "node.example").len(), 2);
+        assert_eq!(resolve_proxy_server(&mixed, "node.example", &NoNet).await.unwrap(), v4(2));
+        // 全是经代理查的：不拿节点解析节点，落到系统解析（这里的假网络没有系统解析，所以是错误而不是卡住）
+        let proxied = config("'udp://127.0.0.1:9#PROXY'", "");
+        assert!(resolve_proxy_server(&proxied, "node.example", &NoNet).await.is_err());
     }
 
     /// proxy-server-nameserver-policy：节点服务器的域名命中策略就用策略点名的上游（值是一个或一组，按 hosts 别名指向的名字匹配），
@@ -2709,7 +2774,7 @@ mod parity_tests {
     }
 
     /// 写了 proxy-server-nameserver-policy 却没写 proxy-server-nameserver（mihomo 整份配置报错）：配置照常载入，策略照样生效，
-    /// 没命中的走原来的回退（direct → default → nameserver）；策略点名的那组没有一个认得的上游时当作没命中
+    /// 没命中的照主解析器（nameserver-policy → nameserver）；策略点名的那组没有一个认得的上游时当作没命中
     #[tokio::test]
     async fn proxy_server_policy_works_without_proxy_server_nameserver() {
         let main = fake_dns(Ipv4Addr::new(10, 0, 3, 1)).await;
@@ -2736,12 +2801,13 @@ mod parity_tests {
 
         let with_direct = config(&format!(", direct-nameserver: ['udp://{direct}']"));
         assert_eq!(resolve_proxy_server(&with_direct, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
-        assert_eq!(resolve_proxy_server(&with_direct, "node.self.example", &NoNet).await.unwrap(), v4(2));
+        // direct-nameserver 只管直连：没命中节点策略的节点域名照主解析器问 nameserver
+        assert_eq!(resolve_proxy_server(&with_direct, "node.self.example", &NoNet).await.unwrap(), v4(1));
 
-        // 没写这个字段：策略是空的，节点解析就是原来那条链；写了 proxy-server-nameserver 就不算「缺」
+        // 没写这个字段：策略是空的，节点解析照主解析器；写了 proxy-server-nameserver 就不算「缺」
         let plain = Config::parse(format!("dns: {{nameserver: ['udp://{main}']}}\nrules: ['MATCH,DIRECT']\n").as_bytes()).unwrap();
         assert!(plain.dns_policy.proxy_names.is_empty());
-        assert_eq!(proxy_server_upstreams(&plain, "hk.airport.example"), plain.dns_servers.proxy_server_chain());
+        assert_eq!(proxy_server_upstreams(&plain, "hk.airport.example"), plain.dns_servers.nameserver);
         for dns in [
             serde_json::json!({"nameserver":["1.1.1.1"]}),
             serde_json::json!({"proxy-server-nameserver-policy":{}}),

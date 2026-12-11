@@ -244,7 +244,7 @@ pub(crate) async fn dial_host(
         return dial_any(net,&endpoints(&mut ips.iter().copied().filter(|ip|ip.is_ipv4()||cfg.ipv6)),cfg.tcp_concurrent).await;
     }
     let mut last=invalid("no usable outbound endpoint");
-    // 节点服务器的域名按 proxy-server-nameserver（→ direct → default → nameserver）解析，都没写才用系统解析（同 iOS）
+    // 节点服务器的域名按 proxy-server-nameserver 解析，没写就照主解析器（nameserver-policy → nameserver），都没写才用系统解析（同 iOS / mihomo）
     match crate::dns::resolve_proxy_server(cfg,host,net).await {
         Ok(ips)=>match dial_any(net,&endpoints(&mut ips.into_iter().map(std::net::IpAddr::V4)),cfg.tcp_concurrent).await{Ok(s)=>return Ok(s),Err(e)=>last=e},
         Err(e)=>last=e,
