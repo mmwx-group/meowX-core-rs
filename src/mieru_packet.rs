@@ -393,3 +393,81 @@ pub(crate) async fn relay(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UdpSocket;
+
+    /// 上游 issue #329（官方客户端 v3.40.0 修）：官方 mita ≤3.39 可能把数据排在 openSessionResponse 前面发，
+    /// 数据占掉前面的序号与初始窗口，应答要等数据被确认才发得出来。客户端在收到应答之前也得确认数据，
+    /// 否则两边互等到握手超时。这里的假服务端就按这个时序来：先发数据（seq 0 起，开头是隧道内的 SOCKS5 应答），
+    /// 等客户端把它们全确认了才发应答（排在数据后面的序号），再发一段尾巴。
+    #[tokio::test]
+    async fn data_ahead_of_the_open_response_is_acknowledged() {
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let config = serde_json::json!({
+            "proxies": [{"name":"exit", "type":"mieru", "transport":"UDP", "username":"test", "password":"test",
+                "server":"127.0.0.1", "port":server.local_addr().unwrap().port()}],
+            "rules": ["MATCH,exit"]
+        });
+        let cfg = Arc::new(Config::parse(&serde_json::to_vec(&config).unwrap()).unwrap());
+        let flow = Flow {
+            src: "127.0.0.1:12345".parse().unwrap(),
+            dst: "192.0.2.10:80".parse().unwrap(),
+        };
+        let (mut app, relay) = tokio::io::duplex(1 << 20);
+        let client = tokio::spawn({
+            let cfg = cfg.clone();
+            async move {
+                crate::relay::forward(
+                    Metered::hop(relay), flow, &cfg, &crate::ingress::SystemNet,
+                    cfg.target("exit").unwrap(), Command::Tcp(None), Vec::new(),
+                )
+                .await
+            }
+        });
+
+        let cipher = XChaCha20Poly1305::new((&super::super::session_key("test", "test").unwrap()).into());
+        let wait = Duration::from_secs(5);
+        let mut packet = [0; 2048];
+        let (n, peer) = tokio::time::timeout(wait, server.recv_from(&mut packet)).await.unwrap().unwrap();
+        assert!(n >= 72);
+        let meta = cipher.decrypt(XNonce::from_slice(&packet[..24]), &packet[24..72]).unwrap();
+        assert_eq!((meta[0], &meta[10..14]), (2, &[0u8; 4][..])); // openSessionRequest, seq 0
+        let id = u32::from_be_bytes(meta[6..10].try_into().unwrap());
+        server.connect(peer).await.unwrap();
+        let wire = Wire { socket: PacketSocket::Direct(server), cipher, user: "test", id };
+        let PacketSocket::Direct(socket) = &wire.socket else { unreachable!() };
+
+        // 一个初始窗口（16 段）的数据抢在应答前面
+        let banner: Vec<u8> = (0..MSS * 15 + 100).map(|i| (i * 31 + 5) as u8).collect();
+        let mut stream = vec![5, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        stream.extend_from_slice(&banner);
+        let count = stream.chunks(MSS).count() as u32;
+        for (seq, part) in stream.chunks(MSS).enumerate() {
+            let segment = Segment { kind: 7, seq: seq as u32, fragment: 0, bytes: part.to_vec() };
+            wire.send(&segment, 1, 256).await.unwrap();
+        }
+        // 应答还没发：客户端必须已经在确认数据
+        loop {
+            let n = tokio::time::timeout(wait, socket.recv(&mut packet))
+                .await
+                .expect("client never acknowledged data sent ahead of the open response")
+                .unwrap();
+            let meta = wire.cipher.decrypt(XNonce::from_slice(&packet[..24]), &packet[24..72]).unwrap();
+            assert!(n >= 72);
+            if matches!(meta[0], 6 | 8) && u32::from_be_bytes(meta[14..18].try_into().unwrap()) >= count {
+                break;
+            }
+        }
+        wire.send(&Segment::new(3, count, vec![]), 0, 0).await.unwrap();
+        wire.send(&Segment { kind: 7, seq: count + 1, fragment: 0, bytes: b"tail".to_vec() }, 1, 256).await.unwrap();
+
+        let mut got = vec![0; banner.len() + 4];
+        tokio::time::timeout(wait, app.read_exact(&mut got)).await.unwrap().unwrap();
+        assert_eq!(&got[..banner.len()], &banner[..]);
+        assert_eq!(&got[banner.len()..], b"tail");
+        client.abort();
+    }
+}
