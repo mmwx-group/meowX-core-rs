@@ -44,6 +44,8 @@ async fn doh_multiplexes_cold_concurrent_questions_over_one_negotiated_h2_connec
                 let mut body = req.into_body();
                 let mut wire = body.data().await.unwrap().unwrap().to_vec();
                 ready.wait().await;
+                // The server never sees the caller's ID and always answers with ID 0 (as xns.one does).
+                assert_eq!(wire[..2], [0, 0]);
                 wire[2] |= 128;
                 responder
                     .send_response(http::Response::new(()), false)
@@ -55,8 +57,12 @@ async fn doh_multiplexes_cold_concurrent_questions_over_one_negotiated_h2_connec
     });
     let mut cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
     cfg.dns_roots = vec![pem];
-    let requests: Vec<_> = (0..4)
-        .map(|i| build_query(&format!("{i}.test"), 1).unwrap())
+    let requests: Vec<_> = (0..4u8)
+        .map(|i| {
+            let mut q = build_query(&format!("{i}.test"), 1).unwrap();
+            q[..2].copy_from_slice(&[0xbe, 0xe0 + i]);
+            q
+        })
         .collect();
     let results = tokio::time::timeout(
         Duration::from_secs(3),
@@ -113,6 +119,7 @@ async fn doq_and_doh3_deliver_queries_over_real_quic() {
                 assert_eq!(req.uri().path(), "/dns-query");
                 let mut chunk = stream.recv_data().await.unwrap().unwrap();
                 let mut wire = chunk.copy_to_bytes(chunk.remaining()).to_vec();
+                assert_eq!(wire[..2], [0, 0]);
                 wire[2] |= 128;
                 stream.send_response(http::Response::new(())).await.unwrap();
                 stream.send_data(bytes::Bytes::from(wire)).await.unwrap();
@@ -131,7 +138,8 @@ async fn doq_and_doh3_deliver_queries_over_real_quic() {
         });
         let mut cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
         cfg.dns_roots = vec![pem];
-        let q = build_query("quic-dns.example", 1).unwrap();
+        let mut q = build_query("quic-dns.example", 1).unwrap();
+        q[..2].copy_from_slice(&[0xbe, 0xef]);
         let uri = format!("{}://{addr}", if is_h3 { "h3" } else { "quic" });
         let wire = tokio::time::timeout(Duration::from_secs(3), async {
             if bridged {

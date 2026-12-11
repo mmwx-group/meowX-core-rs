@@ -99,7 +99,13 @@ impl Session {
         })
     }
     pub async fn query(&self, uri: &http::Uri, q: &[u8]) -> io::Result<Vec<u8>> {
+        if q.len() < 12 {
+            return Err(invalid("short DNS query"));
+        }
         if let Some(mut sender) = self.h3.clone() {
+            // Same as DoH over TCP: ID 0 on the wire, the caller's ID back on the answer.
+            let mut wire = q.to_vec();
+            wire[..2].copy_from_slice(&[0, 0]);
             let path = uri
                 .path_and_query()
                 .map(|v| v.as_str())
@@ -116,7 +122,7 @@ impl Session {
                 .await
                 .map_err(io::Error::other)?;
             stream
-                .send_data(Bytes::copy_from_slice(q))
+                .send_data(Bytes::from(wire))
                 .await
                 .map_err(io::Error::other)?;
             stream.finish().await.map_err(io::Error::other)?;
@@ -132,6 +138,10 @@ impl Session {
                 }
                 bytes.extend(chunk.copy_to_bytes(n));
             }
+            if bytes.len() < 12 {
+                return Err(invalid("short DoH3 response"));
+            }
+            bytes[..2].copy_from_slice(&q[..2]);
             return Ok(bytes);
         }
         let (mut tx, mut rx) = self.conn.open_bi().await.map_err(io::Error::other)?;
