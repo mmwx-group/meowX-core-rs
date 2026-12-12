@@ -1,6 +1,6 @@
 //! Mieru reliable sessions over a connected UDP socket. Both the command and
 //! application bytes use the same cumulative sequence space in each direction.
-use super::{random, response_len, seconds};
+use super::{random, response_len, seconds, timestamp_ok};
 use crate::{
     config::{invalid, Config, Proxy},
     nat::Flow,
@@ -126,7 +126,7 @@ impl Wire<'_> {
         let m = self.cipher.decrypt(nonce, wire.get(24..72)?).ok()?;
         let u32at = |i: usize| u32::from_be_bytes(m[i..i + 4].try_into().unwrap());
         let u16at = |i: usize| u16::from_be_bytes([m[i], m[i + 1]]);
-        if u32at(6) != self.id || u32at(2).abs_diff((seconds().ok()? / 60) as u32) > 2 {
+        if u32at(6) != self.id || !timestamp_ok(u32at(2), (seconds().ok()? / 60) as u32) {
             return None;
         }
         let (prefix, len, suffix) = match m[0] {

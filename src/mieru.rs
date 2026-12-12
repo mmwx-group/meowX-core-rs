@@ -22,6 +22,12 @@ fn seconds() -> io::Result<u64> {
         .map_err(io::Error::other)?
         .as_secs())
 }
+/// 对端段里的时间戳（Unix 分钟）能不能接受：与本地相差 2 分钟以内。
+/// 0 一律接受：主控 / agent 的 mieru 服务端（xray fork 的 proxy/mieru）编码会话 / 数据段时从不填时间戳，已经部署的
+/// 全是 0；以前照样校验，连这些节点 TCP、UDP 全部不通（mihomo 与 Go 内核都不拒）。会话号的比对不受影响。
+fn timestamp_ok(minutes: u32, now_minutes: u32) -> bool {
+    minutes == 0 || minutes.abs_diff(now_minutes) <= 2
+}
 fn random(bytes: &mut [u8]) -> io::Result<()> {
     SystemRandom::new()
         .fill(bytes)
@@ -132,8 +138,7 @@ impl<'a> Direction<'a> {
         r.read_exact(&mut meta).await?;
         self.open(&mut meta)?;
         if meta[6..10] != id.to_be_bytes()
-            || u32::from_be_bytes(meta[2..6].try_into().unwrap()).abs_diff((seconds()? / 60) as u32)
-                > 2
+            || !timestamp_ok(u32::from_be_bytes(meta[2..6].try_into().unwrap()), (seconds()? / 60) as u32)
         {
             return Err(invalid("invalid Mieru session or timestamp"));
         }
@@ -278,6 +283,21 @@ pub async fn relay(
         }
     };
     crate::relay::join_half_closed(half_close, upload, download).await
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    use super::timestamp_ok;
+
+    #[test]
+    fn zero_timestamp_is_accepted_others_must_be_within_two_minutes() {
+        let now = 29_600_000;
+        assert!(timestamp_ok(0, now));
+        assert!(timestamp_ok(now, now));
+        assert!(timestamp_ok(now - 2, now) && timestamp_ok(now + 2, now));
+        assert!(!timestamp_ok(now - 3, now) && !timestamp_ok(now + 3, now));
+        assert!(!timestamp_ok(1, now));
+    }
 }
 
 #[cfg(test)]
