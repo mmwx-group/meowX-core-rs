@@ -164,6 +164,19 @@ struct Pending {
     count: u8,
     duplicates: u8,
 }
+/// 这一段现在该不该重传，以及是不是快速重传（`Some(true)`）。
+/// 超时：距上次发出已过重传时限。快速重传：累计 3 个重复确认，但**只对还没重传过的段、只一次**（同 mieru 规格的
+/// 早重传）——以前每 3 个重复确认就重传一次、且都算进 20 次的重传上限：路径上掉包时对端不断回同一个确认，同一段几秒内
+/// 就被重传满 20 次、整个会话按超时放弃，UDP 传输上传大块数据（3MB）常常在 1–2MB 处断开（主控会话 12-12 实测）。
+fn retransmit_due(now: Instant, due: Instant, count: u8, duplicates: u8) -> Option<bool> {
+    if now >= due {
+        Some(false)
+    } else if duplicates >= 3 && count == 1 {
+        Some(true)
+    } else {
+        None
+    }
+}
 struct Rtt {
     mean: Option<f64>,
     spread: f64,
@@ -262,15 +275,11 @@ pub(crate) async fn relay(
         }
         for p in pending.values_mut() {
             let due = p.sent + rtt.after(p.count);
-            if now >= due || p.duplicates >= 3 {
+            if let Some(fast) = retransmit_due(now, due, p.count, p.duplicates) {
                 if p.count >= 20 {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                cwnd = if now >= due {
-                    16
-                } else {
-                    (cwnd * 7 / 10).max(16)
-                };
+                cwnd = if fast { (cwnd * 7 / 10).max(16) } else { 16 };
                 wire.send(&p.segment, next_recv, free).await?;
                 p.count += 1;
                 p.duplicates = 0;
@@ -391,5 +400,26 @@ pub(crate) async fn relay(
             }
             _=tokio::time::sleep_until(deadline)=>{}
         }
+    }
+}
+
+#[cfg(test)]
+mod retransmit_tests {
+    use super::retransmit_due;
+    use tokio::time::{Duration, Instant};
+
+    #[test]
+    fn fast_retransmit_only_once_and_only_for_segments_sent_once() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        // 超时：不论重复确认多少
+        assert_eq!(retransmit_due(now, now, 1, 0), Some(false));
+        assert_eq!(retransmit_due(later, now, 7, 9), Some(false));
+        // 首发段攒够 3 个重复确认：快速重传
+        assert_eq!(retransmit_due(now, later, 1, 3), Some(true));
+        assert_eq!(retransmit_due(now, later, 1, 2), None);
+        // 已经重传过的段再来多少重复确认也不快速重传，等超时
+        assert_eq!(retransmit_due(now, later, 2, 3), None);
+        assert_eq!(retransmit_due(now, later, 19, 200), None);
     }
 }
