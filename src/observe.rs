@@ -484,6 +484,7 @@ pub struct Metered {
     prefix: std::io::Cursor<Vec<u8>>,
 }
 impl Metered {
+    #[cfg(test)]
     pub fn new(
         stream: impl crate::transport::Stream + 'static,
         flow: Flow,
@@ -494,15 +495,7 @@ impl Metered {
         prefix: Vec<u8>,
     ) -> (Self, oneshot::Receiver<()>) {
         let (traffic, rx) = Traffic::new(flow, config, target, inbound, host, "tcp");
-        (
-            Self {
-                stream: Box::new(stream),
-                probe:None,hop_reply:None,parent_trace: None,
-                traffic: Some(Arc::new(traffic)),
-                prefix: io::Cursor::new(prefix),
-            },
-            rx,
-        )
+        (Self::tracked(stream, traffic).prefixed(prefix), rx)
     }
     /// Local proxy negotiation, excluded from forwarded traffic counters.
     pub(crate) async fn reply(&mut self, bytes: &[u8]) -> io::Result<()> {

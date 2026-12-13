@@ -27,8 +27,8 @@ impl Kind {
     pub(crate) fn is_mesh(self) -> bool {
         matches!(self, Kind::Wireguard | Kind::Tailscale)
     }
-    /// 服务端可以代为解析域名（HTTP CONNECT、SOCKS5 域名地址、SSH direct-tcpip），不必在本地解析
-    pub(crate) fn resolves_names(self) -> bool {
+    /// 仅用于 dialer-proxy 的下一跳节点地址。最终 TCP 目标域名可交给所有非 mesh 出站。
+    pub(crate) fn resolves_chain_exit(self) -> bool {
         matches!(self, Kind::Http | Kind::Socks5 | Kind::Ssh)
     }
     /// 自带传输（QUIC 或 WireGuard），不在 TCP 线路上握手
