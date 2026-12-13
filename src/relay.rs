@@ -198,18 +198,17 @@ pub(crate) async fn node_ips(
 pub(crate) async fn node_ip(cfg: &Config, server: &str, port: u16, net: &impl Network) -> io::Result<std::net::IpAddr> {
     node_ips(cfg, server, port, net).await?.into_iter().next().ok_or(invalid("no proxy endpoint"))
 }
-/// dialer-proxy 链式代理第一跳要连的出口节点地址（交给前置节点）：能带域名的前置节点（HTTP / SOCKS5 / SSH）把出口节点的
-/// 域名原样交过去，由前置节点解析；有入口覆盖 / hosts / 字面量的，或前置节点带不了域名的，在本地取地址（与别的节点一样
-/// 走 [node_ips]，IPv6 地址按 [hop_target] 的约定交过去）
+/// dialer-proxy 的出口节点按节点解析策略取址。仅 HTTP / SOCKS5 / SSH 前置可代查，
+/// 且入口覆盖、hosts 和字面量优先。最终用户请求的域名不受此策略限制。
 pub(crate) async fn chain_exit(
     config: &Config,
     exit: &Proxy,
-    name_capable: bool,
+    remote_exit_dns: bool,
     network: &impl Network,
 ) -> io::Result<(SocketAddrV4, Option<String>)> {
     let port = exit.dial_port()?;
     let server = exit.server.trim_start_matches('[').trim_end_matches(']');
-    let named = name_capable
+    let named = remote_exit_dns
         && server.parse::<std::net::IpAddr>().is_err()
         && crate::panel::override_ips(server, port, config.ipv6).is_none()
         && config.hosts.get(server).is_none();
@@ -312,7 +311,7 @@ pub async fn relay6(
         }
     } else {
         (
-            cfg.decide_v6_http(s, d, false, &host, http),
+            cfg.decide_v6_http(s, d, false, &host, http, true),
             if preface.replace { host.clone() } else { d.ip().to_string() },
         )
     };
@@ -349,7 +348,8 @@ async fn relay_tun(
         let target = fake_ip_target(&mut flow, fake, host, config, network, &mut candidates).await?;
         return CANDIDATES.scope(candidates, relay_selected(
             client,
-            flow,
+            flow.src,
+            flow.dst.into(),
             config,
             network,
             target,
@@ -387,7 +387,8 @@ async fn relay_tun(
         .unwrap_or_else(|| Target::Reject.into());
     relay_selected(
         client,
-        flow,
+        flow.src,
+        flow.dst.into(),
         config,
         network,
         target,
@@ -445,7 +446,8 @@ pub(crate) async fn fake_ip_target(
 
 pub async fn relay_selected(
     client: impl crate::transport::Stream + 'static,
-    flow: Flow,
+    src: SocketAddrV4,
+    dst: std::net::SocketAddr,
     config: &std::sync::Arc<Config>,
     network: &impl Network,
     decision: crate::config::Decision,
@@ -456,14 +458,22 @@ pub async fn relay_selected(
 ) -> io::Result<()> {
     let target = decision.target;
     let groups = decision.groups.clone();
-    let (client, mut stop) =
-        crate::observe::Metered::new(client, flow, config, decision, inbound, host, early);
+    let (traffic, mut stop) =
+        crate::observe::Traffic::addresses(src.into(), dst, config, decision, inbound, host, "tcp");
+    let client = crate::observe::Metered::tracked(client, traffic).prefixed(early);
+    let (dst, v6) = hop_target(dst.ip(), dst.port());
+    let flow = Flow { src, dst };
     let session = client.session();
     let remote_name = (destination_was_named
         && host.parse::<Ipv4Addr>().is_err()
         && config.hosts.get(host).is_none()
         && crate::config::valid_server(host))
         .then_some(config.hosts.alias(host).unwrap_or(host));
+    // 规则可能为了匹配 IP 查过 AAAA。代理仍收域名，直连、mesh 和 hosts 使用实际地址。
+    let remote_name = match target {
+        Target::Proxy(i) if !config.proxies[i].kind.is_mesh() => remote_name.or(v6.as_deref()),
+        _ => v6.as_deref().or(remote_name),
+    };
     tokio::select! {
         result = forward(client,flow,config,network,target,Command::Tcp(remote_name), Vec::new()) => {
             if let (Target::Proxy(i),Some(outcome))=(target,session.as_ref().and_then(|s|s.outcome(&result))) { config.groups.site_feedback(&groups,&config.proxies[i].name,Some(host),outcome); }
@@ -663,8 +673,8 @@ pub(crate) fn forward<'a, N: Network>(
                 Target::Direct | Target::Pass => {}
                 Target::Proxy(i) => {
                     let first = &config.proxies[i];
-                    let name_capable = first.kind.resolves_names();
-                    let (dst, name) = chain_exit(config, p, name_capable, network).await?;
+                    let remote_exit_dns = first.kind.resolves_chain_exit();
+                    let (dst, name) = chain_exit(config, p, remote_exit_dns, network).await?;
                     let trace = client.trace();
                     if let Some(t) = &trace { t.record(path.len()-1, &first.name); }
                     let hop = WireSource::Hop {
@@ -1236,7 +1246,7 @@ mod node_dns_tests {
         }
     }
 
-    /// dialer-proxy：前置节点（这里是 SS）带不了域名时出口节点的域名在本地解析，走节点解析。
+    /// dialer-proxy：SS 前置下出口节点的域名走本地的节点解析。
     /// 前置节点的端口没人听，解析完连不上就结束——只验解析这一步问的是谁
     #[tokio::test]
     async fn dialer_proxy_exit_resolves_through_the_node_resolver() {

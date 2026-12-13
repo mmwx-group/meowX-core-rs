@@ -1,12 +1,12 @@
 use crate::{
-    config::{invalid, Config, Target},
+    config::{invalid, Config, Decision, Target},
     nat::Flow,
     relay::{relay_selected, Network},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
 };
@@ -357,82 +357,138 @@ async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> i
     facts.user.clone_from(&req.user);
     facts.scope(serve_request(client, src, req)).await
 }
+
+// 混合端口优先保留域名。只有 IP 规则、直连、mesh 或显式 hosts 地址需要本地取址。
+async fn route_request(
+    cfg: &Config,
+    network: &impl Network,
+    peer: SocketAddr,
+    req: &Request,
+) -> io::Result<(SocketAddr, Decision)> {
+    let src = transport_v4(peer);
+    let host = req.host.as_str();
+    let http = req
+        .http
+        .as_ref()
+        .map(|(ua, url)| (ua.as_str(), url.as_str()));
+    let literal = host.parse::<IpAddr>().ok();
+    let select = |dst: SocketAddr, available| match dst {
+        SocketAddr::V4(addr) => {
+            cfg.decide_http(src, addr, false, host, http, literal.is_some(), available)
+        }
+        SocketAddr::V6(addr) if cfg.ipv6 => Some(cfg.decide_v6_http(
+            transport_v6(peer),
+            addr,
+            false,
+            host,
+            http,
+            literal.is_some(),
+        )),
+        SocketAddr::V6(_) => Some(Target::Reject.into()),
+    };
+    if let Some(ip) = literal {
+        let dst = SocketAddr::new(ip, req.port);
+        return Ok((
+            dst,
+            select(dst, true).ok_or(invalid("unresolved route target"))?,
+        ));
+    }
+
+    let pending = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, req.port);
+    let pinned = cfg.hosts.get(host);
+    let without_ip = |decision: &Decision| match decision.target {
+        Target::Proxy(i) => !cfg.proxies[i].kind.is_mesh() && pinned.is_none(),
+        other => other.rejects(),
+    };
+    let decision = match select(pending.into(), false) {
+        Some(d) if without_ip(&d) => return Ok((pending.into(), d)),
+        other => other,
+    };
+
+    let started = std::time::Instant::now();
+    let resolved = timeout(Duration::from_secs(8), async {
+        if let Some(ips) = pinned {
+            return ips
+                .iter()
+                .copied()
+                .find(IpAddr::is_ipv4)
+                .or_else(|| ips.first().copied().filter(|_| cfg.ipv6))
+                .ok_or(invalid("no usable hosts address"));
+        }
+        let v4 = network.resolve(host).await;
+        if let Ok(ips) = &v4 {
+            if let Some(&ip) = ips.first() {
+                return Ok(IpAddr::V4(ip));
+            }
+        }
+        if cfg.ipv6 {
+            if let Some(&ip) = network.resolve6(host).await?.first() {
+                return Ok(IpAddr::V6(ip));
+            }
+        }
+        v4?;
+        Err(invalid("no destination address"))
+    })
+    .await
+    .map_err(io::Error::from)
+    .and_then(|r| r);
+    if crate::observe::log_enabled("debug") {
+        let outcome = match &resolved {
+            Ok(ip) => ip.to_string(),
+            Err(err) => err.kind().to_string(),
+        };
+        crate::observe::log(
+            "debug",
+            &format!(
+                "[DNS] {host} · 混合端口 · {outcome} · {} ms",
+                started.elapsed().as_millis()
+            ),
+        );
+    }
+    match resolved {
+        Ok(ip) => {
+            let dst = SocketAddr::new(ip, req.port);
+            let decision = decision
+                .or_else(|| select(dst, true))
+                .ok_or(invalid("unresolved route target"))?;
+            Ok((dst, decision))
+        }
+        // 查不到地址时仅跳过需要 IP 的规则，后面的域名规则仍可选择代理或拒绝。
+        Err(err) => decision
+            .or_else(|| cfg.decide_unresolved(src, pending, host, http))
+            .filter(without_ip)
+            .map(|d| (pending.into(), d))
+            .ok_or(err),
+    }
+}
+
 async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) -> io::Result<()> {
     let cfg = crate::control::config().ok_or(invalid("no active profile"))?;
     if req.socks && !req.connect {
         return udp_associate(client, peer, &req).await;
     }
-    let src=transport_v4(peer);
-    let v6=req.host.parse::<std::net::Ipv6Addr>().ok();
-    let literal = req.host.parse::<Ipv4Addr>().ok();
-    if literal.is_none() && !crate::config::valid_server(&req.host) {
+    if !crate::config::valid_server(&req.host) {
         return Err(invalid("invalid destination hostname"));
     }
-    let mut dst = SocketAddrV4::new(literal.unwrap_or(Ipv4Addr::UNSPECIFIED), req.port);
-    let http = req
-        .http
-        .as_ref()
-        .map(|(ua, url)| (ua.as_str(), url.as_str()));
-    let select = |dst, available| {
-        cfg.decide_http(
-            src,
-            dst,
-            false,
-            &req.host,
-            http,
-            literal.is_some(),
-            available,
-        )
+    let src = transport_v4(peer);
+    let inbound = if req.socks { "Socks5" } else { "HTTP" };
+    let (dst, decision) = match route_request(&cfg, &SystemNet, peer, &req).await {
+        Ok(route) => route,
+        Err(err) => {
+            crate::observe::log(
+                "warning",
+                &format!("[DNS] {inbound} {}:{} · {err}", req.host, req.port),
+            );
+            if req.socks {
+                client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
+            } else {
+                client
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
+                    .await?;
+            }
+            return Err(err);
+        }
     };
-    let mut target = v6
-        .is_none()
-        .then(|| select(dst, literal.is_some()))
-        .flatten();
-    let remote_name = |t: &Option<crate::config::Decision>| matches!(t.as_ref().map(|r|r.target), Some(Target::Proxy(i)) if cfg.proxies[i].kind.resolves_names());
-    if literal.is_none() && v6.is_none()
-        && !target.as_ref().is_some_and(|r|r.target.rejects())
-        && (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
-    {
-        let started = std::time::Instant::now();
-        let resolved = timeout(Duration::from_secs(8), endpoint(&req.host, req.port)).await;
-        if crate::observe::log_enabled("debug") {
-            let outcome = match &resolved {
-                Ok(Ok(addr)) => addr.ip().to_string(),
-                Ok(Err(e)) => e.kind().to_string(),
-                Err(_) => "超时".to_owned(),
-            };
-            crate::observe::log("debug", &format!(
-                "[DNS] {} A · 混合端口 · {outcome} · {} ms", req.host, started.elapsed().as_millis()
-            ));
-        }
-        match resolved {
-            Ok(Ok(real)) => {
-                dst = real;
-                if target.is_none() { target = select(dst, true); }
-            }
-            _ => {
-                // Failed DNS is not an address. Skip individual IP rules, preserving domain rules.
-                if target.is_none() { target = cfg.decide_unresolved(src, dst, &req.host, http); }
-                if (!remote_name(&target) || cfg.hosts.get(&req.host).is_some())
-                    && !target.as_ref().is_some_and(|r|r.target.rejects())
-                {
-                    if req.socks {
-                        client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]).await?;
-                    } else {
-                        client
-                            .write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n")
-                            .await?;
-                    }
-                    return Err(invalid("proxy destination unavailable"));
-                }
-            }
-        }
-    }
-    let decision = if let Some(ip)=v6 {
-        let local=transport_v6(peer);
-        let remote=std::net::SocketAddrV6::new(ip,req.port,0,0);
-        if cfg.ipv6 {cfg.decide_v6(local,remote,false,&req.host)}else{Target::Reject.into()}
-    } else {target.ok_or(invalid("unresolved route target"))?};
     let target = decision.target;
     if target.rejects() {
         if req.socks {
@@ -447,12 +503,15 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
         if req.connect && proxy.smux.is_none()
             && proxy.kind.is_mesh()
         {
-            let flow = Flow { src, dst };
-            let inbound = if req.socks { "Socks5" } else { "HTTP" };
-            let (mut client, mut stop) = crate::observe::Metered::new(
-                client, flow, &cfg, decision, inbound, &req.host, req.early,
+            let (traffic, mut stop) = crate::observe::Traffic::addresses(
+                peer, dst, &cfg, decision, inbound, &req.host, "tcp",
             );
-            let connect = crate::relay::connect_mesh(&cfg, index, &SystemNet, flow, Some(&req.host));
+            let mut client = crate::observe::Metered::tracked(client, traffic).prefixed(req.early);
+            let (dst, v6) = crate::relay::hop_target(dst.ip(), dst.port());
+            let flow = Flow { src, dst };
+            let connect = crate::relay::connect_mesh(
+                &cfg, index, &SystemNet, flow, Some(v6.as_deref().unwrap_or(&req.host)),
+            );
             let accepted = async {
                 let (mut remote, _registration) = match timeout(Duration::from_secs(10), connect).await.map_err(io::Error::from).and_then(|r| r) {
                     Ok(connected) => connected,
@@ -481,11 +540,12 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
     }
     relay_selected(
         client,
-        Flow { src, dst },
+        src,
+        dst,
         &cfg,
         &SystemNet,
         decision,
-        if req.socks { "Socks5" } else { "HTTP" },
+        inbound,
         &req.host,
         true,
         req.early,
@@ -567,6 +627,100 @@ pub(crate) async fn measure_path(cfg:Arc<Config>,target:Target,address:&str,mode
         return Err(invalid("latency test HTTP status"));
     }
     Ok(ms)
+}
+
+#[cfg(test)]
+mod route_tests {
+    use super::*;
+
+    #[derive(Clone, Copy)]
+    enum Dns {
+        Forbidden,
+        OnlyV6,
+        Missing,
+    }
+    impl Network for Dns {
+        fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
+            unreachable!()
+        }
+        async fn resolve(&self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
+            match self {
+                Self::Forbidden => panic!("unexpected local A query"),
+                Self::OnlyV6 => Ok(vec![]),
+                Self::Missing => Err(invalid("no A")),
+            }
+        }
+        async fn resolve6(&self, _: &str) -> io::Result<Vec<std::net::Ipv6Addr>> {
+            match self {
+                Self::Forbidden => panic!("unexpected local AAAA query"),
+                Self::OnlyV6 => Ok(vec!["2001:db8::1".parse().unwrap()]),
+                Self::Missing => Err(invalid("no AAAA")),
+            }
+        }
+    }
+
+    async fn route(policy: &str, dns: Dns) -> io::Result<(SocketAddr, Decision)> {
+        let yaml = format!(
+            "proxies:
+  - {{name: node, type: vless, server: 127.0.0.1, port: 8443, uuid: '00112233-4455-6677-8899-aabbccddeeff'}}
+proxy-groups: [{{name: GLOBAL, type: select, proxies: [node]}}]
+{policy}"
+        );
+        let cfg = Config::parse(yaml.as_bytes()).unwrap();
+        let req = Request {
+            host: "only6.invalid".into(),
+            port: 443,
+            connect: true,
+            socks: false,
+            user: String::new(),
+            http: None,
+            early: vec![],
+        };
+        route_request(&cfg, &dns, "127.0.0.1:12345".parse().unwrap(), &req).await
+    }
+
+    #[tokio::test]
+    async fn proxy_by_name_skips_local_dns() {
+        for policy in [
+            "mode: global",
+            "rules: ['DOMAIN,only6.invalid,node','MATCH,REJECT']",
+        ] {
+            let (dst, decision) = route(policy, Dns::Forbidden).await.unwrap();
+            assert!(matches!(decision.target, Target::Proxy(0)));
+            assert!(dst.ip().is_unspecified());
+        }
+        let (_, denied) = route("rules: ['MATCH,REJECT']", Dns::Forbidden)
+            .await
+            .unwrap();
+        assert!(denied.target.rejects());
+    }
+
+    #[tokio::test]
+    async fn ipv6_only_domains_obey_ip_rules_without_becoming_literals() {
+        let rules = "rules: ['IP-CIDR6,2001:db8::/32,REJECT,no-resolve',
+                             'IP-CIDR6,2001:db8::/32,DIRECT','MATCH,REJECT']";
+        let (dst, decision) = route(rules, Dns::OnlyV6).await.unwrap();
+        assert!(matches!(decision.target, Target::Direct));
+        assert_eq!(dst.to_string(), "[2001:db8::1]:443");
+        assert!(route("ipv6: false\nmode: direct", Dns::OnlyV6)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_ip_lookup_keeps_domain_rules_and_pinned_hosts() {
+        let rules = "rules: ['IP-CIDR,0.0.0.0/0,REJECT','DOMAIN,only6.invalid,node']";
+        let (_, decision) = route(rules, Dns::Missing).await.unwrap();
+        assert!(matches!(decision.target, Target::Proxy(0)));
+        assert!(route("mode: direct", Dns::Missing).await.is_err());
+        let (dst, _) = route(
+            "mode: global\nhosts: {only6.invalid: '2001:db8::1'}",
+            Dns::Forbidden,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dst.to_string(), "[2001:db8::1]:443");
+    }
 }
 
 #[cfg(test)]
