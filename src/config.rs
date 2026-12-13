@@ -1440,7 +1440,7 @@ impl Config {
         udp: bool,
         host: &str,
     ) -> Decision {
-        self.decide_v6_http(src, dst, udp, host, None)
+        self.decide_v6_http(src, dst, udp, host, None, true)
     }
     pub fn decide_v6_http(
         &self,
@@ -1449,9 +1449,10 @@ impl Config {
         udp: bool,
         host: &str,
         http: Option<(&str, &str)>,
+        original_ip: bool,
     ) -> Decision {
         let target = self
-            .matched(src.into(), dst.into(), udp, host, http, true, Some(true))
+            .matched(src.into(), dst.into(), udp, host, http, original_ip, Some(true))
             .flatten()
             .unwrap_or_else(|| Target::Direct.into());
         if matches!(target.target,Target::Proxy(i) if self.proxies[i].tailscale.as_ref().is_some_and(|n|n.allows_local((*dst.ip()).into())))
