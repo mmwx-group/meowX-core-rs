@@ -27,7 +27,6 @@ use tokio::{
 
 const MTU: usize = 1400;
 const MSS: usize = MTU - 88;
-const SEND_WINDOW: usize = 128;
 const RECEIVE_WINDOW: usize = 4096;
 const APP_WRITE_SIZE: usize = 64 * 1024;
 struct Segment {
@@ -162,41 +161,171 @@ struct Pending {
     segment: Segment,
     sent: Instant,
     count: u8,
-    duplicates: u8,
 }
-/// 这一段现在该不该重传，以及是不是快速重传（`Some(true)`）。
-/// 超时：距上次发出已过重传时限。快速重传：累计 3 个重复确认，但**只对还没重传过的段、只一次**（同 mieru 规格的
-/// 早重传）——以前每 3 个重复确认就重传一次、且都算进 20 次的重传上限：路径上掉包时对端不断回同一个确认，同一段几秒内
-/// 就被重传满 20 次、整个会话按超时放弃，UDP 传输上传大块数据（3MB）常常在 1–2MB 处断开（主控会话 12-12 实测）。
-fn retransmit_due(now: Instant, due: Instant, count: u8, duplicates: u8) -> Option<bool> {
-    if now >= due {
-        Some(false)
-    } else if duplicates >= 3 && count == 1 {
-        Some(true)
-    } else {
-        None
-    }
+/// 在途上限：最老未确认段之后最多发出这么多段。服务端的乱序缓存只收确认号之后 1024 段以内，更远的会被丢掉。
+const SEND_WINDOW: usize = 896;
+const MIN_CWND: f64 = 16.;
+/// 排队估计（段）不超过这个值时按慢启动加窗（每确认一段加一段，发送增益 2）。
+const QUEUE_START: f64 = 8.;
+/// 排队估计超过这个值，丢包按拥塞算。
+const QUEUE_CONGESTED: f64 = 16.;
+/// 排队估计超过这个值，不再加窗；介于两者之间每个往返加一段。
+const QUEUE_HOLD: f64 = 32.;
+/// 每次连发最多这么多段，之后按节奏匀速发。
+const BURST: u32 = 3;
+
+/// UDP 传输上传方向的重传与拥塞控制（只有累积确认，没有选择确认）。
+/// - 重传计时只看最老的未确认段，到时只重发它，超时值翻倍退避；
+/// - 确认号停在最老段上、而它发出已超过约一个往返仍没被确认，判丢、立即补（每段只快速补一次）；
+///   补洞后确认号停在比那次重传更早发出的段上，那就是下一个洞，也立即补；
+/// - 一个恢复期最多收一次窗（×0.7，不低于 16）。线路本身有随机丢包（主控会话体检均匀发约 0.5%，
+///   12-13 夜里实测 cwnd 只有 20 时也丢到 3–5%），收窗救不了随机丢包、只会把速度压死：
+///   只有排队变长、一期丢了在途的一成以上或连着两次超时才算拥塞；
+/// - 加窗看排队：往返没比最小往返涨多少就倍增，涨起来了线性加，再涨就停；
+///   只有累积确认、cwnd 一旦收小线性加回来太慢（往返 200ms，每秒才加 5 段）；
+/// - 按 cwnd ÷ srtt × 增益匀速发（倍增时 2，平时 1.25），连发不超过 [`BURST`] 段：
+///   整窗一次压出去会撑爆路径上的浅队列、成串丢包；
+/// - 重传过的段不取往返样本（Karn）。
+///
+/// 以前每段各自计时、超时就整窗重发，cwnd 每次超时回到 16：3MB 上传服务端收到的段三成是重复的，
+/// 只有约 220KB/s（主控会话 12-13 实测）。
+struct Control {
+    srtt: Option<f64>,
+    rttvar: f64,
+    min_rtt: f64,
+    cwnd: f64,
+    backoff: i32,
+    /// 恢复期：确认号到这里才结束（进入时已发出的最高序号 + 1）。
+    recover: Option<u32>,
+    reduced: bool,
+    holes: u32,
+    /// 进入恢复期时在途的段数。
+    span: u32,
+    retx_at: Option<Instant>,
+    /// 确认号卡住期间收到的重复确认数，约等于洞后面已经送达的段数。
+    delivered: usize,
+    /// 上次发新段是被 cwnd 挡住的（不是没数据、也不是在途到了上限）：只有这时才加窗，
+    /// 否则补洞期间确认号一跳几百段，窗会越涨越大，下次补完洞按这个窗的速度连发。
+    limited: bool,
+    pace_at: Instant,
 }
-struct Rtt {
-    mean: Option<f64>,
-    spread: f64,
-}
-impl Rtt {
-    fn sample(&mut self, d: Duration) {
-        let s = d.as_secs_f64();
-        if let Some(mean) = self.mean {
-            self.spread = self.spread * 0.75 + (mean - s).abs() * 0.25;
-            self.mean = Some(mean * 0.875 + s * 0.125);
-        } else {
-            self.mean = Some(s);
-            self.spread = s / 2.;
+impl Control {
+    fn new(now: Instant) -> Self {
+        Self {
+            srtt: None,
+            rttvar: 0.,
+            min_rtt: f64::MAX,
+            cwnd: MIN_CWND,
+            backoff: 0,
+            recover: None,
+            reduced: false,
+            holes: 0,
+            span: 0,
+            retx_at: None,
+            delivered: 0,
+            limited: false,
+            pace_at: now,
         }
     }
-    fn after(&self, count: u8) -> Duration {
-        let rto = self
-            .mean
-            .map_or(2.0, |s| 1.5 * (s + (4. * self.spread).max(0.010) + 0.001));
-        Duration::from_secs_f64((rto * 1.5f64.powi(i32::from(count))).min(10.))
+    fn sample(&mut self, d: Duration) {
+        let s = d.as_secs_f64();
+        self.min_rtt = self.min_rtt.min(s);
+        if let Some(mean) = self.srtt {
+            self.rttvar = self.rttvar * 0.75 + (mean - s).abs() * 0.25;
+            self.srtt = Some(mean * 0.875 + s * 0.125);
+        } else {
+            self.srtt = Some(s);
+            self.rttvar = s / 2.;
+        }
+    }
+    fn rto(&self) -> Duration {
+        let base = self
+            .srtt
+            .map_or(1.0, |s| (s * 1.5 + 4. * self.rttvar).max(0.2));
+        Duration::from_secs_f64((base * 2f64.powi(self.backoff.min(6))).min(10.))
+    }
+    /// 估计路径上排着的段数：cwnd × (1 − 最小往返 ÷ 平滑往返)。
+    fn queue(&self) -> f64 {
+        self.srtt
+            .map_or(0., |s| self.cwnd * (1. - self.min_rtt / s).max(0.))
+    }
+    /// 最老段发出 `sent` 之后，到 `now` 还没被确认算不算丢。门槛比重传计时短，丢包多半由确认发现、不等超时。
+    fn lost(&self, sent: Instant, now: Instant) -> bool {
+        self.retx_at.is_some_and(|at| sent < at)
+            || self.srtt.is_some_and(|s| {
+                now >= sent + Duration::from_secs_f64(s + (4. * self.rttvar).max(s / 8.))
+            })
+    }
+    /// 在途估计：未确认段数减去洞后面已送达的。
+    fn room(&self, outstanding: usize) -> bool {
+        (outstanding.saturating_sub(self.delivered) as f64) < self.cwnd
+    }
+    /// 补一个洞 `hole`（`timeout`：重传计时到期）。`sent_end`：已发出的最高序号 + 1。
+    fn on_loss(&mut self, hole: u32, sent_end: u32, timeout: bool, now: Instant) {
+        if self.recover.is_none() {
+            self.recover = Some(sent_end);
+            self.reduced = false;
+            self.holes = 0;
+            self.span = sent_end - hole;
+        }
+        self.holes += 1;
+        if timeout {
+            self.backoff += 1;
+        }
+        // 连着第二次超时、一期丢了一成以上，或排队变长，才按拥塞收窗
+        let congested = (timeout && self.backoff >= 2)
+            || self.holes as f64 > (self.span as f64 * 0.1).max(2.)
+            || self.queue() > QUEUE_CONGESTED;
+        if !self.reduced && congested {
+            self.cwnd = (self.cwnd * 0.7).max(MIN_CWND);
+            self.reduced = true;
+        }
+        self.retx_at = Some(now);
+        self.paced(now);
+    }
+    /// 确认号前进到 `ack`、确认了 `acked` 段。
+    fn on_advance(&mut self, ack: u32, acked: usize, sample: Option<Duration>) {
+        self.backoff = 0;
+        // 前进的这几段里除了补上的洞，其余早就到了、已按重复确认算进 delivered
+        self.delivered = self.delivered.saturating_sub(acked - 1);
+        if let Some(d) = sample {
+            self.sample(d);
+        }
+        if self.recover.is_some_and(|end| ack >= end) {
+            self.recover = None;
+        }
+        if !self.limited || (self.recover.is_some() && self.reduced) {
+            return;
+        }
+        let queue = self.queue();
+        if queue <= QUEUE_START {
+            self.cwnd += acked as f64;
+        } else if queue <= QUEUE_HOLD {
+            self.cwnd += acked as f64 / self.cwnd;
+        }
+        self.cwnd = self.cwnd.min(SEND_WINDOW as f64);
+    }
+    fn on_duplicate(&mut self, outstanding: usize) {
+        self.delivered = (self.delivered + 1).min(outstanding.saturating_sub(1));
+    }
+    fn interval(&self) -> Duration {
+        let gain = if self.queue() <= QUEUE_START {
+            2.
+        } else {
+            1.25
+        };
+        self.srtt.map_or(Duration::ZERO, |s| {
+            Duration::from_secs_f64(s / (self.cwnd * gain))
+        })
+    }
+    /// 还没到下一个发送时刻就返回那个时刻。
+    fn pace_wait(&self, now: Instant) -> Option<Instant> {
+        (self.pace_at > now).then_some(self.pace_at)
+    }
+    fn paced(&mut self, now: Instant) {
+        let step = self.interval();
+        let floor = now.checked_sub(step * (BURST - 1)).unwrap_or(now);
+        self.pace_at = self.pace_at.max(floor) + step;
     }
 }
 pub(crate) async fn relay(
@@ -250,15 +379,11 @@ pub(crate) async fn relay(
     let mut next_recv = 0u32;
     let mut next_send = 1u32;
     let mut peer_window = 16usize;
-    let mut cwnd = 16usize;
     let mut sent = start;
     let mut received = start;
     let mut ack_due = None;
     let mut app_eof = false;
-    let mut rtt = Rtt {
-        mean: None,
-        spread: 0.0,
-    };
+    let mut ctl = Control::new(start);
     let mut datagrams = Batch::new();
     let mut download = Vec::new();
     let mut input = vec![0; 32768];
@@ -273,26 +398,33 @@ pub(crate) async fn relay(
         if deadline <= now {
             return Err(io::ErrorKind::TimedOut.into());
         }
-        for p in pending.values_mut() {
-            let due = p.sent + rtt.after(p.count);
-            if let Some(fast) = retransmit_due(now, due, p.count, p.duplicates) {
+        let sent_end = pending.last_key_value().map_or(0, |(&seq, _)| seq + 1);
+        if let Some(mut oldest) = pending.first_entry() {
+            let hole = *oldest.key();
+            let p = oldest.get_mut();
+            if now >= p.sent + ctl.rto() {
                 if p.count >= 20 {
                     return Err(io::ErrorKind::TimedOut.into());
                 }
-                cwnd = if fast { (cwnd * 7 / 10).max(16) } else { 16 };
+                ctl.on_loss(hole, sent_end, true, now);
                 wire.send(&p.segment, next_recv, free).await?;
-                p.count += 1;
-                p.duplicates = 0;
+                p.count = p.count.saturating_add(1);
                 p.sent = now;
                 sent = now;
             }
-            deadline = deadline.min(p.sent + rtt.after(p.count));
         }
-        while pending.len() < cwnd.min(SEND_WINDOW - 1) && peer_window > 0 {
-            let Some(segment) = queued.pop_front() else {
+        while !queued.is_empty()
+            && peer_window > 0
+            && pending.len() < SEND_WINDOW
+            && ctl.room(pending.len())
+        {
+            if let Some(at) = ctl.pace_wait(now) {
+                deadline = deadline.min(at);
                 break;
-            };
+            }
+            let segment = queued.pop_front().unwrap();
             wire.send(&segment, next_recv, free).await?;
+            ctl.paced(now);
             sent = now;
             pending.insert(
                 segment.seq,
@@ -300,11 +432,16 @@ pub(crate) async fn relay(
                     segment,
                     sent: now,
                     count: 1,
-                    duplicates: 0,
                 },
             );
             peer_window -= 1;
-            deadline = deadline.min(now + rtt.after(1));
+        }
+        ctl.limited = !queued.is_empty()
+            && peer_window > 0
+            && pending.len() < SEND_WINDOW
+            && !ctl.room(pending.len());
+        if let Some((_, oldest)) = pending.first_key_value() {
+            deadline = deadline.min(oldest.sent + ctl.rto());
         }
         if app_eof && pending.is_empty() && queued.is_empty() {
             wire.send(&Segment::new(4, next_send, vec![]), next_recv, free)
@@ -359,15 +496,36 @@ pub(crate) async fn relay(
                             continue;
                         }
                         peer_window = usize::from(packet.window).min(SEND_WINDOW);
+                        let outstanding = pending.len();
+                        let mut sample = None;
                         while pending.first_key_value().is_some_and(|(&seq, _)| seq < packet.ack) {
-                            let (_, item) = pending.pop_first().unwrap();
-                            rtt.sample(received - item.sent);
-                            cwnd = (cwnd + 1).min(SEND_WINDOW);
+                            let (seq, item) = pending.pop_first().unwrap();
+                            // Karn：重传过的段不取样；排在补上的洞后面、早就到了的段也不取（样本会算上等洞的时间）
+                            if seq + 1 == packet.ack
+                                && item.count == 1
+                                && ctl.retx_at.is_none_or(|at| item.sent > at)
+                            {
+                                sample = Some(received - item.sent);
+                            }
+                        }
+                        let acked = outstanding - pending.len();
+                        if acked > 0 {
+                            ctl.on_advance(packet.ack, acked, sample);
+                        } else if packet.kind == 9 && pending.first_key_value().is_some_and(|(&seq, _)| seq == packet.ack) {
+                            ctl.on_duplicate(outstanding);
+                        }
+                        let sent_end = pending.last_key_value().map_or(0, |(&seq, _)| seq + 1);
+                        if let Some(mut oldest) = pending.first_entry() {
+                            let p = oldest.get_mut();
+                            if p.segment.seq == packet.ack && p.count == 1 && ctl.lost(p.sent, received) {
+                                ctl.on_loss(packet.ack, sent_end, false, received);
+                                wire.send(&p.segment, next_recv, free).await?;
+                                p.count = 2;
+                                p.sent = received;
+                                sent = received;
+                            }
                         }
                         if packet.kind == 9 {
-                            if let Some(p) = pending.get_mut(&packet.ack) {
-                                p.duplicates = p.duplicates.saturating_add(1);
-                            }
                             continue;
                         }
                     }
@@ -404,22 +562,148 @@ pub(crate) async fn relay(
 }
 
 #[cfg(test)]
-mod retransmit_tests {
-    use super::retransmit_due;
+mod control_tests {
+    use super::{Control, BURST, MIN_CWND};
     use tokio::time::{Duration, Instant};
 
+    fn warmed(now: Instant, cwnd: f64) -> Control {
+        let mut c = Control::new(now);
+        c.sample(Duration::from_millis(160));
+        c.rttvar = 0.002;
+        c.cwnd = cwnd;
+        c
+    }
+    /// 往返涨到 `ms`，让排队估计变长。
+    fn queued(c: &mut Control, ms: u64) {
+        for _ in 0..30 {
+            c.sample(Duration::from_millis(ms));
+        }
+    }
+
     #[test]
-    fn fast_retransmit_only_once_and_only_for_segments_sent_once() {
+    fn rto_backs_off_only_on_timeouts_and_resets_on_progress() {
         let now = Instant::now();
-        let later = now + Duration::from_secs(1);
-        // 超时：不论重复确认多少
-        assert_eq!(retransmit_due(now, now, 1, 0), Some(false));
-        assert_eq!(retransmit_due(later, now, 7, 9), Some(false));
-        // 首发段攒够 3 个重复确认：快速重传
-        assert_eq!(retransmit_due(now, later, 1, 3), Some(true));
-        assert_eq!(retransmit_due(now, later, 1, 2), None);
-        // 已经重传过的段再来多少重复确认也不快速重传，等超时
-        assert_eq!(retransmit_due(now, later, 2, 3), None);
-        assert_eq!(retransmit_due(now, later, 19, 200), None);
+        let mut c = warmed(now, 64.);
+        let base = c.rto();
+        c.on_loss(90, 100, true, now);
+        assert_eq!(c.rto(), base * 2);
+        c.on_loss(90, 100, true, now);
+        assert_eq!(c.rto(), base * 4);
+        c.on_advance(91, 1, None);
+        assert_eq!(c.rto(), base);
+        // 快速补洞不退避
+        c.on_loss(91, 100, false, now);
+        assert_eq!(c.rto(), base);
+    }
+
+    #[test]
+    fn random_loss_keeps_window_heavy_loss_shrinks_once_per_epoch() {
+        let now = Instant::now();
+        let mut c = warmed(now, 100.);
+        // 在途 100 段里丢 10 段（一成）以内都当随机丢包
+        for _ in 0..10 {
+            c.on_loss(100, 200, false, now);
+        }
+        assert_eq!(c.cwnd, 100.);
+        c.on_loss(100, 200, false, now);
+        assert_eq!(c.cwnd, 70.);
+        for _ in 0..20 {
+            c.on_loss(100, 200, false, now);
+        }
+        assert_eq!(c.cwnd, 70.);
+        // 恢复期结束；单次超时不收，连着第二次才收
+        c.on_advance(200, 1, None);
+        assert!(c.recover.is_none());
+        c.on_loss(200, 300, true, now);
+        assert_eq!(c.cwnd, 70.);
+        c.on_loss(200, 300, true, now);
+        assert_eq!(c.cwnd, 49.);
+        let mut small = warmed(now, 20.);
+        small.on_loss(0, 20, true, now);
+        small.on_loss(0, 20, true, now);
+        assert_eq!(small.cwnd, MIN_CWND);
+    }
+
+    #[test]
+    fn queueing_loss_counts_as_congestion() {
+        let now = Instant::now();
+        let mut c = warmed(now, 100.);
+        // 往返从 160ms 涨到约 250ms：排队约 35 段
+        queued(&mut c, 250);
+        c.on_loss(100, 200, false, now);
+        assert_eq!(c.cwnd, 70.);
+    }
+
+    #[test]
+    fn window_grows_by_queue_and_only_when_it_was_the_limit() {
+        let now = Instant::now();
+        let mut c = warmed(now, 100.);
+        c.on_advance(1, 10, None);
+        assert_eq!(c.cwnd, 100., "没被 cwnd 挡住不加窗");
+        c.limited = true;
+        c.on_advance(11, 10, None);
+        assert_eq!(c.cwnd, 110., "没排队：倍增");
+        queued(&mut c, 180);
+        c.on_advance(21, 11, None);
+        // 排队十来段：每确认一窗加一段
+        assert!((c.cwnd - 110.1).abs() < 1e-9, "{}", c.cwnd);
+        queued(&mut c, 300);
+        let before = c.cwnd;
+        c.on_advance(32, 10, None);
+        assert_eq!(c.cwnd, before, "排队太长：不加");
+    }
+
+    #[test]
+    fn lost_after_a_round_trip_or_behind_a_later_retransmit() {
+        let t0 = Instant::now();
+        let mut c = warmed(t0, 64.);
+        // 门槛 = srtt + max(4 × rttvar, srtt ÷ 8) = 180ms，比重传计时（约 248ms）短
+        assert!(!c.lost(t0, t0 + Duration::from_millis(175)));
+        assert!(c.lost(t0, t0 + Duration::from_millis(185)));
+        assert!(c.rto() > Duration::from_millis(240));
+        let t1 = t0 + Duration::from_millis(50);
+        c.on_loss(0, 100, false, t1);
+        // 补洞后确认号停在比那次重传更早发出的段上：立即判丢
+        assert!(c.lost(
+            t0 + Duration::from_millis(10),
+            t1 + Duration::from_millis(1)
+        ));
+        assert!(!c.lost(t1 + Duration::from_millis(1), t1 + Duration::from_millis(2)));
+    }
+
+    #[test]
+    fn duplicates_free_room_and_are_spent_on_advance() {
+        let now = Instant::now();
+        let mut c = warmed(now, 16.);
+        assert!(!c.room(16));
+        for _ in 0..5 {
+            c.on_duplicate(16);
+        }
+        assert!(c.room(20));
+        assert!(!c.room(21));
+        // 补上洞、确认号前进 4 段：其中 3 段早已按重复确认算过
+        c.on_advance(10, 4, None);
+        assert_eq!(c.delivered, 2);
+    }
+
+    #[test]
+    fn pacing_allows_a_short_burst_then_spaces_segments() {
+        let now = Instant::now();
+        let mut c = warmed(now, 100.);
+        // 没排队时增益 2：间隔 = 160ms ÷ 200
+        assert_eq!(c.interval(), Duration::from_secs_f64(0.16 / 200.));
+        // 闲了一阵之后最多连发 BURST 段，之后每隔一个间隔发一段
+        let later = now + c.interval() * 10;
+        let mut burst = 0;
+        while c.pace_wait(later).is_none() {
+            c.paced(later);
+            burst += 1;
+        }
+        assert_eq!(burst, BURST);
+        assert_eq!(c.pace_wait(later), Some(later + c.interval()));
+        // 排队起来之后增益 1.25
+        queued(&mut c, 200);
+        let srtt = c.srtt.unwrap();
+        assert_eq!(c.interval(), Duration::from_secs_f64(srtt / 125.));
     }
 }
