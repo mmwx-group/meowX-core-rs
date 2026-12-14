@@ -1,0 +1,5 @@
+a: &a {type: select, proxies: [DIRECT], hidden: true}
+b: &b {type: fallback, proxies: [REJECT], url: https://probe.example/}
+proxy-groups:
+  - {name: first, <<: [*a, *b]}
+  - {name: local, proxies: [REJECT], <<: [*a, *b], hidden: false}

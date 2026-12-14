@@ -431,7 +431,7 @@ impl Set {
     pub fn decode(name: &str, cfg: &Value, data: Option<&[u8]>) -> io::Result<(Self, usize)> {
         let behavior = cfg["behavior"].as_str().unwrap_or("domain");
         let format = cfg["format"].as_str().unwrap_or("yaml");
-        let document: Value;
+        let document;
         let lines: Vec<&str> = if let Some(bytes) = data {
             if format == "mrs" {
                 return crate::mrs::decode(bytes, behavior);
@@ -463,13 +463,15 @@ impl Set {
                 "yaml" => match payload_list(body) {
                     Some(lines) => lines,
                     None => {
-                        document = serde_yaml_ng::from_str(body)
+                        document = crate::yaml::parse(body.as_bytes())
                             .map_err(|_| invalid("invalid provider YAML"))?;
                         let payload = document.get("payload").ok_or(invalid("missing rule payload"))?;
                         if payload.is_null() {
                             Vec::new()
                         } else {
-                            payload_entries(payload)?
+                            // 直接借用 YAML 字符串，避免大型规则集再建一份 JSON 树。
+                            let entries = payload.as_sequence().ok_or(invalid("invalid rule payload"))?;
+                            entries.iter().map(|v| v.as_str().unwrap_or_default()).collect()
                         }
                     }
                 },

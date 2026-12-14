@@ -1,0 +1,12 @@
+headers: &headers {Host: edge.example}
+ws: &ws {path: /shared, headers: *headers}
+node: &node
+  type: vless
+  uuid: 00000000-0000-0000-0000-000000000001
+  port: 443
+  tls: true
+  network: ws
+  ws-opts: *ws
+proxies:
+  - {<<: *node, name: 香港, server: hk.example}
+  - {<<: *node, name: 日本, server: jp.example, ws-opts: {<<: *ws, path: /jp}}
