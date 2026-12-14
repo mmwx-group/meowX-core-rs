@@ -268,7 +268,13 @@ impl Test {
     }
     pub fn matches(&self, f: &Flow) -> bool {
         match self {
-            Self::NoResolve(t) => (f.original_ip || !t.needs_ip()) && t.matches(f),
+            // no-resolve 只是不为它去解析（同 mihomo）：规则集照样匹配域名条目，IP 条目在目标地址未知（未指定地址）时不命中；
+            // 已经知道目标 IP（本来就是 IP，或前面的规则触发过解析，见 Config::match_rules）时照样拿来比。
+            // 以前混着 IP 条目的规则集整条不命中：blackmatrix7 的 China 写成 `RULE-SET,China,DIRECT,no-resolve` 时国内网站全走代理
+            Self::NoResolve(t) => match t.as_ref() {
+                Self::Provider(_) => t.matches(f),
+                _ => (f.original_ip || !t.needs_ip() || !f.dst.ip().is_unspecified()) && t.matches(f),
+            },
             Self::Provider(p) => p.matches(f),
             Self::Asn(n) => crate::geodata::asn(f.dst.ip()) == Some(*n),
             Self::UserAgent(r) => f
@@ -303,9 +309,11 @@ impl Test {
             }
             Self::Contains(v) => !f.host.is_empty() && f.host.contains(v),
             Self::Regex(r) => !f.host.is_empty() && r.is_match(f.host),
+            // 目标是未指定地址 = 还不知道目标 IP（域名来的流量还没解析）：目标 IP 类条件不命中
             Self::Net(net, src) => {
-                net.contains(&if *src { f.src.ip() } else { f.dst.ip() })
+                (*src || !f.dst.ip().is_unspecified()) && net.contains(&if *src { f.src.ip() } else { f.dst.ip() })
             }
+            Self::IpSuffix(_, _, false) if f.dst.ip().is_unspecified() => false,
             Self::IpSuffix(want, bits, src) => {
                 match (*want, if *src { f.src.ip() } else { f.dst.ip() }) {
                     (IpAddr::V4(a), IpAddr::V4(b)) => (u32::from(a) ^ u32::from(b)) << (32 - u32::from(*bits)) == 0,
@@ -421,6 +429,7 @@ impl Set {
             Self::Domains(d) => d.matches(f.host),
             Self::BinaryDomains(d) => d.matches(f.host),
             Self::Classical(v) => v.iter().any(|p| p.matches(f)),
+            Self::Ranges(_) if f.dst.ip().is_unspecified() => false,
             Self::Ranges(rs) => {
                 let n = u128::from(match f.dst.ip() { IpAddr::V4(ip) => ip.to_ipv6_mapped(), IpAddr::V6(ip) => ip });
                 let i = rs.partition_point(|r| r.0 <= n);
