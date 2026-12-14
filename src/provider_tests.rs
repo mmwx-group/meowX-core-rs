@@ -885,3 +885,60 @@ fn provider_path_outside_the_data_directory_falls_back_to_the_cache() {
     assert!(!elsewhere.exists());
     assert_eq!(std::fs::read_dir(home.join("provider-cache")).unwrap().count(), 2);
 }
+
+/// 混着 IP 条目的规则集遇上域名来的流量（同 mihomo）：no-resolve / 解析失败时域名条目照样生效，域名命中不等 DNS；
+/// no-resolve 的规则用前面已解析出的 IP（排在触发解析那条之前的不用）。用户实报 blackmatrix7 的 China 写成
+/// `RULE-SET,China,DIRECT,no-resolve` 时国内网站全走代理（iOS 版同一个问题，Swift 内核 fix/ruleset-no-resolve）。
+fn mixed_rules(rules: &str) -> Config {
+    Config::parse(format!(r#"proxies:
+  - {{name: p, type: http, server: localhost, port: 8080}}
+rule-providers:
+  China: {{type: inline, behavior: classical, payload: ['DOMAIN-KEYWORD,baidu', 'DOMAIN-SUFFIX,bilibili.com', 'IP-CIDR,203.0.113.0/24', 'IP-CIDR6,2001:db8::/32']}}
+rules: {rules}
+"#).as_bytes()).unwrap()
+}
+fn route(cfg: &Config, host: &str, dst: &str, ip_available: bool) -> Option<Target> {
+    let src: std::net::SocketAddrV4 = "198.51.100.1:21235".parse().unwrap();
+    cfg.decide_http(src, dst.parse().unwrap(), false, host, None, false, ip_available).map(|d| d.target)
+}
+
+#[test]
+fn rule_set_no_resolve_still_matches_domain_entries() {
+    let cfg = mixed_rules("['RULE-SET,China,DIRECT,no-resolve', 'MATCH,p']");
+    assert!(matches!(route(&cfg, "www.baidu.com", "0.0.0.0:443", false), Some(Target::Direct)));
+    assert!(matches!(route(&cfg, "api.bilibili.com", "0.0.0.0:443", false), Some(Target::Direct)));
+    // 域名不在集合里：no-resolve 不要求解析（不是 None），落到 MATCH
+    assert!(matches!(route(&cfg, "cdn.example.net", "0.0.0.0:443", false), Some(Target::Proxy(_))));
+}
+
+#[test]
+fn rule_set_domain_hit_skips_resolution_and_ip_entries_need_it() {
+    let cfg = mixed_rules("['RULE-SET,China,DIRECT', 'MATCH,p']");
+    // 域名条目命中：第一轮就出结果，不请调用方解析
+    assert!(matches!(route(&cfg, "www.baidu.com", "0.0.0.0:443", false), Some(Target::Direct)));
+    // 域名不命中：请调用方解析（None），解析出来落在 IP 段里 → 命中
+    assert!(route(&cfg, "cdn.example.net", "0.0.0.0:443", false).is_none());
+    assert!(matches!(route(&cfg, "cdn.example.net", "203.0.113.5:443", true), Some(Target::Direct)));
+    // 解析失败（decide_unresolved）：域名条目照样生效，其余落到 MATCH
+    let src: std::net::SocketAddrV4 = "198.51.100.1:21235".parse().unwrap();
+    let dst: std::net::SocketAddrV4 = "0.0.0.0:443".parse().unwrap();
+    assert!(matches!(cfg.decide_unresolved(src, dst, "m.baidu.com", None).map(|d| d.target), Some(Target::Direct)));
+    assert!(matches!(cfg.decide_unresolved(src, dst, "cdn.example.net", None).map(|d| d.target), Some(Target::Proxy(_))));
+}
+
+#[test]
+fn no_resolve_uses_resolution_only_after_the_triggering_rule() {
+    // 前面不带 no-resolve 的规则集触发了解析：后面 no-resolve 的 IP 规则用上解析结果
+    let cfg = mixed_rules("['RULE-SET,China,REJECT', 'IP-CIDR,198.51.100.0/24,DIRECT,no-resolve', 'MATCH,p']");
+    assert!(route(&cfg, "qq.example", "0.0.0.0:443", false).is_none());
+    assert!(matches!(route(&cfg, "qq.example", "198.51.100.7:443", true), Some(Target::Direct)));
+    // no-resolve 的规则排在触发解析那条之前：那时还没有 IP，不命中（mihomo 同样到那条才解析）
+    let before = mixed_rules("['IP-CIDR,198.51.100.0/24,DIRECT,no-resolve', 'RULE-SET,China,REJECT', 'MATCH,p']");
+    assert!(matches!(route(&before, "qq.example", "198.51.100.7:443", true), Some(Target::Proxy(_))));
+    // 本来就是 IP 的目标照旧
+    let src: std::net::SocketAddrV4 = "198.51.100.1:21235".parse().unwrap();
+    assert!(matches!(
+        before.decide_http(src, "198.51.100.7:443".parse().unwrap(), false, "", None, true, true).map(|d| d.target),
+        Some(Target::Direct)
+    ));
+}

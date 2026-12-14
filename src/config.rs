@@ -1532,19 +1532,53 @@ impl Config {
         ip_available: Option<bool>,
         require_udp_support: bool,
     ) -> Option<Option<Decision>> {
+        // 域名来的流量在重试那一轮（已解析出 IP）里：第一条要 IP 的规则之前的规则不拿这个 IP 比——mihomo 也是到那条规则才解析的，
+        // 排在前面的 no-resolve 规则那时还没有 IP。第一轮（ip_available 不是 Some(true)）目标本来就是未指定地址
+        let mut use_ip = flow.original_ip || ip_available != Some(true);
+        self.match_table(table, flow, ip_available, require_udp_support, &mut use_ip)
+    }
+
+    fn match_table(
+        &self,
+        table: &RuleTable,
+        flow: &Flow,
+        ip_available: Option<bool>,
+        require_udp_support: bool,
+        use_ip: &mut bool,
+    ) -> Option<Option<Decision>> {
+        let unspecified: std::net::IpAddr = match flow.dst.ip() {
+            std::net::IpAddr::V4(_) => std::net::Ipv4Addr::UNSPECIFIED.into(),
+            std::net::IpAddr::V6(_) => std::net::Ipv6Addr::UNSPECIFIED.into(),
+        };
+        let bare = Flow { dst: std::net::SocketAddr::new(unspecified, flow.dst.port()), ..*flow };
         let mut hits = Vec::new();
         for step in &table.plan {
             match step {
                 Step::One(i) => {
                     let (cond, action) = &table.rules[*i];
-                    if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
+                    let needs_ip = matches!(cond, Condition::Test(t) if t.needs_ip());
+                    if needs_ip {
+                        *use_ip = true;
+                    }
+                    let current = if *use_ip { flow } else { &bare };
+                    if ip_available != Some(true) && needs_ip {
+                        // 规则集先只看域名条目（目标是未指定地址，IP 条目不命中）：命中就不必解析；解析不了（None）时域名条目照样生效。
+                        // 别的要 IP 的规则照旧：None 时跳过，否则请调用方解析一次再从头匹配
+                        if let Condition::Test(t @ Test::Provider(_)) = cond {
+                            if t.matches(current) {
+                                if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support, use_ip) {
+                                    return r;
+                                }
+                                continue;
+                            }
+                        }
                         if ip_available.is_none() {
                             continue;
                         }
                         return None;
                     }
                     let matches = match cond {
-                        Condition::Test(t) => t.matches(flow),
+                        Condition::Test(t) => t.matches(current),
                         Condition::MeshZone(i) => {
                             let zone = &self.mesh_zones[*i];
                             self.proxies[zone.proxy]
@@ -1554,7 +1588,7 @@ impl Config {
                         }
                     };
                     if matches {
-                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support, use_ip) {
                             return r;
                         }
                     }
@@ -1563,7 +1597,7 @@ impl Config {
                     run.hits(flow.host, &mut hits);
                     for i in &hits {
                         let action = &table.rules[*i as usize].1;
-                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support, use_ip) {
                             return r;
                         }
                     }
@@ -1578,6 +1612,7 @@ impl Config {
         flow: &Flow,
         ip_available: Option<bool>,
         require_udp_support: bool,
+        use_ip: &mut bool,
     ) -> Next {
         match action {
             Route::Target(n, rule) => {
@@ -1599,7 +1634,8 @@ impl Config {
                 }
                 Next::Return(Some(Some(Decision { target, groups, rule: Some(rule.clone()) })))
             }
-            Route::Sub(sub) => match self.match_rules(sub, flow, ip_available, require_udp_support) {
+            // 子规则表接着用同一个「已经可以拿 IP 比」的状态（解析过就一直有，同 mihomo）
+            Route::Sub(sub) => match self.match_table(sub, flow, ip_available, require_udp_support, use_ip) {
                 None => Next::Return(None),
                 Some(Some(t)) => Next::Return(Some(Some(t))),
                 Some(None) => Next::Continue,
