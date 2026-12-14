@@ -355,7 +355,49 @@ async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> i
     );
     facts.port = local.port();
     facts.user.clone_from(&req.user);
-    facts.scope(serve_request(client, src, req)).await
+    let cfg = crate::control::config().ok_or(invalid("no active profile"))?;
+    facts.scope(serve_request(client, src, req, cfg, &SystemNet)).await
+}
+
+// 两个地址族独立超时，一边没有记录、出错或超时都不丢掉另一边的结果。
+async fn destination_addresses(
+    network: &impl Network,
+    req: &Request,
+    ipv6: bool,
+    pinned: Option<&[IpAddr]>,
+) -> io::Result<Vec<SocketAddr>> {
+    let endpoint = |ip| SocketAddr::new(ip, req.port);
+    if let Some(ips) = pinned {
+        let mut addresses: Vec<_> = ips
+            .iter()
+            .copied()
+            .filter(|ip| ipv6 || ip.is_ipv4())
+            .map(endpoint)
+            .collect();
+        if addresses.is_empty() {
+            return Err(invalid("no usable hosts address"));
+        }
+        addresses.sort_by_key(SocketAddr::is_ipv6);
+        return Ok(addresses);
+    }
+    let budget = Duration::from_secs(8);
+    let (v4, v6) = tokio::join!(timeout(budget, network.resolve(&req.host)), async {
+        if ipv6 {
+            timeout(budget, network.resolve6(&req.host)).await
+        } else {
+            Ok(Ok(Vec::new()))
+        }
+    });
+    let v4 = v4.map_err(io::Error::from).and_then(|result| result);
+    let v6 = v6.map_err(io::Error::from).and_then(|result| result);
+    let mut addresses: Vec<_> = v4.iter().flatten().map(|&ip| endpoint(ip.into())).collect();
+    addresses.extend(v6.iter().flatten().map(|&ip| endpoint(ip.into())));
+    if addresses.is_empty() {
+        v4?;
+        v6?;
+        return Err(invalid("no destination address"));
+    }
+    Ok(addresses)
 }
 
 // 混合端口优先保留域名。只有 IP 规则、直连、mesh 或显式 hosts 地址需要本地取址。
@@ -364,6 +406,7 @@ async fn route_request(
     network: &impl Network,
     peer: SocketAddr,
     req: &Request,
+    candidates: &mut Vec<SocketAddr>,
 ) -> io::Result<(SocketAddr, Decision)> {
     let src = transport_v4(peer);
     let host = req.host.as_str();
@@ -406,35 +449,10 @@ async fn route_request(
     };
 
     let started = std::time::Instant::now();
-    let resolved = timeout(Duration::from_secs(8), async {
-        if let Some(ips) = pinned {
-            return ips
-                .iter()
-                .copied()
-                .find(IpAddr::is_ipv4)
-                .or_else(|| ips.first().copied().filter(|_| cfg.ipv6))
-                .ok_or(invalid("no usable hosts address"));
-        }
-        let v4 = network.resolve(host).await;
-        if let Ok(ips) = &v4 {
-            if let Some(&ip) = ips.first() {
-                return Ok(IpAddr::V4(ip));
-            }
-        }
-        if cfg.ipv6 {
-            if let Some(&ip) = network.resolve6(host).await?.first() {
-                return Ok(IpAddr::V6(ip));
-            }
-        }
-        v4?;
-        Err(invalid("no destination address"))
-    })
-    .await
-    .map_err(io::Error::from)
-    .and_then(|r| r);
+    let resolved = destination_addresses(network, req, cfg.ipv6, pinned).await;
     if crate::observe::log_enabled("debug") {
         let outcome = match &resolved {
-            Ok(ip) => ip.to_string(),
+            Ok(addresses) => format!("{addresses:?}"),
             Err(err) => err.kind().to_string(),
         };
         crate::observe::log(
@@ -446,11 +464,22 @@ async fn route_request(
         );
     }
     match resolved {
-        Ok(ip) => {
-            let dst = SocketAddr::new(ip, req.port);
+        Ok(mut addresses) => {
             let decision = decision
-                .or_else(|| select(dst, true))
+                .or_else(|| cfg.decide_resolved_http(peer, &mut addresses, host, http))
                 .ok_or(invalid("unresolved route target"))?;
+            let dst = addresses[0];
+            if decision.target == Target::Direct && addresses.len() > 1 {
+                // 顺序拨号时第二次就试 IPv6，避免多条不通的 A 耗尽连接时限。
+                if let Some(i) = addresses
+                    .iter()
+                    .position(SocketAddr::is_ipv6)
+                    .filter(|&i| i > 1)
+                {
+                    addresses[1..=i].rotate_right(1);
+                }
+                *candidates = addresses;
+            }
             Ok((dst, decision))
         }
         // 查不到地址时仅跳过需要 IP 的规则，后面的域名规则仍可选择代理或拒绝。
@@ -462,8 +491,13 @@ async fn route_request(
     }
 }
 
-async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) -> io::Result<()> {
-    let cfg = crate::control::config().ok_or(invalid("no active profile"))?;
+async fn serve_request(
+    mut client: TcpStream,
+    peer: SocketAddr,
+    req: Request,
+    cfg: Arc<Config>,
+    network: &impl Network,
+) -> io::Result<()> {
     if req.socks && !req.connect {
         return udp_associate(client, peer, &req).await;
     }
@@ -472,7 +506,8 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
     }
     let src = transport_v4(peer);
     let inbound = if req.socks { "Socks5" } else { "HTTP" };
-    let (dst, decision) = match route_request(&cfg, &SystemNet, peer, &req).await {
+    let mut candidates = Vec::new();
+    let (dst, decision) = match route_request(&cfg, network, peer, &req, &mut candidates).await {
         Ok(route) => route,
         Err(err) => {
             crate::observe::log(
@@ -510,13 +545,13 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
             let (dst, v6) = crate::relay::hop_target(dst.ip(), dst.port());
             let flow = Flow { src, dst };
             let connect = crate::relay::connect_mesh(
-                &cfg, index, &SystemNet, flow, Some(v6.as_deref().unwrap_or(&req.host)),
+                &cfg, index, network, flow, Some(v6.as_deref().unwrap_or(&req.host)),
             );
             let accepted = async {
                 let (mut remote, _registration) = match timeout(Duration::from_secs(10), connect).await.map_err(io::Error::from).and_then(|r| r) {
                     Ok(connected) => connected,
                     Err(err) => {
-                        crate::observe::log("warning", &format!("{inbound} via {}: {err}", proxy.name));
+                        crate::observe::log("warning", &format!("{inbound} {}:{} via {}: {err}", req.host, req.port, proxy.name));
                         let response: &[u8] = if req.socks { &[5, 5, 0, 1, 0, 0, 0, 0, 0, 0] }
                             else { b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n" };
                         client.reply(response).await?;
@@ -538,19 +573,23 @@ async fn serve_request(mut client: TcpStream, peer: SocketAddr, req: Request) ->
             .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
             .await?;
     }
-    relay_selected(
+    let relay = relay_selected(
         client,
         src,
         dst,
         &cfg,
-        &SystemNet,
+        network,
         decision,
         inbound,
         &req.host,
         true,
         req.early,
-    )
-    .await
+    );
+    if !candidates.is_empty() {
+        crate::relay::CANDIDATES.scope(candidates, relay).await
+    } else {
+        relay.await
+    }
 }
 
 pub async fn listen(listener: TcpListener, policy: tokio::sync::watch::Receiver<Arc<Policy>>) {
@@ -637,37 +676,51 @@ mod route_tests {
     enum Dns {
         Forbidden,
         OnlyV6,
+        Dual,
+        StalledV4,
         Missing,
     }
     impl Network for Dns {
         fn protect(&self, _: crate::socket::Handle) -> io::Result<()> {
-            unreachable!()
+            Ok(())
+        }
+        fn protect_to(&self, _: crate::socket::Handle, ip: IpAddr) -> io::Result<()> {
+            if matches!(self, Self::Dual) && ip.is_ipv4() {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(())
         }
         async fn resolve(&self, _: &str) -> io::Result<Vec<Ipv4Addr>> {
             match self {
                 Self::Forbidden => panic!("unexpected local A query"),
                 Self::OnlyV6 => Ok(vec![]),
+                Self::Dual => Ok(vec![Ipv4Addr::LOCALHOST]),
+                Self::StalledV4 => std::future::pending().await,
                 Self::Missing => Err(invalid("no A")),
             }
         }
         async fn resolve6(&self, _: &str) -> io::Result<Vec<std::net::Ipv6Addr>> {
             match self {
                 Self::Forbidden => panic!("unexpected local AAAA query"),
-                Self::OnlyV6 => Ok(vec!["2001:db8::1".parse().unwrap()]),
+                Self::OnlyV6 | Self::StalledV4 => Ok(vec!["2001:db8::1".parse().unwrap()]),
+                Self::Dual => Ok(vec![std::net::Ipv6Addr::LOCALHOST]),
                 Self::Missing => Err(invalid("no AAAA")),
             }
         }
     }
 
-    async fn route(policy: &str, dns: Dns) -> io::Result<(SocketAddr, Decision)> {
+    fn profile(policy: &str, port: u16) -> Arc<Config> {
         let yaml = format!(
             "proxies:
-  - {{name: node, type: vless, server: 127.0.0.1, port: 8443, uuid: '00112233-4455-6677-8899-aabbccddeeff'}}
+  - {{name: node, type: vless, server: 127.0.0.1, port: {port}, uuid: '00112233-4455-6677-8899-aabbccddeeff'}}
 proxy-groups: [{{name: GLOBAL, type: select, proxies: [node]}}]
 {policy}"
         );
-        let cfg = Config::parse(yaml.as_bytes()).unwrap();
-        let req = Request {
+        Arc::new(Config::parse(yaml.as_bytes()).unwrap())
+    }
+
+    fn example() -> Request {
+        Request {
             host: "only6.invalid".into(),
             port: 443,
             connect: true,
@@ -675,8 +728,19 @@ proxy-groups: [{{name: GLOBAL, type: select, proxies: [node]}}]
             user: String::new(),
             http: None,
             early: vec![],
-        };
-        route_request(&cfg, &dns, "127.0.0.1:12345".parse().unwrap(), &req).await
+        }
+    }
+
+    async fn route(policy: &str, dns: Dns) -> io::Result<(SocketAddr, Decision)> {
+        let cfg = profile(policy, 8443);
+        route_request(
+            &cfg,
+            &dns,
+            "127.0.0.1:12345".parse().unwrap(),
+            &example(),
+            &mut Vec::new(),
+        )
+        .await
     }
 
     #[tokio::test]
@@ -708,6 +772,78 @@ proxy-groups: [{{name: GLOBAL, type: select, proxies: [node]}}]
     }
 
     #[tokio::test]
+    async fn dual_stack_matches_rules_in_order_across_both_families() {
+        let rules = "rules: ['IP-CIDR6,::1/128,node','IP-CIDR,127.0.0.0/8,REJECT','MATCH,DIRECT']";
+        let (dst, decision) = route(rules, Dns::Dual).await.unwrap();
+        assert!(matches!(decision.target, Target::Proxy(0)));
+        assert_eq!(dst.to_string(), "[::1]:443");
+        let (_, decision) = route(&format!("ipv6: false\n{rules}"), Dns::Dual)
+            .await
+            .unwrap();
+        assert!(decision.target.rejects());
+    }
+
+    #[tokio::test]
+    async fn direct_candidates_respect_sub_rules_and_try_both_families_early() {
+        let hosts = "hosts: {only6.invalid: ['192.0.2.1', '192.0.2.2', '2001:db8::1']}";
+        let sub = "sub-rules: {local: ['IP-CIDR6,::/0,REJECT','MATCH,DIRECT']}
+rules: ['SUB-RULE,(IP-CIDR,192.0.2.0/24),local','MATCH,REJECT']";
+        for (policy, expected) in [
+            (
+                "mode: direct",
+                vec!["192.0.2.1:443", "[2001:db8::1]:443", "192.0.2.2:443"],
+            ),
+            (sub, vec!["192.0.2.1:443", "192.0.2.2:443"]),
+        ] {
+            let cfg = profile(&format!("{hosts}\n{policy}"), 8443);
+            let mut candidates = Vec::new();
+            let peer = "127.0.0.1:12345".parse().unwrap();
+            let (_, decision) =
+                route_request(&cfg, &Dns::Forbidden, peer, &example(), &mut candidates)
+                    .await
+                    .unwrap();
+            assert!(matches!(decision.target, Target::Direct));
+            assert_eq!(
+                candidates
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+
+    /// no-resolve 的 IP 规则排在触发解析那条之后时，和要解析的规则一样在全部已解析地址里挑命中的（双栈）；排在前面时不拿 IP 比
+    #[tokio::test]
+    async fn no_resolve_after_resolution_matches_across_both_families() {
+        let hosts = "hosts: {only6.invalid: ['192.0.2.1', '2001:db8::1']}";
+        for (rules, dst) in [
+            (
+                "rules: ['IP-CIDR,198.51.100.0/24,REJECT','IP-CIDR6,2001:db8::/32,DIRECT,no-resolve','MATCH,REJECT']",
+                "[2001:db8::1]:443",
+            ),
+            (
+                "rules: ['IP-CIDR6,2001:db8::/32,REJECT,no-resolve','IP-CIDR,198.51.100.0/24,REJECT','MATCH,DIRECT']",
+                "192.0.2.1:443",
+            ),
+        ] {
+            let cfg = profile(&format!("{hosts}\n{rules}"), 8443);
+            let peer = "127.0.0.1:12345".parse().unwrap();
+            let (got, decision) = route_request(&cfg, &Dns::Forbidden, peer, &example(), &mut Vec::new())
+                .await
+                .unwrap();
+            assert!(matches!(decision.target, Target::Direct), "{rules}");
+            assert_eq!(got.to_string(), dst, "{rules}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_a_query_does_not_discard_aaaa() {
+        let (dst, _) = route("mode: direct", Dns::StalledV4).await.unwrap();
+        assert_eq!(dst.to_string(), "[2001:db8::1]:443");
+    }
+
+    #[tokio::test]
     async fn failed_ip_lookup_keeps_domain_rules_and_pinned_hosts() {
         let rules = "rules: ['IP-CIDR,0.0.0.0/0,REJECT','DOMAIN,only6.invalid,node']";
         let (_, decision) = route(rules, Dns::Missing).await.unwrap();
@@ -720,6 +856,134 @@ proxy-groups: [{{name: GLOBAL, type: select, proxies: [node]}}]
         .await
         .unwrap();
         assert_eq!(dst.to_string(), "[2001:db8::1]:443");
+    }
+
+    async fn exchange(cfg: Arc<Config>, dns: Dns, input: &str) -> (String, io::Result<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut app = TcpStream::connect(listener.local_addr().unwrap())
+            .await
+            .unwrap();
+        let (mut client, peer) = listener.accept().await.unwrap();
+        app.write_all(input.as_bytes()).await.unwrap();
+        app.shutdown().await.unwrap();
+        let req = request(&mut client, &[]).await.unwrap();
+        let result = serve_request(client, peer, req, cfg, &dns).await;
+        let mut reply = String::new();
+        app.read_to_string(&mut reply).await.unwrap();
+        (reply, result)
+    }
+
+    #[tokio::test]
+    async fn connect_and_plain_http_send_the_domain_to_vless() -> io::Result<()> {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for (policy, dns, request, port, payload) in [
+            (
+                "mode: global",
+                Dns::Forbidden,
+                "CONNECT only6.invalid:443 HTTP/1.1\r\n\r\nhello",
+                443,
+                "hello",
+            ),
+            (
+                "rules: ['IP-CIDR6,2001:db8::/32,node','MATCH,REJECT']",
+                Dns::OnlyV6,
+                "GET http://only6.invalid/path?q=6 HTTP/1.1\r\nHost: only6.invalid\r\n\r\n",
+                80,
+                "GET /path?q=6 HTTP/1.1\r\nHost: only6.invalid\r\nConnection: close\r\n\r\n",
+            ),
+        ] {
+            let node = TcpListener::bind("127.0.0.1:0").await?;
+            let cfg = profile(policy, node.local_addr()?.port());
+            let peer = async {
+                let (mut wire, _) = node.accept().await?;
+                let mut header = [0; 19];
+                wire.read_exact(&mut header).await?;
+                assert_eq!(&header[17..], &[0, 1]); // 无附加数据，TCP
+                assert_eq!(wire.read_u16().await?, port);
+                assert_eq!(wire.read_u8().await?, 2); // VLESS 域名地址
+                let mut name = vec![0; wire.read_u8().await? as usize];
+                wire.read_exact(&mut name).await?;
+                assert_eq!(name, b"only6.invalid");
+                let mut body = vec![0; payload.len()];
+                wire.read_exact(&mut body).await?;
+                assert_eq!(body, payload.as_bytes());
+                wire.write_all(b"\0\0ok").await
+            };
+            let ((reply, result), accepted) = timeout(Duration::from_secs(5), async {
+                tokio::join!(exchange(cfg, dns, request), peer)
+            })
+            .await?;
+            accepted?;
+            result?;
+            assert_eq!(
+                reply,
+                if port == 443 {
+                    "HTTP/1.1 200 Connection established\r\n\r\nok"
+                } else {
+                    "ok"
+                }
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_retries_ipv6_after_ipv4_refusal() -> io::Result<()> {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let origin = TcpListener::bind("[::1]:0").await?;
+        let port = origin.local_addr()?.port();
+        let request = format!("GET http://only6.invalid:{port}/ HTTP/1.1\r\n\r\n");
+        let cfg = profile("mode: direct\ntcp-concurrent: false", 8443);
+        let server = async {
+            let (mut wire, _) = origin.accept().await?;
+            let mut body = String::new();
+            wire.read_to_string(&mut body).await?;
+            assert!(body.starts_with("GET / HTTP/1.1\r\n"));
+            wire.write_all(b"via IPv6").await
+        };
+        let ((reply, result), accepted) = timeout(Duration::from_secs(5), async {
+            tokio::join!(exchange(cfg, Dns::Dual, &request), server)
+        })
+        .await?;
+        accepted?;
+        result?;
+        assert_eq!(reply, "via IPv6");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn failures_log_the_original_destination() {
+        use crate::observe;
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let input = "CONNECT only6.invalid:443 HTTP/1.1\r\n\r\n";
+        observe::logging(true);
+        let (reply, lookup) = exchange(profile("mode: direct", 8443), Dns::Missing, input).await;
+        let (_, dial) = exchange(profile("mode: global", 8443), Dns::Dual, input).await;
+        observe::logging(false);
+        assert!(lookup.is_err());
+        assert!(reply.starts_with("HTTP/1.1 502"));
+        assert_eq!(dial.unwrap_err().kind(), io::ErrorKind::ConnectionRefused);
+        let events = observe::events();
+        let warnings: Vec<_> = events
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| &e["data"]["data"])
+            .filter(|e| e["LogLevel"] == "warning")
+            .filter_map(|e| e["Payload"].as_str())
+            .collect();
+        assert!(warnings
+            .iter()
+            .any(|m| m.contains("[DNS] HTTP only6.invalid:443")));
+        assert!(warnings
+            .iter()
+            .any(|m| m.contains("only6.invalid:443 经 node")));
     }
 }
 

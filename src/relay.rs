@@ -58,7 +58,7 @@ pub(crate) enum Command<'a> {
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
     io,
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     time::Duration,
 };
 use tokio::{
@@ -99,8 +99,8 @@ pub(crate) async fn dial_address(net:&impl Network,addr:std::net::SocketAddr)->i
 const ATTEMPT: Duration = Duration::from_secs(3);
 
 tokio::task_local! {
-    /// 直连目标的域名解析出的全部地址（Fake-IP 直连时设置）。tcp-concurrent 开启时直连拨号在它们之间竞速
-    static CANDIDATES: Vec<Ipv4Addr>;
+    /// 混合端口和 Fake-IP 已按路由筛选的直连候选，保留端口以免其他拨号误用。
+    pub(crate) static CANDIDATES: Vec<SocketAddr>;
 }
 
 /// 在一组候选地址里连上一个。`concurrent`（配置里的 tcp-concurrent）为真时同时连所有候选，先连上的那个
@@ -409,7 +409,7 @@ pub(crate) async fn fake_ip_target(
     host: &str,
     config: &Config,
     network: &impl Network,
-    candidates: &mut Vec<Ipv4Addr>,
+    candidates: &mut Vec<SocketAddr>,
 ) -> io::Result<crate::config::Decision> {
     let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, flow.dst.port());
     let target = config.decide_http(flow.src, unresolved, false, host, None, false, false);
@@ -426,7 +426,9 @@ pub(crate) async fn fake_ip_target(
         Ok(Ok(ips)) if !ips.is_empty() => {
             crate::fake_ip::set_real(fake, ips[0]);
             flow.dst.set_ip(ips[0]);
-            candidates.clone_from(&ips);
+            if config.tcp_concurrent && ips.len() > 1 {
+                candidates.extend(ips.into_iter().map(|ip| SocketAddr::from((ip, flow.dst.port()))));
+            }
             Ok(config
                 .decide_http(flow.src, flow.dst, false, host, None, false, true)
                 .unwrap_or_else(|| Target::Reject.into()))
@@ -461,8 +463,8 @@ pub async fn relay_selected(
     let (traffic, mut stop) =
         crate::observe::Traffic::addresses(src.into(), dst, config, decision, inbound, host, "tcp");
     let client = crate::observe::Metered::tracked(client, traffic).prefixed(early);
-    let (dst, v6) = hop_target(dst.ip(), dst.port());
-    let flow = Flow { src, dst };
+    let (hop, v6) = hop_target(dst.ip(), dst.port());
+    let flow = Flow { src, dst: hop };
     let session = client.session();
     let remote_name = (destination_was_named
         && host.parse::<Ipv4Addr>().is_err()
@@ -478,7 +480,7 @@ pub async fn relay_selected(
         result = forward(client,flow,config,network,target,Command::Tcp(remote_name), Vec::new()) => {
             if let (Target::Proxy(i),Some(outcome))=(target,session.as_ref().and_then(|s|s.outcome(&result))) { config.groups.site_feedback(&groups,&config.proxies[i].name,Some(host),outcome); }
             if let Some(s)=&session{s.finish(&result);}
-            note_outcome(config,target,flow,session.as_deref(),&result);
+            note_outcome(config,target,dst,host,session.as_deref(),&result);
             result
         },
         _ = &mut stop => Ok(())
@@ -494,14 +496,28 @@ const PATIENT: Duration = Duration::from_secs(3);
 /// - 经节点的连接再记进本机事件（重启后还查得到）：节点一点没回应的记「连接节点失败」（分建立连接 / 已发出没回应 /
 ///   等了 3 秒以上 App 先断开 / 等了 3 秒以上没回应就结束），收到过数据后节点那头出错的记「连接中途断开」。
 ///   App 那头的中途断开（App 关连接时常直接重置）只写日志
-fn note_outcome(config: &Config, target: Target, flow: Flow, session: Option<&crate::observe::Traffic>, result: &io::Result<()>) {
+fn note_outcome(
+    config: &Config,
+    target: Target,
+    dst: SocketAddr,
+    host: &str,
+    session: Option<&crate::observe::Traffic>,
+    result: &io::Result<()>,
+) {
+    let destination = || {
+        if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+            dst.to_string()
+        } else {
+            format!("{host}:{}", dst.port())
+        }
+    };
     let proxy = match target {
         Target::Proxy(i) => Some(&config.proxies[i]),
         _ => None,
     };
     let Some(s) = session else {
         if let Err(err) = result {
-            crate::observe::log("warning", &format!("{} {}", flow.dst, err));
+            crate::observe::log("warning", &format!("{} {}", destination(), err));
         }
         return;
     };
@@ -514,7 +530,7 @@ fn note_outcome(config: &Config, target: Target, flow: Flow, session: Option<&cr
     if let Err(err) = result {
         let via = proxy.map_or("直连".to_owned(), |p| format!("经 {}", p.name));
         crate::observe::log("warning", &format!("{} {via} · {side} · {err} · 收 {} / 发 {} · {}",
-            flow.dst, bytes_text(down), bytes_text(up), age_text(s.age())));
+            destination(), bytes_text(down), bytes_text(up), age_text(s.age())));
     }
     let Some(p) = proxy else { return };
     let (name, protocol) = (&p.name, p.describe());
@@ -974,11 +990,9 @@ async fn stream_relay(
                     None=>{let dst=config.local_dns(flow.dst).unwrap_or(flow.dst);
                         let addr:std::net::SocketAddr=hostname.and_then(|s|s.parse::<std::net::Ipv6Addr>().ok())
                             .map_or_else(||dst.into(),|ip|(ip,dst.port()).into());
-                        // Fake-IP 直连：域名解析出多个地址且开了 tcp-concurrent 时在它们之间竞速
-                        let siblings=CANDIDATES.try_with(|ips|ips.clone()).unwrap_or_default();
-                        if config.tcp_concurrent && siblings.len()>1 && siblings.iter().any(|ip|addr.ip()==*ip) {
-                            let addrs:Vec<std::net::SocketAddr>=siblings.into_iter().map(|ip|(ip,addr.port()).into()).collect();
-                            dial_any(network,&addrs,true).await?
+                        let siblings = CANDIDATES.try_with(Clone::clone).unwrap_or_default();
+                        if siblings.len() > 1 && siblings.first() == Some(&addr) {
+                            dial_any(network, &siblings, config.tcp_concurrent).await?
                         } else {
                             dial_address(network,addr).await?
                         }
