@@ -6,7 +6,11 @@ use crate::{
 use serde::Deserialize;
 use serde_json::Value;
 use std::sync::Arc;
-use std::{collections::HashMap, io, net::SocketAddrV4};
+use std::{
+    collections::HashMap,
+    io,
+    net::{SocketAddr, SocketAddrV4},
+};
 
 /// mihomo 节点上只调本机 socket 的选项：不改变流量走哪个节点，也不涉及服务端身份校验。
 /// 内核没实现它们，解析时去掉并告警，不因此禁用整个节点（同 concord）。
@@ -1422,7 +1426,43 @@ impl Config {
             dst,
             udp,
         };
-        self.match_rules(&self.rules, &flow, ip_available, true)
+        self.match_rules(&self.rules, &flow, ip_available, true, &mut Vec::new())
+    }
+
+    /// 混合端口为 IP 规则查到多个地址。按规则顺序匹配，仅保留命中该规则的拨号地址。
+    pub(crate) fn decide_resolved_http(
+        &self,
+        src: SocketAddr,
+        addresses: &mut Vec<SocketAddr>,
+        host: &str,
+        http: Option<(&str, &str)>,
+    ) -> Option<Decision> {
+        let dst = *addresses.first()?;
+        if matches!(dst, SocketAddr::V4(v4) if self.local_dns(v4).is_some()) {
+            return Some(Target::Direct.into());
+        }
+        let flow = Flow {
+            host: &host.trim_end_matches('.').to_ascii_lowercase(),
+            original_ip: false,
+            http,
+            src,
+            dst,
+            udp: false,
+        };
+        let decision = self
+            .match_rules(&self.rules, &flow, Some(true), true, addresses)?
+            .unwrap_or_else(|| Target::Direct.into());
+        if let Target::Proxy(i) = decision.target {
+            if self.proxies[i]
+                .tailscale
+                .as_ref()
+                .is_some_and(|n| n.allows_local(addresses[0].ip()))
+            {
+                addresses.truncate(1);
+                return Some(Target::Direct.into());
+            }
+        }
+        Some(decision)
     }
     pub fn select_v6(
         &self,
@@ -1520,7 +1560,7 @@ impl Config {
             udp,
             http: None,
         };
-        self.match_rules(&self.rules, &flow, ip.map(|_| true), false)
+        self.match_rules(&self.rules, &flow, ip.map(|_| true), false, &mut Vec::new())
             .flatten()
             .map_or(Target::Direct, |decision| decision.target)
     }
@@ -1531,19 +1571,22 @@ impl Config {
         flow: &Flow,
         ip_available: Option<bool>,
         require_udp_support: bool,
+        addresses: &mut Vec<SocketAddr>,
     ) -> Option<Option<Decision>> {
         let mut hits = Vec::new();
         for step in &table.plan {
             match step {
                 Step::One(i) => {
                     let (cond, action) = &table.rules[*i];
-                    if ip_available != Some(true) && matches!(cond, Condition::Test(t) if t.needs_ip()) {
+                    let needs_ip = (ip_available != Some(true) || addresses.len() > 1)
+                        && matches!(cond, Condition::Test(t) if t.needs_ip());
+                    if ip_available != Some(true) && needs_ip {
                         if ip_available.is_none() {
                             continue;
                         }
                         return None;
                     }
-                    let matches = match cond {
+                    let matches = |flow: &Flow| match cond {
                         Condition::Test(t) => t.matches(flow),
                         Condition::MeshZone(i) => {
                             let zone = &self.mesh_zones[*i];
@@ -1553,8 +1596,21 @@ impl Config {
                                 .is_some_and(|n| n.directory.matches(&flow.dst.ip(), zone))
                         }
                     };
-                    if matches {
-                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                    if addresses.len() > 1 && (needs_ip || matches!(cond, Condition::MeshZone(_))) {
+                        // 子规则只看命中父条件的地址。PASS 或子规则未命中时仍用原来的地址集。
+                        let mut subset: Vec<_> = addresses
+                            .iter()
+                            .copied()
+                            .filter(|&dst| matches(&Flow { dst, ..*flow }))
+                            .collect();
+                        let Some(&dst) = subset.first() else { continue };
+                        let matched = Flow { dst, ..*flow };
+                        if let Next::Return(r) = self.take(action, &matched, ip_available, require_udp_support, &mut subset) {
+                            *addresses = subset;
+                            return r;
+                        }
+                    } else if matches(flow) {
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support, addresses) {
                             return r;
                         }
                     }
@@ -1563,7 +1619,7 @@ impl Config {
                     run.hits(flow.host, &mut hits);
                     for i in &hits {
                         let action = &table.rules[*i as usize].1;
-                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support) {
+                        if let Next::Return(r) = self.take(action, flow, ip_available, require_udp_support, addresses) {
                             return r;
                         }
                     }
@@ -1578,6 +1634,7 @@ impl Config {
         flow: &Flow,
         ip_available: Option<bool>,
         require_udp_support: bool,
+        addresses: &mut Vec<SocketAddr>,
     ) -> Next {
         match action {
             Route::Target(n, rule) => {
@@ -1599,7 +1656,7 @@ impl Config {
                 }
                 Next::Return(Some(Some(Decision { target, groups, rule: Some(rule.clone()) })))
             }
-            Route::Sub(sub) => match self.match_rules(sub, flow, ip_available, require_udp_support) {
+            Route::Sub(sub) => match self.match_rules(sub, flow, ip_available, require_udp_support, addresses) {
                 None => Next::Return(None),
                 Some(Some(t)) => Next::Return(Some(Some(t))),
                 Some(None) => Next::Continue,
