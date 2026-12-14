@@ -1,0 +1,8 @@
+dns:
+  nameserver: &upstreams [1.1.1.1, 9.9.9.9]
+  direct-nameserver: *upstreams
+  nameserver-policy: {'+.example': *upstreams}
+rules:
+  - &deny DOMAIN,ads.example,REJECT
+  - *deny
+  - MATCH,DIRECT

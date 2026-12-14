@@ -1,0 +1,13 @@
+testurl: &testurl https://probe.example/generate_204
+p: &p
+  type: http
+  interval: 86400
+  health-check: {enable: true, url: *testurl, interval: 300}
+r: &r {type: http, interval: 86400, behavior: domain, format: yaml}
+proxy-providers:
+  a: {<<: *p, url: https://sub.example/nodes, path: nodes.yaml}
+rule-providers:
+  sites: {<<: *r, url: https://sub.example/sites, path: sites.yaml}
+proxy-groups:
+  - {name: 线路, type: select, use: [a]}
+rules: ['RULE-SET,sites,线路', 'MATCH,DIRECT']
