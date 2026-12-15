@@ -88,7 +88,13 @@ fn owner(key: Key) -> Owner {
     #[cfg(target_os = "linux")]
     let found = linux::lookup(key);
     #[cfg(windows)]
-    let found = windows::lookup(key);
+    let found = windows::executable(key.src, (!key.udp).then_some(key.dst))
+        .map(|path| Owner {
+            uid: None,
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+        })
+        .unwrap_or_default();
     #[cfg(not(any(target_os = "android", target_os = "linux", windows)))]
     let found = Owner::default();
     store(&OWNERS, key, Arc::new(found.clone()));
