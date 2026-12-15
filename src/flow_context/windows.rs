@@ -1,7 +1,10 @@
 //! IP Helper owner tables are the supported source of socket PIDs on Windows.
-use super::{Key, Owner};
 use std::{
+    ffi::OsString,
+    io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    os::windows::ffi::OsStringExt,
+    path::PathBuf,
     ptr,
 };
 use windows_sys::Win32::{
@@ -51,18 +54,19 @@ fn table(udp: bool, family: u32) -> Vec<u8> {
 fn rows<T: Copy>(
     buf: &[u8],
     f: impl Fn(T) -> (SocketAddr, Option<SocketAddr>, u32),
-    key: Key,
+    src: SocketAddr,
+    peer: Option<SocketAddr>,
 ) -> Option<u32> {
     let count = u32::from_ne_bytes(buf.get(..4)?.try_into().ok()?) as usize;
     let mut best = None;
     let mut ambiguous = false;
     for b in buf[4..].chunks_exact(std::mem::size_of::<T>()).take(count) {
         let (local, remote, pid) = f(unsafe { ptr::read_unaligned(b.as_ptr().cast::<T>()) });
-        if pid == 0 || local.port() != key.src.port() || remote.is_some_and(|r| r != key.dst) {
+        if pid == 0 || local.port() != src.port() || remote != peer {
             continue;
         }
-        let exact = local.ip() == key.src.ip();
-        if !exact && !(key.udp && local.ip().is_unspecified()) {
+        let exact = local.ip() == src.ip();
+        if !exact && !(peer.is_none() && local.ip().is_unspecified()) {
             continue;
         }
         match best {
@@ -80,10 +84,12 @@ fn rows<T: Copy>(
         best.map(|(_, pid)| pid)
     }
 }
-pub(super) fn lookup(key: Key) -> Owner {
-    let v = key.src.is_ipv6();
-    let data = table(key.udp, u32::from(if v { AF_INET6 } else { AF_INET }));
-    let pid = match (v, key.udp) {
+/// TCP 按两端地址精确匹配，UDP（peer 为 None）也匹配绑定到通配地址的套接字。
+pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Result<PathBuf> {
+    let v = src.is_ipv6();
+    let udp = peer.is_none();
+    let data = table(udp, u32::from(if v { AF_INET6 } else { AF_INET }));
+    let pid = match (v, udp) {
         (false, false) => rows(
             &data,
             |r: MIB_TCPROW_OWNER_PID| {
@@ -93,7 +99,8 @@ pub(super) fn lookup(key: Key) -> Owner {
                     r.dwOwningPid,
                 )
             },
-            key,
+            src,
+            peer,
         ),
         (true, false) => rows(
             &data,
@@ -104,7 +111,8 @@ pub(super) fn lookup(key: Key) -> Owner {
                     r.dwOwningPid,
                 )
             },
-            key,
+            src,
+            peer,
         ),
         (false, true) => rows(
             &data,
@@ -115,7 +123,8 @@ pub(super) fn lookup(key: Key) -> Owner {
                     r.dwOwningPid,
                 )
             },
-            key,
+            src,
+            peer,
         ),
         (true, true) => rows(
             &data,
@@ -126,30 +135,25 @@ pub(super) fn lookup(key: Key) -> Owner {
                     r.dwOwningPid,
                 )
             },
-            key,
+            src,
+            peer,
         ),
     };
-    let Some(pid) = pid else {
-        return Owner::default();
-    };
+    let pid = pid.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "无法确定连接所属进程"))?;
     let proc = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if proc.is_null() {
-        return Owner::default();
+        return Err(io::Error::last_os_error());
     }
     let mut buf = vec![0u16; 32768];
     let mut len = buf.len() as u32;
     let ok = unsafe { QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) };
+    let result = if ok == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(PathBuf::from(OsString::from_wide(&buf[..len as usize])))
+    };
     unsafe { CloseHandle(proc) };
-    if ok == 0 {
-        return Owner::default();
-    }
-    let path = String::from_utf16_lossy(&buf[..len as usize]);
-    let name = path.rsplit('\\').next().unwrap_or("").into();
-    Owner {
-        uid: None,
-        name,
-        path,
-    }
+    result
 }
 
 #[cfg(test)]
@@ -160,15 +164,7 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = listener.local_addr().unwrap();
         let stream = std::net::TcpStream::connect(dst).unwrap();
-        let found = lookup(Key {
-            src: stream.local_addr().unwrap(),
-            dst,
-            udp: false,
-        });
-        let exe = std::env::current_exe().unwrap();
-        assert!(found
-            .name
-            .eq_ignore_ascii_case(exe.file_name().unwrap().to_str().unwrap()));
-        assert!(std::path::Path::new(&found.path).is_absolute());
+        let found = executable(stream.local_addr().unwrap(), Some(dst)).unwrap();
+        assert_eq!(found, std::env::current_exe().unwrap());
     }
 }

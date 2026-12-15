@@ -9,6 +9,12 @@ mod strict_dns;
 #[cfg(windows)]
 #[path = "../desktop_windows_route.rs"]
 mod route;
+#[cfg(windows)]
+#[path = "../flow_context/windows.rs"]
+mod socket_owner;
+#[cfg(any(windows, test))]
+#[path = "../desktop_windows_app.rs"]
+mod windows_app;
 #[cfg(any(target_os = "linux", windows))]
 mod broker {
     use super::desktop_plan::{Plan, LOCAL, LOCAL6, NAME};
@@ -125,10 +131,14 @@ mod broker {
             first.map_or(Ok(()), Err)
         }
     }
-    fn create(p: &Plan) -> io::Result<(AsyncDevice, Routes)> {
+    fn create(p: &Plan, _control: &TcpStream) -> io::Result<(AsyncDevice, Routes)> {
         if p.mtu < 1280 || p.routes.len() > 4096 {
             return Err(io::Error::other("invalid TUN parameters"));
         }
+        #[cfg(windows)]
+        let application = p.strict_route
+            .then(|| super::windows_app::main_executable(_control, super::socket_owner::executable))
+            .transpose()?;
         let mut b = DeviceBuilder::new()
             .name(NAME)
             .mtu(p.mtu)
@@ -148,11 +158,14 @@ mod broker {
         #[cfg(windows)]
         routes.install(p, dev.if_index()?)?;
         #[cfg(windows)]
-        if p.strict_route {
+        if let Some(application) = application {
             let set=["interface","ipv4","set","dnsservers","name=MeowX-Tun","source=static","address=192.0.0.53","register=none","validate=no"];
             command(&set.map(str::to_owned))?;
             routes.0.push(["interface","ipv4","delete","dnsservers","name=MeowX-Tun","address=192.0.0.53","validate=no"].map(str::to_owned).to_vec());
-            routes.1=Some(super::strict_dns::DnsFilters::install(dev.if_index()?)?);
+            routes.1 = Some(super::strict_dns::DnsFilters::install(
+                dev.if_index()?,
+                &application,
+            )?);
         }
         Ok((dev, routes))
     }
@@ -182,7 +195,7 @@ mod broker {
             serde_json::from_slice::<Plan>(&buf).map_err(io::Error::other)
         })
         .await??;
-        let (device, _routes) = match create(&plan) {
+        let (device, _routes) = match create(&plan, &conn) {
             Ok(v) => v,
             Err(e) => {
                 let err = e.to_string();
