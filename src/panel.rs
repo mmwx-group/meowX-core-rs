@@ -253,7 +253,8 @@ async fn worker(ch: Channel, id: u64) {
 /// 内核只把「刚发生的事」交给 Dart（`meowPanelEvent`），文字、开关、节流与发系统通知都在 Dart。
 /// - 入口切换：经 WS 推来的 entry_failover 换上了（rev 比手上的大）就交一条，带上 IP 变没变、入口端口变没变、
 ///   键在不在当前配置里（这一项在这里补全：apply 只知道是不是当前订阅的主控，节点要看当前配置，`nodes` = 各节点的 (server, 端口)）；
-/// - 文字：不认识的 type 带非空 title 的消息。
+/// - 文字：不认识的 type 带非空 title 的消息；
+/// - po0_changed：主控改了 po0 配置，Dart 据此重拉列表，不发通知。
 ///
 /// 连上时的快照与拉取来的（都是 *_snapshot）不交：不是刚发生的事。
 fn notice(mut n: Value, nodes: &[(String, u16)]) -> Value {
@@ -439,6 +440,11 @@ fn apply(h: &mut Hub, c: &Channel, v: Value, at: i64) -> io::Result<Vec<Value>> 
                     }
                 }
             });
+        }
+        // 主控改了 po0 配置：只告诉 Dart 去重拉列表，消息本身不带内容（规格 miaomiaowuC Design/po0-v2-clients.md §5）
+        "po0_changed" => {
+            h.notices.push(json!({"kind":"po0_changed","base":c.base}));
+            return Ok(acks);
         }
         _ => {
             // 不认识的 type：带标题的交给 Dart 发通知，其余照旧忽略

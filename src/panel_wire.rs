@@ -307,7 +307,7 @@ pub async fn listen(
             next: 0,
         };
         let mut init = auth(c)?;
-        init["caps"] = json!(["entry_v2", "sub_v2", "ack"]);
+        init["caps"] = json!(["entry_v2", "sub_v2", "ack", "po0_v2"]);
         frames.send(&mut ws, &init).await?;
         Ok::<_, io::Error>((ws, frames))
     })
