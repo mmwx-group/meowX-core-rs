@@ -8,6 +8,7 @@ mod cert;
 mod config;
 mod control;
 mod datagram;
+mod delay_batch;
 #[cfg(any(target_os = "linux", windows))]
 mod desktop;
 #[cfg(any(target_os = "linux", windows))]
