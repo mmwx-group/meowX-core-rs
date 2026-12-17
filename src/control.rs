@@ -980,7 +980,8 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
                         if k=="tun" {
                             let mut tun=raw[k].clone();
                             if let Some(fields)=v.as_object(){for (key,value) in fields {
-                                if matches!(key.as_str(),"route-address"|"route-exclude-address") && value.as_array().is_some_and(Vec::is_empty) && tun[key].is_array(){continue;}
+                                // route-exclude-address 照单全收：App 送来的已经并进了配置里写的网段
+                                if key=="route-address" && value.as_array().is_some_and(Vec::is_empty) && tun[key].is_array(){continue;}
                                 tun[key]=value.clone();
                             }}
                             raw[k]=tun;
