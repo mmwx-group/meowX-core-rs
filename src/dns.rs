@@ -598,11 +598,18 @@ fn fixed_rcode(address: &str) -> Option<u8> {
     })
 }
 
-/// 认得的上游写法：udp / tcp / tls / https / quic / h3（不带协议 = udp）、system 与 rcode。其余（dhcp、ts 等）跳过并告警一次，
+/// `system` / `system://` 与 `dhcp://网卡名`：设备自己的 DNS。`dhcp://` 在 mihomo 里是向指定网卡发 DHCP 请求要 DNS，
+/// 安卓应用做不到；DHCP 下发的 DNS 系统本来就在用，按 `system` 处理，网卡名忽略
+fn is_system(entry: &str) -> bool {
+    let (address, _) = split_outbound(entry);
+    matches!(address, "system" | "system://") || address.starts_with("dhcp://")
+}
+
+/// 认得的上游写法：udp / tcp / tls / https / quic / h3（不带协议 = udp）、system、dhcp 与 rcode。其余（ts 等）跳过并告警一次，
 /// 以前照样去问、每次都报「unknown DNS transport」，只写了这些的订阅所有解析都失败
 pub(crate) fn supported(entry: &str) -> bool {
     let (address, _) = split_outbound(entry);
-    if matches!(address, "system" | "system://") || fixed_rcode(address).is_some() {
+    if is_system(entry) || fixed_rcode(address).is_some() {
         return true;
     }
     let scheme = address.split_once("://").map_or("udp", |(s, _)| s);
@@ -625,7 +632,7 @@ pub(crate) fn supported(entry: &str) -> bool {
 fn expand(configured: &[String]) -> Vec<String> {
     let mut servers = Vec::new();
     for entry in configured.iter().filter(|e| supported(e)) {
-        if matches!(split_outbound(entry).0, "system" | "system://") {
+        if is_system(entry) {
             let fragment=entry.split_once('#').map(|(_,f)|format!("#{f}")).unwrap_or_default();
             servers.extend(SERVERS.read().unwrap().iter().map(|s|format!("{s}{fragment}")));
         } else {
@@ -1924,7 +1931,7 @@ async fn system_answer(
     out[2] = 0x80 | (query[2] & 1);
     out[3] = 0x82;
     out[6..12].fill(0);
-    if configured.iter().all(|s| matches!(split_outbound(s).0, "system" | "system://"))
+    if configured.iter().all(|s| is_system(s))
         && matches!(kind, 1 | 28)
     {
         if kind==28 {
@@ -1952,7 +1959,7 @@ async fn system_answer(
     }
     Ok(Answer {
         wire: out,
-        source: if configured.is_empty() || configured.iter().all(|s| s.starts_with("system")) {
+        source: if configured.is_empty() || configured.iter().all(|s| is_system(s)) {
             "系统 DNS"
         } else {
             "上游无有效应答"
@@ -2574,7 +2581,7 @@ mod parity_tests {
     #[test]
     fn unsupported_upstreams_are_skipped() {
         assert!(supported("quic://dns.adguard.com"));
-        assert!(!supported("dhcp://en0"));
+        assert!(supported("dhcp://en0") && supported("system://"));
         assert!(supported("rcode://name_error") && supported("rcode://success"));
         assert!(!supported("rcode://bogus"));
         assert!(supported("https://8.8.8.8/dns-query#PROXY"));
@@ -2585,6 +2592,8 @@ mod parity_tests {
             "tls://1.1.1.1".to_owned(),
         ];
         assert_eq!(expand(&list), vec!["tls://1.1.1.1".to_owned()]);
+        // dhcp:// 与 system 展开成同一份系统 DNS
+        assert_eq!(expand(&["dhcp://en0".to_owned()]), expand(&["system".to_owned()]));
     }
 
     #[tokio::test]
@@ -2882,8 +2891,8 @@ mod parity_tests {
         let only_main = config("");
         assert_eq!(resolve_proxy_server(&only_main, "hk.airport.example", &NoNet).await.unwrap(), v4(3));
         assert_eq!(resolve_proxy_server(&only_main, "node.self.example", &NoNet).await.unwrap(), v4(1));
-        // dhcp:// 不认得：这一条当作没命中，不退成系统解析
-        assert_eq!(proxy_server_upstreams(&only_main, "dhcp.example"), [format!("udp://{main}")]);
+        // dhcp:// = 系统 DNS：是认得的上游，命中后用它
+        assert_eq!(proxy_server_upstreams(&only_main, "dhcp.example"), ["dhcp://en0"]);
         // rcode:// 是认得的上游：命中后照它回的应答码，解析不出地址
         assert_eq!(proxy_server_upstreams(&only_main, "blocked.example"), ["rcode://name_error"]);
         assert!(resolve_proxy_server(&only_main, "blocked.example", &NoNet).await.is_err());
