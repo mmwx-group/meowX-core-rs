@@ -666,7 +666,22 @@ pub(super) fn desktop_disconnected(generation: u64) {
     }
 }
 
-fn dispatch(m: &str, data: &V) -> io::Result<V> {
+/// 手动测一个节点的延迟，失败 / 超时是 -1。单个（asyncTestDelay）与批量（delay_batch）共用
+pub(crate) async fn test_delay(cfg: Arc<Config>, target: crate::config::Target, name: &str, url: &str, mode: &str, timeout: Duration) -> i64 {
+    let mode = ingress::DelayMode::parse(mode, cfg.unified_delay);
+    let measured = ingress::measure(cfg.clone(), target, url, mode, None, timeout).await;
+    if let (Err(e), crate::config::Target::Proxy(i)) = (&measured, target) {
+        crate::event_log::connection_failed(&cfg.proxies[i].name, &cfg.proxies[i].describe(), "测延迟", e);
+    }
+    let measured = measured.ok();
+    // 手动测速成功的结果回写给自动组（测法、测试地址相同且没设期望状态码的），界面看到的延迟就是它们选节点依据的延迟。
+    // 失败不回写：用户可能正好断着网点了「全部测速」
+    if let Some(ms) = measured.filter(|_| mode == ingress::DelayMode::parse("", cfg.unified_delay)) {
+        cfg.groups.record_delay(name, url, &[], Some(ms));
+    }
+    measured.map_or(-1, |v| v as i64)
+}
+pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
     // Independent of the lifecycle lock, including while the broker awaits consent.
     #[cfg(any(windows, target_os = "linux"))]
     if m == "getDesktopRuntime" {
@@ -711,6 +726,15 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         "meowSpeedTestStart" => return Ok(json!(crate::speedtest::start(&arg))),
         "meowSpeedTestStatus" => return Ok(text(crate::speedtest::status())),
         "meowSpeedTestStop" => { crate::speedtest::stop(); return Ok(json!("")); }
+        "meowDelayBatch" => {
+            // 持着锁登记：换配置时要么一起取消掉，要么在新配置生效之后才开始
+            let s = state();
+            if s.config.is_none() {
+                return Err(invalid("no active profile"));
+            }
+            crate::delay_batch::start(&arg);
+            return Ok(json!(""));
+        }
         "meowSpeedTestBoard" => return Ok(text(RT.block_on(crate::speedtest::board(&arg)))),
         _ => {}
     }
@@ -723,20 +747,9 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 .ok_or(invalid("unknown node"))?;
             (cfg, t)
         };
-        let url = string(&arg, "test-url");
-        let mode = ingress::DelayMode::parse(string(&arg, "mode"), cfg.unified_delay);
-        let measured = RT.block_on(ingress::measure(cfg.clone(), target, url, mode, None,
+        let (name, url) = (string(&arg, "proxy-name"), string(&arg, "test-url"));
+        let delay = RT.block_on(test_delay(cfg, target, name, url, string(&arg, "mode"),
             Duration::from_millis(arg["timeout"].as_u64().unwrap_or(5000).clamp(100, 10000))));
-        if let (Err(e), crate::config::Target::Proxy(i)) = (&measured, target) {
-            crate::event_log::connection_failed(&cfg.proxies[i].name, &cfg.proxies[i].describe(), "测延迟", e);
-        }
-        let measured = measured.ok();
-        // 手动测速成功的结果回写给自动组（测法、测试地址相同且没设期望状态码的），界面看到的延迟就是它们选节点依据的延迟。
-        // 失败不回写：用户可能正好断着网点了「全部测速」
-        if let Some(ms) = measured.filter(|_| mode == ingress::DelayMode::parse("", cfg.unified_delay)) {
-            cfg.groups.record_delay(string(&arg, "proxy-name"), url, &[], Some(ms));
-        }
-        let delay = measured.map_or(-1, |v| v as i64);
         return Ok(text(
             json!({"name":arg["proxy-name"],"url":url,"value":delay}),
         ));
@@ -771,6 +784,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
             return Err(invalid("profile changed during setup"));
         }
         apply(&mut s, raw, arg["selected-map"].clone())?;
+        crate::delay_batch::cancel();
         if let Some(task) = s.refresh.take() {
             task.abort()
         }
@@ -873,6 +887,7 @@ fn dispatch(m: &str, data: &V) -> io::Result<V> {
         }
         "shutdown" => {
             crate::speedtest::stop();
+            crate::delay_batch::cancel();
             if let Some(l) = s.listener.take() {
                 l.task.abort();
             }
