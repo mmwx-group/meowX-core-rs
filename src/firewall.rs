@@ -172,6 +172,15 @@ async fn request_full_on(
     .map_err(|_| invalid("直连超时"))?
 }
 
+/// po0 的接口有两版，版本写在上报地址里、按形状认（规格 miaomiaowuC Design/po0-v2-clients.md §1）：
+/// 路径以 `/firewall.php` 结尾、查询串里有 serviceId 与 token = v2，其余 = v1（同 Dart 端 po0IsV2Url）。
+fn po0_v2(url: &Url) -> bool {
+    url.path().ends_with("/firewall.php")
+        && ["serviceId", "token"]
+            .iter()
+            .all(|k| url.query_pairs().any(|(name, _)| name == *k))
+}
+
 pub async fn report(arg: &Value) -> Value {
     let ggy = arg["kind"] == "ggy";
     let urls = arg["urls"]
@@ -183,12 +192,16 @@ pub async fn report(arg: &Value) -> Value {
         .map(|address| async move {
             let response = async {
                 let url = Url::parse(address).map_err(|_| invalid("无效的服务地址"))?;
+                // v2 是 GET，证书照常校验；只打地址写的那一版，失败不换另一版
+                let v2 = !ggy && po0_v2(&url);
                 // Only po0's self-hosted firewall endpoint uses a self-signed certificate.
                 let po0 = !ggy
                     && url.path().starts_with("/api/firewall/")
                     && url.path().ends_with("/add");
                 let headers: &[(&str, &str)] = if ggy {
                     &[("accept", "application/json")]
+                } else if v2 {
+                    &[("accept", "application/json"), ("user-agent", "MeowX")]
                 } else {
                     &[
                         ("content-type", "application/json"),
@@ -197,7 +210,7 @@ pub async fn report(arg: &Value) -> Value {
                 };
                 request(
                     &url,
-                    if ggy {
+                    if ggy || v2 {
                         http::Method::GET
                     } else {
                         http::Method::POST
@@ -257,6 +270,165 @@ mod tests {
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
     };
+
+    // 只用假 token
+    const V1: &str = "/api/firewall/pgnfw_TESTtoken00001234/add?slot=2";
+    fn v2(id: u32) -> String {
+        format!("/modules/servers/penguin/api/firewall.php?action=add&serviceId={id}&token=pgnfw_TESTtoken00001234&slot=0")
+    }
+
+    #[test]
+    fn po0_version_is_recognised_by_shape() {
+        for (address, want) in [
+            (format!("https://console.example{}", v2(4321)), true),
+            (
+                "https://console.example/x/firewall.php?token=x&slot=0&serviceId=1".into(),
+                true,
+            ),
+            (
+                "https://console.example/x/firewall.php?action=add&token=x".into(),
+                false,
+            ),
+            (
+                "https://console.example/x/firewall.php?action=add&serviceId=1".into(),
+                false,
+            ),
+            (format!("https://1.2.3.4{V1}"), false),
+            (format!("https://1.2.3.4{V1}&serviceId=1&token=x"), false),
+            ("https://1.2.3.4/api/firewall/serviceId/add".into(), false),
+        ] {
+            assert_eq!(po0_v2(&Url::parse(&address).unwrap()), want, "{address}");
+        }
+    }
+
+    /// 回固定应答的假服务器，记下每个请求的请求头原文
+    async fn fake(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let n = stream.read(&mut buf).await.unwrap();
+                    assert!(n > 0);
+                    request.extend_from_slice(&buf[..n]);
+                }
+                log.lock()
+                    .unwrap()
+                    .push(String::from_utf8(request).unwrap().to_lowercase());
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(reply.as_bytes()).await.unwrap();
+            }
+        });
+        (base, seen)
+    }
+
+    /// v2 是没有正文的 GET，每台只来一次（含 400），同主机不同 serviceId 各来一次；v1 仍是 POST，v2 失败时收不到请求
+    #[tokio::test]
+    async fn po0_report_uses_only_the_version_in_the_address() {
+        let (console, seen2) = fake(
+            "400 Bad Request",
+            r#"{"code":400,"message":"serviceId is required"}"#,
+        )
+        .await;
+        let (old, seen1) = fake("200 OK", "{}").await;
+        let res =
+            report(&json!({"urls":[format!("{console}{}", v2(1)), format!("{console}{}", v2(2))]}))
+                .await;
+        assert_eq!(
+            (&res[0]["status"], &res[1]["status"]),
+            (&json!(400), &json!(400))
+        );
+        assert_eq!(
+            res[0]["body"],
+            r#"{"code":400,"message":"serviceId is required"}"#
+        );
+        let mut lines = seen2.lock().unwrap().clone();
+        lines.sort();
+        assert_eq!(lines.len(), 2);
+        for (i, request) in lines.iter().enumerate() {
+            let target = v2(i as u32 + 1).to_lowercase();
+            assert!(
+                request.starts_with(&format!("get {target} http/1.1\r\n")),
+                "{request}"
+            );
+            assert!(
+                request.contains("accept: application/json") && !request.contains("content-type")
+            );
+            assert!(
+                !request.contains("transfer-encoding") && !request.contains("content-length: 1")
+            );
+        }
+        assert!(seen1.lock().unwrap().is_empty());
+
+        let res = report(&json!({"urls":[format!("{old}{V1}")]})).await;
+        assert_eq!(res[0]["status"], 200);
+        let requests = seen1.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with(&format!("post {} http/1.1\r\n", V1.to_lowercase())));
+        assert!(requests[0].contains("content-type: application/json"));
+        assert_eq!(seen2.lock().unwrap().len(), 2);
+    }
+
+    /// 证书不受信任：v2 失败（错误里不带地址），v1 照旧成功
+    #[tokio::test]
+    async fn po0_v2_checks_the_certificate() {
+        let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(
+            std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![cert.cert.der().clone()],
+            tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+                cert.signing_key.serialize_der(),
+            )
+            .into(),
+        )
+        .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("https://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut stream) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let mut buf = [0u8; 2048];
+                    let _ = stream.read(&mut buf).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+        let res =
+            report(&json!({"urls":[format!("{base}{V1}"), format!("{base}{}", v2(1))]})).await;
+        assert_eq!(
+            (&res[0]["status"], &res[0]["body"]),
+            (&json!(200), &json!("{}"))
+        );
+        assert_eq!(res[1]["status"], 0);
+        assert!(
+            !res[1]["error"].as_str().unwrap().contains("pgnfw_"),
+            "{res}"
+        );
+    }
 
     #[tokio::test]
     async fn panel_report_posts_once_and_returns_only_status_codes() {

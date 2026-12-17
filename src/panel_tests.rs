@@ -29,7 +29,7 @@ fn signed_panel_push_survives_restart_and_stale_ack() {
  let hello=ws.next().await.unwrap().unwrap().into_data();let ephemeral=PublicKey::from(<[u8;32]>::try_from(hello.as_ref()).unwrap());
  let shared=master.diffie_hellman(&ephemeral);let salt=[hello.as_ref(),public.as_bytes()].concat();
  let from_client=derive(shared.as_bytes(),&salt,b"mmx-secure-ws-c2s-v1").unwrap();let to_client=derive(shared.as_bytes(),&salt,b"mmx-secure-ws-s2c-v1").unwrap();
- let auth=ws.next().await.unwrap().unwrap().into_data();assert_eq!(&auth[..8],&[0;8]);let data=open(&from_client,counter(0),&mut auth[8..].to_vec()).unwrap();assert_eq!(data["rt"],"test-readonly");assert!(data["token"].is_null());
+ let auth=ws.next().await.unwrap().unwrap().into_data();assert_eq!(&auth[..8],&[0;8]);let data=open(&from_client,counter(0),&mut auth[8..].to_vec()).unwrap();assert_eq!(data["rt"],"test-readonly");assert!(data["token"].is_null());assert_eq!(data["caps"],json!(["entry_v2","sub_v2","ack","po0_v2"]));
  let frame=|n:u64,r:&str|[n.to_be_bytes().as_slice(),&seal(&to_client,counter(n),&json!({"type":"subscription_changed","subs":[{"key":"sub","rev":r}]})).unwrap()].concat();
  for b in [frame(0,"b"),frame(0,"forged-replay"),{let mut b=frame(1,"tampered");b[12]^=1;b},frame(1,"c")]{ws.send(Message::Binary(b.into())).await.unwrap()}
  ws.close(None).await.unwrap();
@@ -115,6 +115,8 @@ fn pushed_entry_changes_and_titled_messages_become_notices() {
     // 不认识的 type：带标题的交，不带的、标题不是字符串的忽略
     assert!(push(&c, json!({"type":"dashboard_invalidate","x":1})).is_empty());
     assert!(push(&c, json!({"type":"maintenance","title":5,"body":"x"})).is_empty());
+    // 主控改了 po0 配置：只带 kind 与主控地址
+    assert_eq!(push(&c, json!({"type":"po0_changed"})), vec![json!({"kind":"po0_changed","base":c.base})]);
     assert_eq!(
         push(&c, json!({"type":"maintenance","title":" 维护通知 ","body":"今晚 2 点重启"})),
         vec![json!({"kind":"text","base":c.base,"type":"maintenance","title":"维护通知","body":"今晚 2 点重启"})]
