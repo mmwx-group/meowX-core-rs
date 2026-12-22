@@ -9,6 +9,7 @@ use crate::internal::base::TimeDelta;
 use crate::internal::net::base;
 use crate::internal::net::http;
 use crate::internal::net::socket;
+use crate::internal::net::ssl;
 
 const DEFAULT_MAX_SOCKETS_PER_POOL: i64 = 256;
 const DEFAULT_MAX_SOCKETS_PER_GROUP: i64 = 255;
@@ -46,6 +47,9 @@ pub(super) fn build_url_request_context(
     let delegate = NaiveProxyDelegate::new(&config.extra_headers, &[PaddingType::Variant1, PaddingType::None]);
     context.chain = chain;
     context.proxy_delegate = Some(delegate.clone());
+    if context.ssl_config_service.is_none() {
+        context.ssl_config_service = Some(ssl::new_naive_config_service());
+    }
     let session = http::NetworkSession::new(limits, context);
 
     for (k, v) in &config.proxy_config.auth_store {

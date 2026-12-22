@@ -2,11 +2,13 @@
 
 use std::fmt;
 use std::net::Ipv6Addr;
+use std::rc::Rc;
 use std::sync::{Mutex, OnceLock};
 
 use tokio::sync::{mpsc, oneshot};
 
 use crate::internal::net::base::{proxy_uri, HostPortPair, NetError, ERR_ABORTED, ERR_ADDRESS_INVALID};
+use crate::internal::net::cert::Verifier;
 use crate::internal::net::tools::naive;
 use crate::transport::{Host, NetworkThread};
 
@@ -18,6 +20,36 @@ pub enum Protocol {
     #[default]
     Https,
     Http,
+}
+
+/// How the certificate of an HTTPS proxy is judged.
+#[derive(Clone)]
+pub enum Trust {
+    /// The compiled Chrome Root Store and these additional roots (PEM or DER).
+    ChromeRoots(Vec<Vec<u8>>),
+    /// A PEM bundle that replaces the Chrome Root Store. Go: RootCAs.
+    Roots(Vec<u8>),
+    /// The SHA-256 of the leaf certificate instead of its chain and name.
+    Pinned([u8; 32]),
+    /// Any certificate.
+    Unverified,
+}
+
+impl Default for Trust {
+    fn default() -> Trust {
+        Trust::ChromeRoots(Vec::new())
+    }
+}
+
+impl Trust {
+    fn verifier(&self) -> Result<Rc<Verifier>, &'static str> {
+        match self {
+            Trust::ChromeRoots(additional) => Verifier::with_additional_roots(additional),
+            Trust::Roots(roots) => Verifier::new(Some(roots)),
+            Trust::Pinned(leaf) => Verifier::leaf_only(Some(*leaf)),
+            Trust::Unverified => Verifier::leaf_only(None),
+        }
+    }
 }
 
 /// Config describes a single proxy. Only `server_name` and `port` are
@@ -47,6 +79,13 @@ pub struct Config {
     /// on Android). Expired partitions rotate on their next use and keep
     /// existing streams with a shorter idle limit.
     pub tunnel_timeout: i32,
+
+    /// HTTP ignores this field.
+    pub trust: Trust,
+    /// Whether the host's resolver supplies an ECHConfigList. HTTPS then
+    /// requires ECH and cleartext HTTP is invalid. Otherwise the client keeps
+    /// NaiveProxy's default ECH GREASE behavior.
+    pub ech: bool,
 }
 
 impl fmt::Debug for Config {
@@ -72,10 +111,24 @@ type HostFactory = Box<dyn FnOnce() -> Host + Send>;
 /// Client manages the sessions and tunnels for one proxy. Dropping it closes
 /// all of them.
 pub struct Client {
-    protocol: Protocol,
+    tls: Option<Tls>,
     settings: naive::Config,
     host: Mutex<Option<HostFactory>>,
     proxy: OnceLock<Option<Running>>,
+}
+
+/// What the network thread needs to build its TLS context.
+#[derive(Clone)]
+pub(crate) struct Tls {
+    trust: Trust,
+    pub(crate) ech: bool,
+}
+
+impl Tls {
+    pub(crate) fn verifier(&self) -> Option<Rc<Verifier>> {
+        // Client::new has built the same verifier once.
+        self.trust.verifier().ok()
+    }
 }
 
 struct Running {
@@ -94,8 +147,8 @@ impl Client {
     /// runs on the network thread before the first dial.
     pub fn new(cfg: &Config, host: impl FnOnce() -> Host + Send + 'static) -> Result<Client, &'static str> {
         Ok(Client {
-            protocol: cfg.protocol,
             settings: cfg.settings()?,
+            tls: (cfg.protocol == Protocol::Https).then(|| Tls { trust: cfg.trust.clone(), ech: cfg.ech }),
             host: Mutex::new(Some(Box::new(host))),
             proxy: OnceLock::new(),
         })
@@ -119,9 +172,9 @@ impl Client {
         let host = self.host.lock().unwrap_or_else(|e| e.into_inner()).take()?;
         let thread = NetworkThread::acquire().ok()?;
         let (dials, requests) = mpsc::unbounded_channel();
-        let (settings, protocol) = (self.settings.clone(), self.protocol);
+        let (settings, tls) = (self.settings.clone(), self.tls.clone());
         thread.spawn(Box::new(move || {
-            Box::pin(crate::transport::run_proxy(settings, protocol, host(), requests))
+            Box::pin(crate::transport::run_proxy(settings, tls, host(), requests))
         }));
         Some(Running { dials, _thread: thread })
     }
@@ -135,6 +188,9 @@ impl Config {
     }
 
     fn settings(&self) -> Result<naive::Config, &'static str> {
+        if self.protocol == Protocol::Http && self.ech {
+            return Err("naive: ECH requires https or quic");
+        }
         if self.port == 0 {
             return Err("naive: invalid server or port");
         }
@@ -143,6 +199,9 @@ impl Config {
         }
         let mut settings = naive::Config::new();
         settings.parse(&self.naive_options())?;
+        if self.protocol != Protocol::Http {
+            self.trust.verifier()?;
+        }
         Ok(settings)
     }
 

@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use super::*;
 use crate::internal::base::SingleThreadTaskRunner;
-use crate::internal::net::{base, http2, socket, spdy, ssl};
+use crate::internal::net::{base, cert, http2, socket, spdy, ssl};
 
 /// NetworkSessionContext holds the services of one client. Its single
 /// configured chain replaces the browser proxy resolution service.
@@ -18,9 +18,8 @@ pub struct NetworkSessionContext {
     pub client_socket_factory: Rc<dyn ClientSocketFactory>,
     pub proxy_delegate: Option<Rc<dyn ProxyDelegate>>,
     pub chain: base::ProxyChain,
-    /// The TLS implementation of the host. It also verifies certificates and
-    /// stands for Go's CertVerifier and SSLConfigService.
-    pub host_tls: Option<Rc<dyn ssl::HostTls>>,
+    pub cert_verifier: Option<Rc<cert::Verifier>>,
+    pub ssl_config_service: Option<Rc<dyn ssl::ConfigService>>,
 }
 
 /// SpdySessionPool is the part of net::SpdySessionPool used by proxy jobs.
@@ -44,7 +43,7 @@ pub struct NetworkSession {
     pub(super) next_protos: Vec<String>,
     pub(super) application_settings: BTreeMap<String, Vec<u8>>,
     pub http_auth_cache: Rc<AuthCache>,
-    pub(super) ssl_client_context: Option<Rc<ssl::ClientContext>>,
+    pub(super) ssl_client_context: Option<Rc<dyn ssl::ConnectContext>>,
     pub spdy_session_pool: Rc<dyn SpdySessionPool>,
     pub normal_socket_pool_manager: Rc<socket::PoolManager>,
     pub context: NetworkSessionContext,
@@ -66,11 +65,13 @@ impl NetworkSession {
         http_server_properties: Rc<serverproperties::ServerProperties>,
         spdy_session_pool: Rc<dyn SpdySessionPool>,
     ) -> Rc<NetworkSession> {
-        let mut ssl_client_context = None;
+        let mut ssl_client_context: Option<Rc<dyn ssl::ConnectContext>> = None;
         if context.chain.length() > 0 && context.chain.last().is_secure_http_like() {
-            if let Some(host_tls) = &context.host_tls {
-                ssl_client_context = Some(ssl::ClientContext::new(&context.runner, host_tls.clone()));
-            }
+            ssl_client_context = Some(ssl::NativeClientContext::new(
+                &context.runner,
+                context.ssl_config_service.clone(),
+                context.cert_verifier.clone(),
+            ));
         }
         Rc::new(NetworkSession {
             http_server_properties,

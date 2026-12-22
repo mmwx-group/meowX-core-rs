@@ -80,6 +80,25 @@ impl IOBuffer {
         }
     }
 
+    /// Takes the storage out if this is the only view of it left.
+    pub fn take_storage(&mut self) -> Option<Vec<u8>> {
+        let storage = Rc::get_mut(self.storage.as_mut()?)?;
+        (self.start, self.end) = (0, 0);
+        Some(std::mem::take(storage.get_mut()))
+    }
+
+    /// `from_vec` which reuses the allocation behind `self` if no other view needs it.
+    pub fn refill(mut self, data: Vec<u8>) -> IOBuffer {
+        match self.storage.as_mut().and_then(Rc::get_mut) {
+            Some(storage) => {
+                (self.start, self.end) = (0, data.len());
+                *storage.get_mut() = data;
+                self
+            }
+            None => IOBuffer::from_vec(data),
+        }
+    }
+
     pub fn to_vec(&self) -> Vec<u8> {
         self.with(|data| data.to_vec())
     }

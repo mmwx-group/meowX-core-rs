@@ -54,13 +54,14 @@ impl ClientContext {
         Rc::new(ClientContext { runner: runner.clone(), host })
     }
 
-    /// The host's ClientHello decides what is advertised. No trust anchor
-    /// IDs pass through the connect job.
-    pub fn should_advertise_trust_anchor_ids(&self) -> bool {
-        false
-    }
-
-    pub fn select_all_trust_anchor_ids(&self) -> Vec<u8> {
-        Vec::new()
+    /// CreateSSLClientSocket takes ownership of the transport. Its caller
+    /// connects the TLS socket and must close it even if the handshake fails.
+    pub fn create_ssl_client_socket(
+        self: &Rc<Self>,
+        conn: HostConn,
+        host_and_port: HostPortPair,
+        config: SocketConfig,
+    ) -> Rc<Conn> {
+        Conn::new(self, conn, host_and_port, config)
     }
 }

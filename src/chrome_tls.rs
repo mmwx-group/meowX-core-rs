@@ -485,21 +485,9 @@ impl Transcript {
     }
 }
 
-/// 握手协商出来的结果
-#[derive(Clone, Default)]
-pub struct Negotiated {
-    /// 服务端选的 ALPN；没选为空
-    pub alpn: Vec<u8>,
-    /// 服务端在 EncryptedExtensions 里回的 application_settings 内容；没回是 None
-    pub alps: Option<Vec<u8>>,
-    pub version: u16,
-    pub cipher_suite: u16,
-}
-
 /// 握手完成后的连接
 pub struct Stream {
     io: BoxStream,
-    pub negotiated: Negotiated,
     recv: Direction,
     send: Direction,
     /// 正在读的记录：头部读到几字节、内容（预分配到记录长度）读到几字节
@@ -521,16 +509,9 @@ pub struct Stream {
 }
 
 impl Stream {
-    fn new(
-        io: BoxStream,
-        recv: Direction,
-        send: Direction,
-        switch: Option<Arc<Switch>>,
-        negotiated: Negotiated,
-    ) -> Self {
+    fn new(io: BoxStream, recv: Direction, send: Direction, switch: Option<Arc<Switch>>) -> Self {
         Self {
             io,
-            negotiated,
             recv,
             send,
             header: [0; 5],
@@ -946,7 +927,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     let mut certificates: Option<Vec<Vec<u8>>> = None;
     let mut through_certificate = None;
     let mut signature: Option<Vec<u8>> = None;
-    let mut negotiated = Negotiated { version: 0x0304, cipher_suite: suite_id, ..Default::default() };
+    let mut alps = false;
     let mut certificate_request: Option<Vec<u8>> = None;
     'handshake: loop {
         let (header, body) = read_record(&mut io).await?;
@@ -973,9 +954,8 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
                         if !offered_alpn.contains(&selected) {
                             return Err(bad("server selected an ALPN protocol we did not offer"));
                         }
-                        negotiated.alpn = selected;
                     }
-                    negotiated.alps = find(&extensions, hello::ALPS).map(<[u8]>::to_vec);
+                    alps = find(&extensions, hello::ALPS).is_some();
                     // ECH 被拒：服务端可能在这里给新的配置（retry_configs，就是一份 ECHConfigList）
                     if ech_rejected {
                         ech_retry_configs = find(&extensions, hello::ECH).map(<[u8]>::to_vec);
@@ -1068,7 +1048,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
 
     // 客户端这一轮：[CCS] → [EncryptedExtensions(ALPS)] → [空 Certificate] → Finished，用客户端握手密钥加密
     let mut flight = vec![];
-    if negotiated.alps.is_some() {
+    if alps {
         // application_settings 的内容为空（同 uTLS / iOS 客户端）
         let mut ee = vec![8, 0, 0, 6, 0, 4];
         ee.extend_from_slice(&hello::ALPS.to_be_bytes());
@@ -1094,7 +1074,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     io.write_all(&out).await?;
     io.flush().await?;
 
-    Ok(Stream::new(io, Direction::new(suite, server_ap), Direction::new(suite, client_ap), switch, negotiated))
+    Ok(Stream::new(io, Direction::new(suite, server_ap), Direction::new(suite, client_ap), switch))
 }
 
 /// TLS 1.3 Certificate 消息里的证书（DER），叶证书在前

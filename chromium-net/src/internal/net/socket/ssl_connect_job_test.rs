@@ -89,7 +89,7 @@ impl<F: Fn(Handshake) -> HostTlsFuture> HostTls for FakeTls<F> {
 pub(super) fn fake_client(
     runner: &Rc<SingleThreadTaskRunner>,
     connect: impl Fn(Handshake) -> HostTlsFuture + 'static,
-) -> Rc<ssl::ClientContext> {
+) -> Rc<dyn ssl::ConnectContext> {
     ssl::ClientContext::new(runner, Rc::new(FakeTls(connect)))
 }
 
@@ -129,7 +129,7 @@ fn unused_network() -> Network {
     }
 }
 
-fn test_job(client: &Rc<ssl::ClientContext>) -> Rc<SslConnectJob> {
+fn test_job(client: &Rc<dyn ssl::ConnectContext>) -> Rc<SslConnectJob> {
     SslConnectJob::new(
         &ConnectState::new(),
         client,
@@ -150,7 +150,7 @@ fn test_ssl_fallback_resets_transport_once() {
         let client = fake_client(&executor.task_runner(), pending_handshake);
         let (raw, closes) = tracked_tcp_conn();
         let j = test_job(&client);
-        *j.ssl_socket.borrow_mut() = Some(client.create_ssl_client_socket(
+        *j.ssl_socket.borrow_mut() = Some(client.clone().create_connect_socket(
             raw,
             HostPortPair::default(),
             SocketConfig::default(),
@@ -288,7 +288,7 @@ fn test_ssl_certificate_error_passes_socket() {
     let client = fake_client(&executor.task_runner(), pending_handshake);
     let (raw, closes) = tracked_tcp_conn();
     let socket =
-        client.create_ssl_client_socket(raw, HostPortPair::default(), SocketConfig::default());
+        client.clone().create_connect_socket(raw, HostPortPair::default(), SocketConfig::default());
     let j = test_job(&client);
     *j.ssl_socket.borrow_mut() = Some(socket.clone());
     assert_eq!(

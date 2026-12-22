@@ -1,4 +1,6 @@
 pub mod base;
+#[cfg(feature = "p_net_cert")]
+pub mod cert;
 #[cfg(feature = "p_net_filter")]
 pub mod filter;
 pub mod http;

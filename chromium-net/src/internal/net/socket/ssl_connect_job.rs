@@ -11,7 +11,7 @@ use super::*;
 use crate::internal::base::{OnceClosure, TimeDelta};
 use crate::internal::net::base::{
     close_host, is_certificate_error, HostConn, HostPortPair, LoadState, NetworkAnonymizationKey,
-    StreamSocket, ERR_ABORTED, ERR_CONNECTION_CLOSED, ERR_CONNECTION_RESET, ERR_ECH_NOT_NEGOTIATED,
+    ERR_ABORTED, ERR_CONNECTION_CLOSED, ERR_CONNECTION_RESET, ERR_ECH_NOT_NEGOTIATED,
     ERR_FAILED, ERR_IO_PENDING, ERR_SSL_PROTOCOL_ERROR, ERR_SSL_VERSION_OR_CIPHER_MISMATCH, OK,
 };
 use crate::internal::net::ssl;
@@ -40,17 +40,17 @@ pub struct SSLSocketParams {
 /// The connection to the first proxy is always DIRECT. The host resolver
 /// supplies one address and optional ECH metadata, without stale results.
 pub(super) struct SslConnectJob {
-    connect_job: Rc<ConnectJob<Rc<ssl::Conn>>>,
+    connect_job: Rc<ConnectJob<Rc<dyn ssl::ConnectSocket>>>,
     weak_self: Weak<SslConnectJob>,
     state: Rc<ConnectState>,
-    client: Rc<ssl::ClientContext>,
+    client: Rc<dyn ssl::ConnectContext>,
     params: SSLSocketParams,
     network: Network,
 
     pub(super) next_state: Cell<SslConnectState>,
     pub(super) nested_connect_job: RefCell<Option<Rc<TcpConnectJob>>>,
     pub(super) nested_socket: RefCell<Option<HostConn>>,
-    pub(super) ssl_socket: RefCell<Option<Rc<ssl::Conn>>>,
+    pub(super) ssl_socket: RefCell<Option<Rc<dyn ssl::ConnectSocket>>>,
     service_endpoint_result: RefCell<ServiceEndpoint>,
     /// An empty list is present: it retries with ECH disabled.
     ech_retry_configs: RefCell<Option<Vec<u8>>>,
@@ -58,9 +58,9 @@ pub(super) struct SslConnectJob {
 }
 
 impl Deref for SslConnectJob {
-    type Target = ConnectJob<Rc<ssl::Conn>>;
+    type Target = ConnectJob<Rc<dyn ssl::ConnectSocket>>;
 
-    fn deref(&self) -> &ConnectJob<Rc<ssl::Conn>> {
+    fn deref(&self) -> &ConnectJob<Rc<dyn ssl::ConnectSocket>> {
         &self.connect_job
     }
 }
@@ -72,7 +72,7 @@ impl Network {
     pub fn connect_ssl(
         &self,
         state: &Rc<ConnectState>,
-        client: &Rc<ssl::ClientContext>,
+        client: &Rc<dyn ssl::ConnectContext>,
         params: SSLSocketParams,
         done: ConnectDone<Rc<dyn ssl::ClientSocket>>,
     ) -> Option<Rc<dyn Any>> {
@@ -97,12 +97,12 @@ impl Network {
 impl SslConnectJob {
     pub(super) fn new(
         state: &Rc<ConnectState>,
-        client: &Rc<ssl::ClientContext>,
+        client: &Rc<dyn ssl::ConnectContext>,
         params: SSLSocketParams,
         network: Network,
     ) -> Rc<SslConnectJob> {
         Rc::new_cyclic(|weak| SslConnectJob {
-            connect_job: ConnectJob::new(&client.runner, TimeDelta::ZERO),
+            connect_job: ConnectJob::new(client.runner(), TimeDelta::ZERO),
             weak_self: weak.clone(),
             state: state.clone(),
             client: client.clone(),
@@ -229,7 +229,7 @@ impl SslConnectJob {
             .borrow_mut()
             .take()
             .expect("TLS handshake without a transport");
-        let ssl_socket = self.client.create_ssl_client_socket(
+        let ssl_socket = self.client.clone().create_connect_socket(
             nested_socket,
             self.params.host_and_port.clone(),
             ssl_config,
@@ -239,7 +239,7 @@ impl SslConnectJob {
         drop(nested_connect_job);
         self.state.set(LoadState::LoadStateSSLHandshake, true);
         let job = self.weak_self.clone();
-        ssl_socket.connect(Box::new(move |rv| {
+        ssl_socket.start_connect(Box::new(move |rv| {
             if let Some(job) = job.upgrade() {
                 job.on_io_complete(rv);
             }
@@ -247,7 +247,8 @@ impl SslConnectJob {
     }
 
     pub(super) fn do_ssl_connect_complete(&self, result: i32) -> i32 {
-        let code = ssl::map_handshake_error(result);
+        // The TLS socket reports net errors already.
+        let code = result;
         // v154 retries one legacy-crypto failure with the same TLS preferences.
         if self.disable_legacy_crypto_with_fallback.get()
             && (code == ERR_CONNECTION_CLOSED

@@ -1,12 +1,11 @@
 //! naive 出站（NaiveProxy）：TLS 之上的 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退。
 //!
-//! 协议本身在 `chromium-net`（Chromium 客户端网络栈的移植）里，这里只做内核这一头：解析节点字段，给它拨到服务器的线路
-//! （按内核的节点解析、保护 socket、dialer-proxy）和 TLS（`chrome_tls`，证书校验同别的节点），再把一条隧道接到应用的连接上。
+//! 协议和 TLS 都在 `chromium-net`（Chromium 客户端网络栈与 BoringSSL 的移植）里，这里只做内核这一头：解析节点字段，给它拨到
+//! 服务器的线路（按内核的节点解析、保护 socket、dialer-proxy），再把一条隧道接到应用的连接上。
 //!
 //! HTTP/2 会话由许多条流量共用，所以拨号不挂在某条流量上：每个节点一个 `Client`，会话断了由它自己重拨。它跑在 `chromium-net`
 //! 自己的网络线程上；拨号和 DNS 回到内核的运行时去做，免得前置节点、DNS 的共享会话落在那个会随 naive 一起结束的线程里。
 use crate::{
-    chrome_tls,
     config::{diagnostic, invalid, Config, Proxy, Target},
     datagram::Codec,
     observe::Metered,
@@ -15,7 +14,7 @@ use crate::{
 use meow_chromium_net as chromium;
 use meow_chromium_net::{
     net_base::{self, *},
-    net_socket, net_ssl,
+    net_socket,
 };
 use serde_json::{Map, Value};
 use std::{
@@ -33,7 +32,6 @@ use tokio::{
     runtime::Handle,
     time::timeout,
 };
-use tokio_rustls::rustls::{self, CertificateError};
 
 /// 开隧道的时限，同其它协议的拨号加握手
 const HANDSHAKE: Duration = Duration::from_secs(10);
@@ -48,7 +46,7 @@ const UOT_V2: &str = "sp.v2.udp-over-tcp.arpa";
 pub struct Options {
     protocol: chromium::Protocol,
     sni: Option<String>,
-    pub ca: Option<String>,
+    ca: Option<String>,
     extra_headers: String,
     uot: bool,
     uot_version: i32,
@@ -114,12 +112,20 @@ impl Options {
         }))
     }
 
-    pub fn build(self, node: &Proxy) -> io::Result<Plan> {
+    /// `roots` 是整份配置额外信任的根证书
+    pub fn build(self, node: &Proxy, roots: &[String]) -> io::Result<Plan> {
         let codec = match self.uot_version {
             // mihomo 没写版本时用 v1
             0 | 1 => Codec::UotLegacy,
             2 => Codec::Uot,
             _ => return Err(diagnostic("naive 的 udp-over-tcp-version 只能是 1 或 2")),
+        };
+        // 证书指纹、跳过校验、ca（替换根证书库）依次优先，同别的节点
+        let trust = match (node.pin.as_deref(), self.ca) {
+            (Some(pin), _) => chromium::Trust::Pinned(crate::cert::parse(pin)?),
+            _ if node.insecure => chromium::Trust::Unverified,
+            (None, Some(ca)) => chromium::Trust::Roots(ca.into_bytes()),
+            (None, None) => chromium::Trust::ChromeRoots(roots.iter().map(|pem| pem.clone().into_bytes()).collect()),
         };
         let server = self.sni.unwrap_or_else(|| node.server.clone());
         let config = chromium::Config {
@@ -132,6 +138,8 @@ impl Options {
             extra_headers: self.extra_headers,
             idle_timeout: self.idle_timeout,
             tunnel_timeout: self.tunnel_timeout,
+            trust,
+            ech: node.ech_opts.as_ref().is_some_and(|ech| ech.enabled()),
         };
         config.check().map_err(invalid)?;
         Ok(Plan { config, udp: (node.udp && self.uot).then_some(codec), clients: Mutex::default() })
@@ -316,33 +324,6 @@ fn code(err: &io::Error) -> NetError {
     }
 }
 
-/// 握手失败：证书问题要报成 Chromium 的证书错误，免得它当成协议错误又重试一次
-fn handshake_error(err: io::Error) -> io::Error {
-    let tls = err.get_ref().and_then(|e| e.downcast_ref::<rustls::Error>());
-    let code = match tls {
-        Some(rustls::Error::InvalidCertificate(reason)) => match reason {
-            CertificateError::UnknownIssuer => ERR_CERT_AUTHORITY_INVALID,
-            CertificateError::Expired
-            | CertificateError::ExpiredContext { .. }
-            | CertificateError::NotValidYet
-            | CertificateError::NotValidYetContext { .. } => ERR_CERT_DATE_INVALID,
-            CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. } => {
-                ERR_CERT_COMMON_NAME_INVALID
-            }
-            CertificateError::Revoked => ERR_CERT_REVOKED,
-            _ => ERR_CERT_INVALID,
-        },
-        // chrome_tls 自己报的：协议不对，或服务端发来 alert
-        _ if err.raw_os_error().is_none()
-            && matches!(err.kind(), io::ErrorKind::InvalidData | io::ErrorKind::ConnectionAborted) =>
-        {
-            ERR_SSL_PROTOCOL_ERROR
-        }
-        _ => return err,
-    };
-    net_base::net_error_to_io_error(code)
-}
-
 /// 网络线程上的宿主：怎么连到这个节点的服务器
 struct Node<N> {
     config: Weak<Config>,
@@ -355,7 +336,7 @@ struct Node<N> {
 impl<N: Network> Node<N> {
     fn host(self) -> chromium::Host {
         let node = Rc::new(self);
-        let (resolver, dialer) = (node.clone(), node.clone());
+        let (resolver, dialer) = (node.clone(), node);
         chromium::Host {
             network: net_socket::Network {
                 resolve: Rc::new(move || {
@@ -367,7 +348,6 @@ impl<N: Network> Node<N> {
                     Box::pin(async move { node.dial().await.map_err(|err| code(&err)) })
                 }),
             },
-            tls: Some(Rc::new(Tls(node))),
         }
     }
 
@@ -413,50 +393,6 @@ impl<N: Network> Node<N> {
             NodeWire::Hop(stream) => chromium::HostConn::new(stream),
         })
     }
-
-    async fn handshake(&self, wire: chromium::HostConn, alpn: Vec<Vec<u8>>) -> io::Result<chrome_tls::Stream> {
-        let config = self.config()?;
-        let tls = config.proxies[self.index].transport.as_ref().ok_or(invalid("missing naive TLS"))?;
-        let encrypted = self.ech().await?.map(|mode| tls.encrypted(mode)).transpose()?;
-        let browser = encrypted.as_ref().unwrap_or(tls).browser.as_ref().ok_or(invalid("missing naive TLS profile"))?;
-        let result = browser.negotiate(Box::new(wire.io), alpn).await;
-        if let Err(err) = &result {
-            if err.get_ref().is_some_and(|e| e.is::<chrome_tls::EchRejected>()) {
-                if let (Some(plan), Some(retry)) = (&tls.ech, crate::ech::retry(err)) {
-                    plan.remember(&retry);
-                }
-                return Err(net_base::net_error_to_io_error(ERR_ECH_NOT_NEGOTIATED));
-            }
-        }
-        result.map_err(handshake_error)
-    }
-}
-
-struct Tls<N>(Rc<Node<N>>);
-impl<N: Network> net_ssl::HostTls for Tls<N> {
-    fn connect(
-        &self,
-        wire: chromium::HostConn,
-        _: &chromium::HostPortPair,
-        config: &net_ssl::SocketConfig,
-    ) -> net_ssl::HostTlsFuture {
-        let node = self.0.clone();
-        let alpn = config.alpn_protos.iter().map(|p| p.clone().into_bytes()).collect();
-        Box::pin(async move {
-            let (local_addr, remote_addr) = (wire.local_addr, wire.remote_addr);
-            let stream = node.handshake(wire, alpn).await?;
-            let result = stream.negotiated.clone();
-            let mut conn = chromium::HostConn::new(stream);
-            (conn.local_addr, conn.remote_addr) = (local_addr, remote_addr);
-            Ok(net_ssl::HostTlsConn {
-                conn,
-                negotiated_protocol: String::from_utf8_lossy(&result.alpn).into_owned(),
-                peer_application_settings: result.alps,
-                version: result.version,
-                cipher_suite: result.cipher_suite,
-            })
-        })
-    }
 }
 
 #[cfg(test)]
@@ -484,7 +420,6 @@ mod tests {
         assert!(plan.https() && plan.udp.is_none());
         assert_eq!(plan.config.server_name, "example.com");
         assert_eq!(p.transport.as_ref().unwrap().server_name(), "example.com");
-        assert!(p.transport.as_ref().unwrap().browser.is_some());
 
         let p = node(json!({"sni":"front.example","extra-headers":"X-A: 1\r\nX-B: 2","insecure-concurrency":2,
             "idle-timeout":60,"tunnel-timeout":120,"udp":true,"udp-over-tcp":true})).unwrap();
@@ -504,6 +439,11 @@ mod tests {
         assert!(p.transport.is_none());
         assert_eq!(p.naive.unwrap().config.server_name, "front.example");
         assert!(node(json!({"server":"2001:db8::1"})).is_ok());
+
+        let trust = |extra: Value| node(extra).unwrap().naive.unwrap().config.trust;
+        assert!(matches!(trust(json!({})), chromium::Trust::ChromeRoots(roots) if roots.is_empty()));
+        assert!(matches!(trust(json!({"skip-cert-verify":true})), chromium::Trust::Unverified));
+        assert!(matches!(trust(json!({"fingerprint":"ab".repeat(32)})), chromium::Trust::Pinned(pin) if pin == [0xab; 32]));
     }
 
     #[test]
@@ -525,8 +465,121 @@ mod tests {
         assert_eq!(describe(code(&io::ErrorKind::TimedOut.into())).kind(), io::ErrorKind::TimedOut);
         #[cfg(unix)]
         assert!(crate::socket::local_exhaustion(&describe(code(&io::Error::from_raw_os_error(libc::EMFILE)))));
-        let unknown = io::Error::other(rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer));
-        assert_eq!(net_base::map_system_error(&handshake_error(unknown)), ERR_CERT_AUTHORITY_INVALID);
+    }
+
+    struct Server {
+        port: u16,
+        ca: String,
+        leaf: String,
+        /// 每次握手成功记一次：是不是票据恢复
+        resumed: Arc<Mutex<Vec<bool>>>,
+        /// 叫一声就断开现有的连接
+        hang_up: Arc<tokio::sync::Notify>,
+    }
+
+    /// 本机 HTTP/2 代理：TLS 1.3，证书由现签的 CA 发给 naive.test；CONNECT 一律答应，然后原样回显
+    async fn server() -> Server {
+        use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
+        let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let ca = params.self_signed(&key).unwrap();
+        let issuer = rcgen::Issuer::new(params, key);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let leaf = rcgen::CertificateParams::new(vec!["naive.test".into()]).unwrap().signed_by(&key, &issuer).unwrap();
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![leaf.der().clone()], PrivatePkcs8KeyDer::from(key.serialize_der()).into())
+            .unwrap();
+        tls.alpn_protocols = vec![b"h2".to_vec()];
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let resumed = Arc::new(Mutex::new(vec![]));
+        let hang_up = Arc::new(tokio::sync::Notify::new());
+        let (log, stop) = (resumed.clone(), hang_up.clone());
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = listener.accept().await {
+                let (acceptor, log, stop) = (acceptor.clone(), log.clone(), stop.clone());
+                tokio::spawn(async move {
+                    let tls = acceptor.accept(tcp).await?;
+                    log.lock().unwrap().push(tls.get_ref().1.handshake_kind() == Some(rustls::HandshakeKind::Resumed));
+                    let mut session = h2::server::handshake(tls).await.map_err(io::Error::other)?;
+                    while let Some(Ok((request, mut respond))) = tokio::select! {
+                        next = session.accept() => next,
+                        _ = stop.notified() => None,
+                    } {
+                        let connect = request.method() == "CONNECT";
+                        let Ok(mut send) = respond.send_response(Default::default(), !connect) else { continue };
+                        let mut body = request.into_body();
+                        tokio::spawn(async move {
+                            while let Some(Ok(data)) = body.data().await {
+                                let _ = body.flow_control().release_capacity(data.len());
+                                let _ = send.send_data(data, false);
+                            }
+                            let _ = send.send_data(Default::default(), true);
+                        });
+                    }
+                    io::Result::Ok(())
+                });
+            }
+        });
+        let pin: String = ring::digest::digest(&ring::digest::SHA256, leaf.der()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Server { port, ca: ca.pem(), leaf: pin, resumed, hang_up }
+    }
+
+    /// 经一个节点开隧道，发一段数据等它回来
+    async fn echo(config: &Arc<Config>) -> io::Result<()> {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let plan = config.proxies[0].naive.as_ref().unwrap();
+        let client = plan.client(config, 0, Target::Direct, &SystemNet)?;
+        let mut tunnel = timeout(HANDSHAKE, client.dial("target.invalid", 443)).await?.map_err(describe)?;
+        let data: Vec<u8> = (0..50_000u32).map(|i| (i * 7) as u8).collect();
+        tunnel.write_all(&data).await?;
+        let mut got = vec![0; data.len()];
+        timeout(HANDSHAKE, tunnel.read_exact(&mut got)).await??;
+        assert!(got == data);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tunnels_over_the_ported_tls() {
+        let server = server().await;
+        let config = |extra: Value, roots: &[&str]| {
+            let mut node = json!({"name":"n","type":"naive","server":"127.0.0.1","port":server.port,"username":"u",
+                "password":"p","sni":"naive.test"});
+            node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            let doc = json!({"proxies":[node],"rules":["MATCH,n"],"tls":{"custom-certificates":roots}});
+            Arc::new(Config::parse(doc.to_string().as_bytes()).unwrap())
+        };
+        // 证书：替换根证书库、整份配置的附加根证书、固定指纹、跳过校验都能连
+        let trusted = config(json!({"ca":server.ca}), &[]);
+        echo(&trusted).await.unwrap();
+        echo(&config(json!({}), &[&server.ca])).await.unwrap();
+        echo(&config(json!({"fingerprint":server.leaf}), &[])).await.unwrap();
+        echo(&config(json!({"skip-cert-verify":true,"sni":"other.test"}), &[])).await.unwrap();
+        assert_eq!(*server.resumed.lock().unwrap(), [false; 4]);
+        // 服务端断开后重连：用票据恢复，不再是完整握手（同 Chromium，已知支持 HTTP/2 时可能多开一条备用连接）
+        server.hang_up.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        echo(&trusted).await.unwrap();
+        let after = server.resumed.lock().unwrap().len();
+        assert!(after > 4 && server.resumed.lock().unwrap()[4..].iter().all(|resumed| *resumed));
+        // 换网络后重新建会话，不复用旧连接
+        network_changed(&trusted);
+        echo(&trusted).await.unwrap();
+        assert!(server.resumed.lock().unwrap().len() > after);
+        // 不受信任的签发者、名字不符、指纹不符都拒绝，且说得出是证书的问题
+        for (extra, roots) in [
+            (json!({}), vec![]),
+            (json!({"ca":server.ca,"sni":"other.test"}), vec![]),
+            (json!({"fingerprint":"00".repeat(32)}), vec![server.ca.as_str()]),
+        ] {
+            let err = echo(&config(extra.clone(), &roots)).await.unwrap_err();
+            assert!(err.to_string().contains("证书不可信"), "{extra}: {err}");
+        }
     }
 
     /// 手工互通用：按 MEOW_NAIVE_PROFILE（JSON 配置）的第一个节点，把 MEOW_NAIVE_MAP（「本地端口=目标主机:端口」，逗号分隔）
