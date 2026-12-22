@@ -663,6 +663,18 @@ pub(crate) fn forward<'a, N: Network>(
         if let Some(node) = proxy.filter(|p| p.mieru_udp()) {
             return crate::mieru::packet::relay(client, node, config, network, flow, command).await;
         }
+        if let Some(plan) = proxy.and_then(|p| p.naive.as_ref()) {
+            let Target::Proxy(index) = target else { unreachable!() };
+            let parent = match config.proxies[index].dialer.as_ref() {
+                Some(name) => client.probe.as_ref().and_then(|p| p.parent(index)).or_else(|| config.dialer(name, index))
+                    .ok_or(invalid("unavailable dialer-proxy"))?,
+                None => Target::Direct,
+            };
+            if let (Target::Proxy(i), Some(trace)) = (parent, client.trace()) {
+                trace.record(path.len() - 1, &config.proxies[i].name);
+            }
+            return plan.relay(client, config, index, parent, flow.dst, command, network).await;
+        }
         if let Some(p) = proxy.filter(|p| p.kind == Kind::Hysteria2) {
             return p
                 .quic
@@ -857,6 +869,35 @@ pub(crate) async fn overlay(cfg:&std::sync::Arc<Config>,index:usize,dst:SocketAd
     #[cfg(any(target_os="linux",windows))]
     if crate::desktop::active(){return crate::desktop::overlay(&cfg.proxies[index].name,dst).await;}
     crate::mesh_socket::tcp(cfg,index,dst.into()).await
+}
+
+/// 一条到节点服务器的原始线路（还没有 TLS）。naive 的会话由多条流量共用、按需拨号，线路不能挂在某一条流量上
+pub(crate) enum NodeWire {
+    Tcp(tokio::net::TcpStream),
+    Hop(BoxStream),
+}
+pub(crate) async fn node_wire(
+    config: &std::sync::Arc<Config>,
+    network: &impl Network,
+    index: usize,
+    parent: Target,
+) -> io::Result<NodeWire> {
+    let node = &config.proxies[index];
+    match parent {
+        Target::Reject | Target::Drop => Err(invalid("dialer-proxy rejected")),
+        Target::Direct | Target::Pass => {
+            let tcp = dial_host(config, network, &node.server, node.dial_port()?).await?;
+            tcp.set_nodelay(true)?;
+            Ok(NodeWire::Tcp(tcp))
+        }
+        Target::Proxy(i) => {
+            let remote_dns = config.proxies[i].kind.resolves_chain_exit();
+            let (dst, host) = chain_exit(config, node, remote_dns, network).await?;
+            let src = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
+            let mut hop = WireSource::Hop { trace: None, target: parent, flow: Flow { src, dst }, host, path: vec![index] };
+            hop.hop(config, network).await?.map(NodeWire::Hop).ok_or(invalid("unavailable dialer-proxy"))
+        }
+    }
 }
 
 enum WireSource {

@@ -51,6 +51,7 @@ mod mesh_dns;
 mod mesh_inbound;
 mod mesh_socket;
 mod mieru;
+mod naive;
 mod miu;
 mod mrs;
 mod nat;

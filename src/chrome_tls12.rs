@@ -69,11 +69,13 @@ pub(super) async fn handshake(
             return Err(bad("bad renegotiation_info"));
         }
     }
+    let mut negotiated = Negotiated { version: 0x0303, cipher_suite: suite_id, ..Default::default() };
     if let Some(body) = find(&extensions, hello::ALPN) {
         let selected = Reader(Reader(body).u16_prefixed()?).u8_prefixed()?.to_vec();
         if !offered_alpn.contains(&selected) {
             return Err(bad("server selected an ALPN protocol we did not offer"));
         }
+        negotiated.alpn = selected;
     }
     let ticket = find(&extensions, 0x0023).is_some();
 
@@ -234,7 +236,7 @@ pub(super) async fn handshake(
                 if message[0] != 20 || message[4..] != expected[..] || !plain.is_empty() {
                     return Err(bad("bad server Finished"));
                 }
-                return Ok(Stream::new(io, recv, send, switch));
+                return Ok(Stream::new(io, recv, send, switch, negotiated));
             }
             _ => return Err(bad("unexpected record during TLS 1.2 handshake")),
         }

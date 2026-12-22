@@ -1,0 +1,60 @@
+[package]
+name = "meow-chromium-net"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "BSD-3-Clause"
+description = "Chromium 客户端网络栈（NaiveProxy v154.0.8037.49-5）的 Rust 移植，基线 MetaCubeX/naiveproxy-go e610e492。见 PORTING.md"
+
+[dependencies]
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
+getrandom = "0.3"
+# 预热请求的响应体解码（Chromium 的 net/filter）。解码器本身不翻译，用现成的
+flate2 = "1"
+brotli-decompressor = "5"
+ruzstd = "0.9.1"
+
+[target.'cfg(unix)'.dependencies]
+# errno 到网络错误码的对应表（net_errors_posix）
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util", "net", "rt-multi-thread"] }
+# 参考测试按上游的做法比对操作序列输出的 SHA-256
+sha2 = "0.10"
+
+[features]
+# 移植期间按模块分开编译用的开关（各模块并行翻译时互不拖累），全部完成后收掉。
+default = ["p_all"]
+p_all = [
+    "p_base_util", "p_base_task", "p_url", "p_quiche_common", "p_h2_decoder", "p_hpack", "p_h2",
+    "p_net_base", "p_net_io", "p_net_ssl", "p_net_spdy", "p_net_http_util", "p_net_filter",
+    "p_net_serverprops", "p_net_socket", "p_net_http_core", "p_net_http2", "p_net", "p_embedder", "p_naive",
+]
+p_base_util = []
+p_base_task = []
+p_url = ["p_base_util"]
+p_quiche_common = []
+p_h2_decoder = []
+p_hpack = []
+p_h2 = ["p_h2_decoder", "p_hpack"]
+p_net_base = ["p_base_util", "p_url"]
+p_net_io = ["p_base_task", "p_net_base"]
+p_net_ssl = ["p_net_io"]
+p_net_spdy = ["p_h2", "p_net_base", "p_net_io"]
+p_net_http_util = ["p_net_base", "p_net_io", "p_quiche_common"]
+p_net_filter = ["p_net_base", "p_net_io"]
+p_net_serverprops = ["p_net_io"]
+p_net_socket = ["p_net_ssl", "p_net_spdy"]
+# net/http 里不依赖连接池与 HTTP/2 会话的部分（头、认证、HTTP/1 流解析）
+p_net_http_core = ["p_net_io", "p_net_http_util", "p_h2", "p_quiche_common"]
+p_net_http2 = ["p_net_spdy", "p_net_ssl", "p_net_serverprops", "p_quiche_common"]
+# net/http 的其余部分（会话、代理连接任务、代理套接字）
+p_net = ["p_net_socket", "p_net_http2", "p_net_http_core", "p_net_filter"]
+p_embedder = ["p_net_http_core"]
+p_naive_padding = ["p_net_io", "p_hpack"]
+p_naive = ["p_net", "p_embedder", "p_naive_padding"]
+
+[lints.rust]
+# 逐文件对照翻译：保留上游的名字与结构，有些项在第一期没有调用方
+dead_code = "allow"

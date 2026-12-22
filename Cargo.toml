@@ -18,6 +18,8 @@ flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 h2 = "0.4"
 meow-ts-control = {path="tailscale-control"}
+# naive 出站用的 Chromium 客户端网络栈（BSD-3，见 chromium-net/PORTING.md）
+meow-chromium-net = {path="chromium-net"}
 serde_json = {version="1",features=["preserve_order"]}
 chrono = {version="0.4",default-features=false,features=["clock"]}
 time = {version="0.3",features=["parsing","formatting"]}

@@ -2428,6 +2428,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "meow-chromium-net"
+version = "0.1.0"
+dependencies = [
+ "brotli-decompressor",
+ "flate2",
+ "getrandom 0.3.4",
+ "libc",
+ "ruzstd",
+ "tokio",
+]
+
+[[package]]
 name = "meow-ts-control"
 version = "0.1.0"
 dependencies = [
@@ -2480,6 +2492,7 @@ dependencies = [
  "libc",
  "maxminddb",
  "md-5",
+ "meow-chromium-net",
  "meow-ts-control",
  "ml-kem",
  "netstack-smoltcp",

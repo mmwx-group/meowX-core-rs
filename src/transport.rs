@@ -37,7 +37,13 @@ impl Tls {
         pin: Option<[u8; 32]>,
         insecure: bool,
     ) -> io::Result<Self> {
-        Self::with_provider(name, extra_roots, alpn, pin, insecure, Self::default_provider())
+        let base = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        Self::with_provider(name, base, extra_roots, alpn, pin, insecure, Self::default_provider())
+    }
+    /// 只信任 `ca` 这一份 PEM，不再信任公共根证书（mihomo 的 naive `ca` 字段是替换，不是追加）
+    pub fn with_ca(name: String, ca: String, pin: Option<[u8; 32]>, insecure: bool) -> io::Result<Self> {
+        let base = rustls::RootCertStore::empty();
+        Self::with_provider(name, base, &[ca], &[], pin, insecure, Self::default_provider())
     }
 
     fn default_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -53,14 +59,13 @@ impl Tls {
 
     fn with_provider(
         name: String,
+        mut roots: rustls::RootCertStore,
         extra_roots: &[String],
         alpn: &[String],
         pin: Option<[u8; 32]>,
         insecure: bool,
         provider: Arc<rustls::crypto::CryptoProvider>,
     ) -> io::Result<Self> {
-        let mut roots =
-            rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for pem in extra_roots {
             let mut count = 0;
             for cert in rustls::pki_types::CertificateDer::pem_slice_iter(pem.as_bytes()) {

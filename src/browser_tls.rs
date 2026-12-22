@@ -44,4 +44,10 @@ impl Browser {
     pub async fn connect(&self, raw: BoxStream, switch: Option<Arc<Switch>>) -> io::Result<BoxStream> {
         Ok(Box::new(chrome_tls::connect(&self.config, raw, switch).await?))
     }
+    /// 同 connect，但按调用方给的 ALPN 声明，并保留类型，好取协商结果（naive 要看 ALPN 与 ALPS）
+    pub async fn negotiate(&self, raw: BoxStream, alpn: Vec<Vec<u8>>) -> io::Result<chrome_tls::Stream> {
+        let mut config = self.config.clone();
+        config.alpn = alpn;
+        chrome_tls::connect(&config, raw, None).await
+    }
 }
