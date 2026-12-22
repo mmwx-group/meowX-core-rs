@@ -58,6 +58,7 @@ jobs:
       - name: 单元测试
         run: cargo test --locked -p meowx-core -p netstack-smoltcp
       - name: 非测试代码不得跨 await 持有同步锁（数据面是多线程运行时）
+        if: ${{ !cancelled() }}
         run: cargo clippy --locked -- -D clippy::await_holding_lock
       # 容器里建的文件属于 root，不还给主机上的 runner 用户，下一次 checkout 清不掉
       - &give-back
