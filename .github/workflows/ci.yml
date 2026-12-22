@@ -8,44 +8,84 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# 这里用 GitHub 托管机。写法迁就我们自己那台小打包机（开发时用它）：
+# - 编译都在容器里，工具链与 target 也放容器里，跑完随容器删掉；不往主机装东西，也不用 rust-cache（它会在主机上堆缓存）
+# - 任务用 needs 串成一个接一个，免得几个编译同时跑把内存占满；前一个失败，后面的照样跑
+env:
+  DEBIAN_FRONTEND: noninteractive
+  CARGO_BUILD_JOBS: '4'
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
-  test:
-    # 与本地开发机一致；Linux 下还会编进桌面端代码，那条路径由界面仓库的桌面构建覆盖
-    runs-on: macos-latest
+  deny:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
+      - uses: actions/checkout@v4
+      - uses: EmbarkStudios/cargo-deny-action@v2
+
+  test:
+    needs: deny
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 60
+    env: &container-env
+      HOME: /root
+      CARGO_HOME: /opt/cargo
+      RUSTUP_HOME: /opt/rustup
+      CARGO_TARGET_DIR: /opt/target
+    steps:
+      - &install-deps
+        name: 安装编译依赖
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl unzip build-essential clang libclang-dev cmake pkg-config
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
       # 地理库相关的测试要用应用随包的同一来源（MetaCubeX/meta-rules-dat）；作为子模块时直接用界面仓库的 assets/data
       - name: 下载测试用的地理库
         run: |
-          mkdir -p "$RUNNER_TEMP/geodata"
+          mkdir -p /opt/geodata
           base=https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest
-          curl -fsSL "$base/geosite.dat" -o "$RUNNER_TEMP/geodata/GeoSite.dat"
-          curl -fsSL "$base/geoip.metadb" -o "$RUNNER_TEMP/geodata/geoip.metadb"
-          curl -fsSL "$base/GeoLite2-ASN.mmdb" -o "$RUNNER_TEMP/geodata/ASN.mmdb"
-          echo "MEOWX_GEODATA_DIR=$RUNNER_TEMP/geodata" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 "$base/geosite.dat" -o /opt/geodata/GeoSite.dat
+          curl -fsSL --retry 3 "$base/geoip.metadb" -o /opt/geodata/geoip.metadb
+          curl -fsSL --retry 3 "$base/GeoLite2-ASN.mmdb" -o /opt/geodata/ASN.mmdb
+          echo "MEOWX_GEODATA_DIR=/opt/geodata" >> "$GITHUB_ENV"
       - name: 单元测试
         run: cargo test --locked -p meowx-core -p netstack-smoltcp
       - name: 非测试代码不得跨 await 持有同步锁（数据面是多线程运行时）
         run: cargo clippy --locked -- -D clippy::await_holding_lock
+      # 容器里建的文件属于 root，不还给主机上的 runner 用户，下一次 checkout 清不掉
+      - &give-back
+        name: 归还工作区
+        if: always()
+        run: chown -R "$(stat -c '%u:%g' "$GITHUB_WORKSPACE/..")" "$GITHUB_WORKSPACE" "$RUNNER_TEMP" || true
 
   android:
+    needs: test
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 60
+    env: *container-env
     steps:
+      - *install-deps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
-      - uses: Swatinem/rust-cache@v2
-      # 和界面仓库的打包用同一版 NDK。不能用构建机自带的最新版：NDK 30 的头文件拒绝不带 API 级别的目标三元组，
+      # 和界面仓库的打包用同一版 NDK（28.2.13676358，即 r28c）。不能用更新的：NDK 30 的头文件拒绝不带 API 级别的目标三元组，
       # boring-sys 用 bindgen 生成绑定时按 aarch64-linux-android 解析头文件，直接报错
       - name: Setup NDK
         run: |
-          yes | "${ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager" --install "ndk;28.2.13676358" >/dev/null
-          echo "ANDROID_NDK_PINNED=${ANDROID_SDK_ROOT}/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          curl -fsSL --retry 3 https://dl.google.com/android/repository/android-ndk-r28c-linux.zip -o /opt/ndk.zip
+          echo "a7b54a5de87fecd125a17d54f73c446199e72a64  /opt/ndk.zip" | sha1sum -c
+          unzip -q /opt/ndk.zip -d /opt && rm /opt/ndk.zip
+          echo "ANDROID_NDK_PINNED=/opt/android-ndk-r28c" >> "$GITHUB_ENV"
       - name: Android 目标编译检查
         run: |
           nd=$(ls -d "$ANDROID_NDK_PINNED"/toolchains/llvm/prebuilt/* | head -1)
@@ -56,21 +96,19 @@ jobs:
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android28"
           export ANDROID_NDK_HOME="$ANDROID_NDK_PINNED"
           cargo check --locked --target aarch64-linux-android
-
-  deny:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - *give-back
 
   fuzz-smoke:
+    needs: android
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
+    container: ubuntu:24.04
+    timeout-minutes: 60
+    env: *container-env
     steps:
+      - *install-deps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: fuzz
       - run: cargo install cargo-fuzz --locked
       - name: 每个目标跑 60 秒
         working-directory: fuzz
@@ -78,3 +116,4 @@ jobs:
           for target in rule_line share_links config; do
             cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
           done
+      - *give-back
