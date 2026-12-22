@@ -99,10 +99,12 @@ mod tests {
             "127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "fd00::/8", "fe80::/10"]}});
         let plan = Plan::read(&raw).unwrap();
         assert!(plan.routes.len() <= 64, "{} routes", plan.routes.len());
-        for system in ["ff00::/8", "224.0.0.0/4", "255.255.255.255/32"] {
+        for system in ["ff00::/8", "224.0.0.0/4"] {
             let system: IpNet = system.parse().unwrap();
             assert!(!plan.routes.iter().any(|r| r.contains(&system) || system.contains(r)), "{system} in {:?}", plan.routes);
         }
+        // 受限广播落在 240.0.0.0/4 里，单独挖掉要多拆二十几条；系统自带的 /32 更具体，只要不加同前缀的就不冲突
+        assert!(!plan.routes.contains(&"255.255.255.255/32".parse().unwrap()), "{:?}", plan.routes);
         for routed in ["8.8.8.8", "2001:4860::8888", "1.1.1.1"] {
             let ip: IpAddr = routed.parse().unwrap();
             assert!(plan.routes.iter().any(|r| r.contains(&ip)), "{ip} not routed");

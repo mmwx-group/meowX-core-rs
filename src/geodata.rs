@@ -138,7 +138,7 @@ impl Resource {
         } else {
             let db = maxminddb::Reader::open_readfile(file.path())
                 .map_err(|_| invalid("无效的 MaxMind 数据库"))?;
-            let kind = db.metadata.database_type.to_ascii_lowercase();
+            let kind = db.metadata().database_type.to_ascii_lowercase();
             let valid = if self == Self::Asn {
                 kind.contains("asn")
             } else {
@@ -180,7 +180,12 @@ pub fn ip_db() -> io::Result<Arc<maxminddb::Reader<Vec<u8>>>> {
 }
 pub fn country(db: &maxminddb::Reader<Vec<u8>>, ip: IpAddr, match_code: Option<&str>) -> String {
     use serde_json::Value;
-    let v = db.lookup::<Value>(ip).unwrap_or(Value::Null);
+    let v = db
+        .lookup(ip)
+        .and_then(|found| found.decode::<Value>())
+        .ok()
+        .flatten()
+        .unwrap_or(Value::Null);
     let code = v
         .as_str()
         .or_else(|| v["country"]["iso_code"].as_str())
@@ -278,8 +283,10 @@ pub fn asn(ip: IpAddr) -> Option<u32> {
         }
         c.asn.clone()?
     };
-    db.lookup::<maxminddb::geoip2::Asn>(ip)
+    db.lookup(ip)
         .ok()?
+        .decode::<maxminddb::geoip2::Asn>()
+        .ok()??
         .autonomous_system_number
 }
 
@@ -339,8 +346,10 @@ mod tests {
 
         let asn = maxminddb::Reader::open_readfile(bundled("ASN.mmdb")).unwrap();
         let lookup = |ip: &str| {
-            asn.lookup::<maxminddb::geoip2::Asn>(ip.parse().unwrap())
-                .ok()
+            asn.lookup(ip.parse().unwrap())
+                .unwrap()
+                .decode::<maxminddb::geoip2::Asn>()
+                .unwrap()
                 .and_then(|a| a.autonomous_system_number)
         };
         assert_eq!(lookup("8.8.8.8"), Some(15169));

@@ -1173,6 +1173,7 @@ mod packet_chain_tests {
 
     #[tokio::test]
     async fn two_socks_nodes_carry_both_control_and_udp_reply() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let (front, front_count) = peer(false).await;
         let (exit, exit_count) = peer(true).await;
         let config = serde_json::json!({"proxies":[{"type":"socks5","name":"a","server":"127.0.0.1","port":front.port(),"udp":true},

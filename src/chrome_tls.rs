@@ -224,36 +224,31 @@ impl Direction {
         aad[8..].copy_from_slice(&[kind, 3, 3, (len >> 8) as u8, len as u8]);
         aad
     }
-    /// 加密成一条完整的记录（含 5B 头）追加到 `out`
+    /// 加密成一条完整的记录（含 5B 头）追加到 `out`：明文只拷这一次，在 `out` 里原地加密。
+    /// 出错时 `out` 里留着明文，调用方必须整个丢掉
     fn seal(&mut self, kind: u8, plaintext: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
-        let tag = self.key.algorithm().tag_len();
         let (seq, nonce) = self.next()?;
-        let (header, mut body, aad): ([u8; 5], Vec<u8>, Vec<u8>) = match self.format {
-            Format::Tls13 { .. } => {
-                let len = plaintext.len() + 1 + tag;
-                let header = [APPLICATION_DATA, 3, 3, (len >> 8) as u8, len as u8];
-                let mut body = plaintext.to_vec();
-                body.push(kind);
-                (header, body, header.to_vec())
-            }
-            Format::Tls12Gcm | Format::Tls12Chacha => {
-                let explicit = if matches!(self.format, Format::Tls12Gcm) { 8 } else { 0 };
-                let len = explicit + plaintext.len() + tag;
-                (
-                    [kind, 3, 3, (len >> 8) as u8, len as u8],
-                    plaintext.to_vec(),
-                    Self::tls12_aad(seq, kind, plaintext.len()).to_vec(),
-                )
-            }
+        // 1.3 把类型放进密文末尾；1.2 的 GCM 在密文前带 8 字节显式 nonce
+        let (outer, explicit, inner): (u8, &[u8], &[u8]) = match self.format {
+            Format::Tls13 { .. } => (APPLICATION_DATA, &[], &[kind]),
+            Format::Tls12Gcm => (kind, &seq.to_be_bytes(), &[]),
+            Format::Tls12Chacha => (kind, &[], &[]),
         };
-        self.key
-            .seal_in_place_append_tag(nonce, aead::Aad::from(aad), &mut body)
-            .map_err(|_| bad("encrypt failed"))?;
+        let len = explicit.len() + plaintext.len() + inner.len() + self.key.algorithm().tag_len();
+        let header = [outer, 3, 3, (len >> 8) as u8, len as u8];
+        out.reserve(header.len() + len);
         out.extend_from_slice(&header);
-        if matches!(self.format, Format::Tls12Gcm) {
-            out.extend_from_slice(&seq.to_be_bytes());
-        }
-        out.extend_from_slice(&body);
+        out.extend_from_slice(explicit);
+        let start = out.len();
+        out.extend_from_slice(plaintext);
+        out.extend_from_slice(inner);
+        let aad12 = Self::tls12_aad(seq, kind, plaintext.len());
+        let aad = aead::Aad::from(if self.is_tls12() { &aad12[..] } else { &header[..] });
+        let tag = self
+            .key
+            .seal_in_place_separate_tag(nonce, aad, &mut out[start..])
+            .map_err(|_| bad("encrypt failed"))?;
+        out.extend_from_slice(tag.as_ref());
         Ok(())
     }
     /// 解一条记录的内容，返回（类型, 明文）：1.3 是内层类型，1.2 是记录头上的类型
@@ -1184,6 +1179,44 @@ mod tests {
         let (a, b) = tokio::join!(server, client);
         a?;
         b
+    }
+
+    /// RFC 8448 §3 的客户端应用数据记录：逐字节对上，且追加在 `out` 已有内容之后
+    #[test]
+    fn seal_matches_the_rfc8448_record_and_appends() {
+        let hex = |s: &str| -> Vec<u8> { (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect() };
+        let secret = hex("9e40646ce79a7f9dc05af8889bce6552875afa0b06df0087f792ebb7c17504a5");
+        let plaintext: Vec<u8> = (0..50).collect();
+        let mut out = b"kept".to_vec();
+        Direction::new(suite(0x1301).unwrap(), secret).seal(APPLICATION_DATA, &plaintext, &mut out).unwrap();
+        let record = "1703030043a23f7054b62c94d0affafe8228ba55cbefacea42f914aa66bcab3f2b9819a8a5b46b395bd54a9a20441e2b62974e1f5a6292a2977014bd1e3deae63aeebb21694915e4";
+        assert_eq!(out, [b"kept".to_vec(), hex(record)].concat());
+    }
+
+    /// 每种记录格式连着加密几条（空的、最大的）到同一个缓冲，长度字段对得上，对端按序解得开
+    #[test]
+    fn sealed_records_open_in_order_for_every_format() {
+        let tls13 = |id| Direction::new(suite(id).unwrap(), vec![7; suite(id).unwrap().hash_len()]);
+        let formats: [fn() -> Direction; 2] = [
+            || Direction::tls12(&aead::AES_128_GCM, &[1; 16], &[2; 4]),
+            || Direction::tls12(&aead::CHACHA20_POLY1305, &[1; 32], &[2; 12]),
+        ];
+        let pairs = [0x1301, 0x1302, 0x1303].map(|id| (tls13(id), tls13(id)));
+        for (mut send, mut recv) in pairs.into_iter().chain(formats.map(|f| (f(), f()))) {
+            let records = [(APPLICATION_DATA, vec![9; MAX_PLAINTEXT]), (ALERT, vec![1, 0]), (APPLICATION_DATA, vec![])];
+            let mut out = vec![];
+            for (kind, data) in &records {
+                send.seal(*kind, data, &mut out).unwrap();
+            }
+            let mut rest = &out[..];
+            for (kind, data) in records {
+                let header: [u8; 5] = rest[..5].try_into().unwrap();
+                let (body, next) = rest[5..].split_at(u16::from_be_bytes([header[3], header[4]]) as usize);
+                assert_eq!(recv.open(header, body.to_vec()).unwrap(), (kind, data));
+                rest = next;
+            }
+            assert!(rest.is_empty());
+        }
     }
 
     #[tokio::test]
