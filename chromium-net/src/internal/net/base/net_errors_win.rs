@@ -1,0 +1,57 @@
+// Copyright The Chromium Authors
+// Use of this source code is governed by a BSD-style license in LICENSE.
+// Rust translation of net/base/net_errors_win.cc in NaiveProxy v154.0.8037.49-5 (via naiveproxy-go e610e492).
+
+use super::*;
+
+pub(super) fn map_system_error_win(os_error: i32) -> NetError {
+    match os_error {
+        10035 | 997 => ERR_IO_PENDING,      // WSAEWOULDBLOCK, WSA_IO_PENDING
+        10013 => ERR_ACCESS_DENIED,         // WSAEACCES
+        10050 => ERR_INTERNET_DISCONNECTED, // WSAENETDOWN
+        10060 => ERR_TIMED_OUT,             // WSAETIMEDOUT
+        10054 | 10052 => ERR_CONNECTION_RESET, // WSAECONNRESET, WSAENETRESET
+        10053 => ERR_CONNECTION_ABORTED,    // WSAECONNABORTED
+        10061 => ERR_CONNECTION_REFUSED,    // WSAECONNREFUSED
+        996 | 10101 => ERR_CONNECTION_CLOSED, // WSA_IO_INCOMPLETE, WSAEDISCON
+        10056 => ERR_SOCKET_IS_CONNECTED,   // WSAEISCONN
+        10065 | 10051 => ERR_ADDRESS_UNREACHABLE, // WSAEHOSTUNREACH, WSAENETUNREACH
+        10049 => ERR_ADDRESS_INVALID,       // WSAEADDRNOTAVAIL
+        10040 => ERR_MSG_TOO_BIG,           // WSAEMSGSIZE
+        10057 => ERR_SOCKET_NOT_CONNECTED,  // WSAENOTCONN
+        10047 => ERR_ADDRESS_UNREACHABLE,   // WSAEAFNOSUPPORT
+        10022 => ERR_INVALID_ARGUMENT,      // WSAEINVAL
+        10048 => ERR_ADDRESS_IN_USE,        // WSAEADDRINUSE
+        10055 => ERR_NO_BUFFER_SPACE,       // WSAENOBUFS
+        2 => ERR_FILE_NOT_FOUND,            // ERROR_FILE_NOT_FOUND
+        3 => ERR_FILE_NOT_FOUND,            // ERROR_PATH_NOT_FOUND
+        4 => ERR_INSUFFICIENT_RESOURCES,    // ERROR_TOO_MANY_OPEN_FILES
+        5 => ERR_ACCESS_DENIED,             // ERROR_ACCESS_DENIED
+        6 => ERR_INVALID_HANDLE,            // ERROR_INVALID_HANDLE
+        8 => ERR_OUT_OF_MEMORY,             // ERROR_NOT_ENOUGH_MEMORY
+        14 => ERR_OUT_OF_MEMORY,            // ERROR_OUTOFMEMORY
+        19 => ERR_ACCESS_DENIED,            // ERROR_WRITE_PROTECT
+        32 => ERR_ACCESS_DENIED,            // ERROR_SHARING_VIOLATION
+        33 => ERR_ACCESS_DENIED,            // ERROR_LOCK_VIOLATION
+        38 => ERR_FAILED,                   // ERROR_HANDLE_EOF
+        39 => ERR_FILE_NO_SPACE,            // ERROR_HANDLE_DISK_FULL
+        80 => ERR_FILE_EXISTS,              // ERROR_FILE_EXISTS
+        87 => ERR_INVALID_ARGUMENT,         // ERROR_INVALID_PARAMETER
+        111 => ERR_FILE_PATH_TOO_LONG,      // ERROR_BUFFER_OVERFLOW
+        112 => ERR_FILE_NO_SPACE,           // ERROR_DISK_FULL
+        120 => ERR_NOT_IMPLEMENTED,         // ERROR_CALL_NOT_IMPLEMENTED
+        123 => ERR_INVALID_ARGUMENT,        // ERROR_INVALID_NAME
+        145 => ERR_FAILED,                  // ERROR_DIR_NOT_EMPTY
+        170 => ERR_ACCESS_DENIED,           // ERROR_BUSY
+        183 => ERR_FILE_EXISTS,             // ERROR_ALREADY_EXISTS
+        206 => ERR_FILE_PATH_TOO_LONG,      // ERROR_FILENAME_EXCED_RANGE
+        223 => ERR_FILE_NO_SPACE,           // ERROR_FILE_TOO_LARGE
+        225 => ERR_FILE_VIRUS_INFECTED,     // ERROR_VIRUS_INFECTED
+        1117 => ERR_ACCESS_DENIED,          // ERROR_IO_DEVICE
+        1131 => ERR_ACCESS_DENIED,          // ERROR_POSSIBLE_DEADLOCK
+        1200 => ERR_INVALID_ARGUMENT,       // ERROR_BAD_DEVICE
+        109 => ERR_CONNECTION_RESET,        // ERROR_BROKEN_PIPE
+        0 => OK,                            // ERROR_SUCCESS
+        _ => ERR_FAILED,
+    }
+}
