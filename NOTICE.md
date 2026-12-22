@@ -6,7 +6,7 @@ Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The
 
 内核随附 netstack-smoltcp 0.2.5（上游提交 `0dd8eac3`），本地修改限制 TUN 的 TCP 套接字和收包队列。原始许可证保存在 `vendor/netstack-smoltcp/LICENSE-MIT` 和 `LICENSE-APACHE`。
 
-naive 出站使用 `chromium-net/`，它是 Chromium 客户端网络栈的 Rust 移植，按 BSD-3-Clause 发布。来源是 MetaCubeX/naiveproxy-go（提交 `e610e492`）与 klzgrad/naiveproxy v154.0.8037.49-5。版权归 The Chromium Authors 与 klzgrad，许可证正文见 `chromium-net/LICENSE`，其中引用的 Quiche、Abseil、ICU、modp_b64、url_parse 与 Go 的许可证见 `chromium-net/licenses/`。
+naive 出站使用 `chromium-net/`，它是 Chromium 客户端网络栈的 Rust 移植，按 BSD-3-Clause 发布。来源是 MetaCubeX/naiveproxy-go（提交 `e610e492`）与 klzgrad/naiveproxy v154.0.8037.49-5。版权归 The Chromium Authors 与 klzgrad，许可证正文见 `chromium-net/LICENSE`，其中引用的 Quiche、Abseil、ICU、modp_b64、url_parse 与 Go 的许可证见 `chromium-net/licenses/`。它的 TLS 与密码学部分移植自 BoringSSL，按 Apache-2.0 发布，许可证正文见 `chromium-net/licenses/boringssl.txt`。
 
 ## 内核随附的第三方许可正文
 

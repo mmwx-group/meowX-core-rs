@@ -25,7 +25,7 @@ pub trait ClientSocketFactory {
     fn connect_ssl(
         &self,
         state: &Rc<socket::ConnectState>,
-        client: &Rc<ssl::ClientContext>,
+        client: &Rc<dyn ssl::ConnectContext>,
         params: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>>;
@@ -44,7 +44,7 @@ impl ClientSocketFactory for socket::Network {
     fn connect_ssl(
         &self,
         state: &Rc<socket::ConnectState>,
-        client: &Rc<ssl::ClientContext>,
+        client: &Rc<dyn ssl::ConnectContext>,
         params: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {

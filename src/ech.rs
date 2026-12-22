@@ -40,6 +40,9 @@ pub(crate) fn decode(bytes: &[u8]) -> io::Result<Selected> {
     Ok(Selected{mode:EchConfig::new(EchConfigListBytes::from(bytes), hpke::SUITES).map_err(io::Error::other)?,bytes:bytes.to_vec()})
 }
 impl Options {
+    pub fn enabled(&self) -> bool {
+        self.enable
+    }
     pub fn plan(self, sni: &str) -> io::Result<Option<Arc<Plan>>> {
         if !self.enable {
             return Ok(None);

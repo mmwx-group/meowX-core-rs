@@ -12,23 +12,17 @@
 Go 基线是把 C++ 逐文件翻成 Go，本 crate 再把 Go 逐文件翻成 Rust：`internal/a/b/foo_bar.go` ↔ `src/internal/a/b/foo_bar.rs`，
 测试 `foo_test.go` ↔ `foo_test.rs`。读代码时三边可以对着看。
 
-## 第一期范围
+## 范围
 
-走 HTTPS 的 naive：TLS 之上 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退，以及明文 `http`。
-
-- 做：`internal/base`、`internal/url`、`internal/quiche/common`、`internal/quiche/http2`（帧、HPACK）、
-  `internal/net/{base,spdy,http2,http,socket,filter,tools/naive}`、`internal/components/embedder_support`。
-- 不做：QUIC / HTTP/3（`internal/quiche/quic`、`internal/net/http3`、`quic_proxy_client_socket`）；
-  BoringSSL 的 TLS（`internal/boringssl`、`internal/net/ssl` 的握手实现）；Chromium 的证书校验器与 Chrome 根证书库（`internal/net/cert`）。
-- TLS 由宿主（内核的 `chrome_tls.rs`）完成握手后交进来，`internal/net/ssl` 只留接口与配置这一薄层。
+- 已有：走 HTTPS 的 naive（TLS 之上 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退）与明文 `http`；
+  TLS 是 BoringSSL 的移植（`internal/boringssl`、`internal/net/ssl`，说明见 `PORTING-boringssl.md`），
+  证书由 Chromium 的校验器与 Chrome 根证书库判断（`internal/net/cert`，说明见 `PORTING_CERT.md`）。
+- 还没有：QUIC / HTTP/3（`internal/quiche/quic`、`internal/net/http3`、`quic_proxy_client_socket`），由 QUIC 工作树移植。
 - brotli / zstd / zlib 解码用现成 crate（`brotli-decompressor`、`ruzstd`、`flate2`），不翻译 `internal/{brotli,zstd,zlib}`。
-
-其余三层（BoringSSL 的 TLS、证书校验器、QUIC / HTTP/3）由另外三个工作树并行移植，各自只新增自己的目录，
-对公用文件的改动写在各自的说明里（`PORTING-boringssl.md`、`PORTING_CERT.md`、QUIC 会话的交接笔记）。
 
 ## 公用文件（合并别的工作树时看这里）
 
-`Cargo.toml` 的 `p_*` 特性只在移植期间用：各模块能单独编译，互不拖累。BoringSSL、证书、QUIC 三个工作树还按这些名字开关，等它们合回来再收掉。现有的开关：
+`Cargo.toml` 的 `p_*` 特性只在移植期间用：各模块能单独编译，互不拖累。QUIC 工作树还按这些名字开关，等它合回来再收掉。现有的开关：
 
 | 特性 | 目录 | 说明 |
 |---|---|---|
@@ -37,7 +31,9 @@ Go 基线是把 C++ 逐文件翻成 Go，本 crate 再把 Go 逐文件翻成 Rus
 | `p_quiche_common` | `quiche/common` | `quiche_hostname_utils` 另需 `p_url` |
 | `p_h2_decoder` `p_hpack` `p_h2` | `quiche/http2` 及其子目录 | `chromium_framer_test` 另需 `p_net_spdy` |
 | `p_net_base` `p_net_io` | `net/base` | `p_net_io` 是 `io_buffer`、`stream_socket_io`；它依赖 `p_net_base` |
-| `p_net_ssl` | `net/ssl` | 接口薄层。2026-12-22 从 `p_net` 拆出 |
+| `p_net_ssl` | `net/ssl` | 含握手实现，依赖 `p_bssl_ssl`、`p_net_cert`；原来的 `p_net_ssl_impl` 并进了这里 |
+| `p_bssl_*` | `boringssl/{crypto,ssl}` | `p_bssl_all` 是全部，见 `PORTING-boringssl.md` |
+| `p_pki*` `p_net_cert` | `boringssl/pki`、`net/cert` | `p_cert_all` 是全部，见 `PORTING_CERT.md` |
 | `p_net_spdy` `p_net_filter` | 同名目录 | |
 | `p_net_http_util` | `net/http/httputil` | |
 | `p_net_serverprops` | `net/http/serverproperties` | 2026-12-22 从 `p_net` 拆出 |
@@ -147,7 +143,7 @@ Chromium 的网络对象全活在一条序列上，互相持有指针、互相�
 | `net/base/stream_socket_io.rs` | 每个阻塞读写开一个协程，结果投回序列 | 直接轮询宿主的 `AsyncRead` / `AsyncWrite`，未就绪才登记唤醒 | 省掉线程切换；写仍是「整块写完并 flush 才完成」，与 `net.Conn.Write` 一致 |
 | 同上，`close_host` | 在别的协程上 `Close`，完成后回投 | 当场丢弃连接，再回投完成 | Rust 里丢弃不阻塞 |
 | 各处 `context.Context` | 主机操作随 context 取消 | 没有 context；丢掉 `spawn_host` 返回的句柄即取消 | |
-| `net/ssl/` | 自带 BoringSSL 移植 | 只有接口与配置；握手由宿主实现的 `HostTls` 完成 | 第一期范围 |
+| `net/socket/ssl_connect_job.rs` | 直接用 `ssl.ClientContext`、`ssl.ClientSocket` | 经 `ConnectContext` / `ConnectSocket` 两个小接口（`net/ssl/ssl_connect_context.rs`），真实实现是 `NativeClientContext` / `SslClientSocketImpl` | 连接任务的测试要换上替身；`HostTls`、`ClientContext`、`Conn`、`native_host_tls` 只在测试里编译 |
 
 ### 编解码层
 
@@ -177,15 +173,15 @@ Chromium 的网络对象全活在一条序列上，互相持有指针、互相�
 | `net/tools/naive/naive_connection.rs` | 拉 / 推两个方向用循环代替递归；每条连接一个下行读缓冲；填充帧在缓冲里原地解 |
 | `net/tools/naive/naive_proxy.rs` | 拨号请求排队等 Accept，代替 Go 的 channel；取消经 oneshot |
 | `client.rs`、`transport.rs` | 所有客户端共用一条网络线程，各有自己的任务队列；对外给 `TunnelStream`（`AsyncRead` + `AsyncWrite`），代替 `net.Conn`；超时以秒为单位；没有 QUIC 分支 |
-| TLS（宿主 `HostTls`） | 用内核的 `chrome_tls.rs`：没有会话恢复；服务端回的 ALPS 会带进 HTTP/2 会话；ECH 被拒后按服务端给的配置重连一次，服务端没给配置时仍带 ECH 重试（Chromium 会改为不带） |
+| `net/cert/cert_verifier.rs`、`caching_cert_verifier.rs` | 多了内核要的两样，Chromium 没有：`with_additional_roots`（Chrome 根证书库之外再信任整份配置里的 `tls.custom-certificates`）、`leaf_only`（证书指纹固定 / 跳过校验，只看叶证书，握手签名照验） |
+| `client.rs` `Config::trust`、`Config::ech` | 代替 Go 的 `RootCAs`、`ResolveECH`；设了 `ech` 时同 Go，必须协商出 ECH |
 
 ### 没有翻译的测试
 
 | 测试 | 原因 |
 |---|---|
-| `net/http` 的 `TestQUICProxyConnectDetachedHandle`、`TestQuicFastOpenSynchronousReply`，以及 `TestFastOpen/quic` 等 7 个用例里 QUIC 的那一半 | 第一期不含 QUIC |
+| `net/http` 的 `TestQUICProxyConnectDetachedHandle`、`TestQuicFastOpenSynchronousReply`，以及 `TestFastOpen/quic` 等 7 个用例里 QUIC 的那一半 | 还没有 QUIC |
 | `net/http2/tls_interop_test` 的真实 TLS 与 Python hyper-h2 对端 | 依赖外部进程，改成内存管道加回显对端 |
-| `net/ssl` 的握手、BIO、会话缓存测试 | TLS 由宿主完成 |
 | 各参考测试里对外部 C++ 程序的调用 | Go 里没设环境变量时也跳过；期望摘要照用 |
 | `net/tools/naive` 的三个参考测试对外部 C++ 程序的调用 | 改成与 Go 基线输出的 SHA-256 比对，五组输入（约 2.9 万个）全部一致；User-Agent 随内核变化的 6 个用例改为逐字比对 |
 | `net/tools/naive` 的 `TestPreambleEmptyRead`、`TestRelayReadBudgetAndDeadline` 的截止时间部分、`TestRelayShortWriteCompletion` 返回 -1 的一项 | Rust 里没有对应情形：一次读只有一个返回值，没有截止时间，-1 是 `ERR_IO_PENDING` |
@@ -213,6 +209,61 @@ Chromium 的网络对象全活在一条序列上，互相持有指针、互相�
 看得到的差别只有时序：服务端先关流时，参考客户端约一半的流会赶在读到 `RST_STREAM NO_ERROR` 之前再发
 `DATA END_STREAM` 与 `RST_STREAM CANCEL`，本 crate 约一成。两边的帧序列种类相同，原因是 Go 的读写隔着协程，
 Rust 在一次读里就处理完了后到的 RST。
+
+## 换上移植版 TLS 之后的端到端结果
+
+2026-12-22，本机，服务端与参考客户端同上一节。
+
+**互通**：HTTPS、HTTP/1.1 回退、无 TLS、socks5 前置、自定义 SNI、`ca`、整份配置的 `tls.custom-certificates`、指纹固定、跳过校验、ECH 都通；
+96 MiB 下载与 64 MiB 上传校验和一致，120 条并发隧道全部成功，UDP over TCP v1 / v2、服务端重启与冻结后恢复正常。
+
+**该失败的都失败**：伪造的 CA、主机名不符、不受信任的证书、指纹不符报「服务端证书不可信」；密码错误单独报出；
+下行记录被翻转一个比特后连接立即断开，已交付的 196596 字节是原文件的前缀，被改的数据没有交付。
+
+**ECH**（参考客户端结果相同）：配置过期而服务端下发新配置时自动换新重连；服务端不下发、外层证书不覆盖 `public_name`、服务端不支持 ECH 时都拒绝连接。
+
+**票据恢复**：服务端断开后重连走恢复握手，内核测试 `tunnels_over_the_ported_tls` 有断言。已知服务端支持 HTTP/2 时，
+重连常会多开一条没有请求的备用连接：断开 6 次，参考客户端 6 次都是两条，本 crate 5 次两条、1 次一条。
+会话缓存在客户端对象里，换网络会丢弃客户端，之后第一次是完整握手。
+
+**记录切分**（同一串操作：下载、15 次 HTTPS、两次 8 MiB 上传）：
+
+| 项 | 参考客户端 | 本 crate |
+|---|---|---|
+| 上传每 64 KiB | 4 条 16401 字节，再 1 条 62 字节 | 相同 |
+| 满记录数 / 上传段明文字节 | 1017 / 16791290 | 1024 / 16791504 |
+| 开头的记录 | 53、87、474、26 | 相同，之后是随机填充 |
+| ClientHello 首包 | 1913–2161，间隔 32（GREASE ECH 的随机长度） | 相同 |
+
+满记录数随时序略有浮动（取决于本机应用侧每次读到多少）：后来几次复测是 1016–1023 对 989–1009，开头的序列与总字节数仍一致。
+
+### 性能
+
+M4 Pro，本机回环，X25519MLKEM768 + AES-128-GCM，客户端进程的用户态 CPU，15 轮交错取中位数。`chrome_tls` 是主线 929a581 的版本
+（上传已改成原地加密）。
+
+| 项 | 移植版 | `chrome_tls` | BoringSSL（C） |
+|---|---|---|---|
+| 完整握手，µs | 334 | 191 | 140 |
+| 票据恢复，µs | 135 | 没有这个功能 | 74 |
+| 下载，ms/GiB | 193 | 187 | 170 |
+| 上传，ms/GiB | 174 | 197（两档：约 168 或 200） | 133 |
+
+收发再与 `chrome_tls` 成对比较（同一轮里相邻各跑 384 MiB，40 轮，次序交替，取比值的中位数）：
+
+| 移植版 ÷ `chrome_tls` | 下载 | 上传 |
+|---|---|---|
+| 总周期（含内核态） | 1.001 | 1.000 |
+| 用户态时间 | 1.042 | 1.035 |
+| 内核态时间 | 0.934 | 0.998 |
+
+AEAD 单列（16 KiB 一条，ms/GiB）：加密 133、解密 144，与直接调 `ring` 相同；约占下载用户态的四分之三，上传也是。
+余下的主要是一次 16 KiB 拷贝：`ring` 只能原地加解密，BoringSSL 能边拷边算，差距就在这里。
+
+为了追平 `chrome_tls` 做过的事（差异记在 `PORTING-boringssl.md`）：记录缓冲与 BIO 缓冲复用且不清零；封好的记录整块交给 BIO，
+不再拷进环形缓冲；大记录的正文直接读进记录缓冲；读写能立即完成时不分配回调。
+
+所有 naive 客户端共用一条网络线程。手机上没有实测。
 
 ## 文件对应表
 
@@ -245,7 +296,8 @@ crate 根：`client.go` → `client.rs`，`transport.go` → `transport.rs`。
 
 Go 有而这里没有：
 
-- `net/ssl` 里握手与证书相关的文件、`net/cert`、`boringssl/`、`brotli`、`zlib`、`zstd`、`quiche/quic/`、`net/quic`、`net/http3`、`net/http/quic_proxy_client_socket`：不在第一期。
+- `brotli`、`zlib`、`zstd`：用现成 crate。`quiche/quic/`、`net/quic`、`net/http3`、`net/http/quic_proxy_client_socket`：等 QUIC 工作树。
+- `boringssl/`、`net/ssl` 的握手、`net/cert` 的对应表在 `PORTING-boringssl.md` 与 `PORTING_CERT.md`。
 - `net/base/net_errors_{wasip1,wasm}`：没有对应平台。
 - `testutil/{caddy,proxy}`、`testutil/{codec,peer}`、`integration`、`quiche/internal/reference`：依赖外部进程或只服务于 QUIC。
 

@@ -162,11 +162,11 @@ pub struct Proxy {
     #[serde(skip)]
     pub xhttp: Option<Arc<crate::xhttp::Plan>>,
     #[serde(rename = "fingerprint", alias = "tls-fingerprint")]
-    pin: Option<String>,
+    pub(crate) pin: Option<String>,
     #[serde(rename = "transport")]
     mieru_transport: Option<String>,
     #[serde(default, rename = "skip-cert-verify")]
-    insecure: bool,
+    pub(crate) insecure: bool,
     #[serde(default)]
     alpn: Vec<String>,
     #[serde(default, deserialize_with = "proxy_uuid")]
@@ -176,7 +176,7 @@ pub struct Proxy {
     #[serde(rename = "reality-opts")]
     reality: Option<crate::reality::Options>,
     #[serde(rename = "ech-opts")]
-    ech_opts: Option<crate::ech::Options>,
+    pub(crate) ech_opts: Option<crate::ech::Options>,
     #[serde(skip)]
     pub sessions: crate::anytls::Pool,
     #[serde(skip)]
@@ -392,10 +392,8 @@ impl Proxy {
         if p.kind == Kind::Ssh {
             p.ssh = Some(crate::ssh::Plan::build(ssh, p.password.as_deref())?);
         }
-        let mut ca = None;
         if let Some(options) = naive {
-            ca = options.ca.clone();
-            p.naive = Some(options.build(&p)?);
+            p.naive = Some(options.build(&p, roots)?);
         }
         p.shadow_tls = shadow_tls;
         if let Some(options) = obfs {
@@ -627,10 +625,7 @@ impl Proxy {
                 return Err(invalid("certificate pin on REALITY is unsupported"));
             }
             let alpn = p.carrier.alpn(&p.alpn);
-            let mut transport = match ca {
-                Some(ca) => Tls::with_ca(name, ca, pin, p.insecure)?,
-                None => Tls::with_trust(name, roots, &alpn, pin, p.insecure)?,
-            };
+            let mut transport = Tls::with_trust(name, roots, &alpn, pin, p.insecure)?;
             if let Some(options) = &p.reality {
                 transport.reality = Some(options.parse()?);
             } else if let Some(opts) = p.ech_opts.take() {
@@ -639,9 +634,10 @@ impl Proxy {
                     return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
                 }
             }
-            // naive 就是要长得像 Chrome，不看 client-fingerprint
-            let profile = if p.naive.is_some() { Some("chrome") } else { p.client_fingerprint.as_deref() };
-            transport.set_profile(profile)?;
+            // naive 的 TLS 在 chromium-net 里，本来就是 Chrome 的样子，不看 client-fingerprint
+            if p.naive.is_none() {
+                transport.set_profile(p.client_fingerprint.as_deref())?;
+            }
             p.transport = Some(transport);
         }
         if (p.reality.is_some()

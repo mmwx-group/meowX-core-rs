@@ -9,12 +9,14 @@
 // again from a posted task each time the host wakes it.
 
 use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::net::SocketAddr;
-use std::pin::Pin;
+use std::pin::{pin, Pin};
 use std::rc::{Rc, Weak};
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use bytes::BufMut;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use super::*;
 use crate::internal::base::{HostWaker, OnceClosure, SingleThreadTaskRunner};
@@ -167,15 +169,19 @@ impl HostStream {
         io.map(|io| HostConn { io, local_addr: self.local_addr, remote_addr: self.remote_addr })
     }
 
-    fn poll_read(&self, dst: &mut [u8]) -> Poll<i32> {
-        if dst.is_empty() {
+    fn poll_read(&self, mut dst: &mut [u8]) -> Poll<i32> {
+        self.poll_read_buf(&mut dst)
+    }
+
+    fn poll_read_buf(&self, dst: &mut impl BufMut) -> Poll<i32> {
+        if !dst.has_remaining_mut() {
             return Poll::Ready(0);
         }
         {
             let mut ahead = self.read_ahead.borrow_mut();
             if !ahead.is_empty() {
-                let n = ahead.len().min(dst.len());
-                dst[..n].copy_from_slice(&ahead[..n]);
+                let n = ahead.len().min(dst.remaining_mut());
+                dst.put_slice(&ahead[..n]);
                 ahead.drain(..n);
                 return Poll::Ready(n as i32);
             }
@@ -191,11 +197,10 @@ impl HostStream {
             return Poll::Ready(ERR_SOCKET_NOT_CONNECTED);
         };
         let mut cx = Context::from_waker(&waker);
-        let mut buf = ReadBuf::new(dst);
-        match Pin::new(conn).poll_read(&mut cx, &mut buf) {
+        let read = pin!(conn.read_buf(dst));
+        match read.poll(&mut cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(())) => {
-                let n = buf.filled().len();
+            Poll::Ready(Ok(n)) => {
                 if n == 0 {
                     self.read_result.set(Some(0));
                 }
@@ -251,7 +256,7 @@ impl HostStream {
         }
     }
 
-    fn start_write(&self, buf: IOBuffer, stage: WriteStage, callback: CompletionOnceCallback) -> i32 {
+    fn start_write(&self, buf: IOBuffer, stage: WriteStage, callback: impl FnOnce() -> CompletionOnceCallback) -> i32 {
         if self.pending_write.borrow().is_some() {
             return ERR_UNEXPECTED;
         }
@@ -259,7 +264,7 @@ impl HostStream {
         match self.poll_write(&mut p) {
             Poll::Ready(rv) => rv,
             Poll::Pending => {
-                p.callback = Some(callback);
+                p.callback = Some(callback());
                 *self.pending_write.borrow_mut() = Some(p);
                 ERR_IO_PENDING
             }
@@ -290,7 +295,9 @@ impl HostStream {
         match self.poll_write(&mut pending) {
             Poll::Pending => *self.pending_write.borrow_mut() = Some(pending),
             Poll::Ready(rv) => {
-                if let Some(callback) = pending.callback.take() {
+                let callback = pending.callback.take();
+                drop(pending); // The callback may want the storage of the buffer back.
+                if let Some(callback) = callback {
                     callback(rv);
                 }
             }
@@ -310,6 +317,31 @@ impl HostStream {
                 ERR_IO_PENDING
             }
         }
+    }
+
+    /// ReadIfReady of up to `max` bytes to the end of `out`, which spares the caller
+    /// clearing the space first. It asks for the callback only if it has to wait.
+    pub fn read_if_ready_append(
+        &self,
+        out: &mut Vec<u8>,
+        max: usize,
+        callback: &dyn Fn() -> CompletionOnceCallback,
+    ) -> i32 {
+        if self.pending_read.borrow().is_some() {
+            return ERR_UNEXPECTED;
+        }
+        match self.poll_read_buf(&mut out.limit(max)) {
+            Poll::Ready(rv) => rv,
+            Poll::Pending => {
+                *self.pending_read.borrow_mut() = Some(PendingRead { buf: None, callback: callback() });
+                ERR_IO_PENDING
+            }
+        }
+    }
+
+    /// `write_async` that asks for the callback only if it has to wait.
+    pub fn write_async_lazy(&self, buf: IOBuffer, callback: &dyn Fn() -> CompletionOnceCallback) -> i32 {
+        self.start_write(buf, WriteStage::Writing, callback)
     }
 
     pub fn cancel_read_if_ready(&self) -> i32 {
@@ -362,11 +394,11 @@ impl AsyncStream for HostStream {
     }
 
     fn write_async(&self, buf: IOBuffer, callback: CompletionOnceCallback) -> i32 {
-        self.start_write(buf, WriteStage::Writing, callback)
+        self.start_write(buf, WriteStage::Writing, || callback)
     }
 
     fn close_write_async(&self, callback: CompletionOnceCallback) -> i32 {
-        self.start_write(IOBuffer::default(), WriteStage::ShuttingDown, callback)
+        self.start_write(IOBuffer::default(), WriteStage::ShuttingDown, || callback)
     }
 }
 

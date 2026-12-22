@@ -416,14 +416,6 @@ impl AsyncWrite for CaptureIo {
     }
 }
 
-struct UnexpectedTls;
-
-impl ssl::HostTls for UnexpectedTls {
-    fn connect(&self, _: HostConn, _: &HostPortPair, _: &ssl::SocketConfig) -> ssl::HostTlsFuture {
-        panic!("unexpected TLS handshake");
-    }
-}
-
 type Respond = Box<dyn Fn(&Request, &Rc<ScriptedStream>)>;
 type FailTls = Box<dyn Fn(&base::NetworkAnonymizationKey) -> i32>;
 
@@ -579,7 +571,7 @@ impl http::ClientSocketFactory for TestOrigin {
     fn connect_ssl(
         &self,
         _: &Rc<socket::ConnectState>,
-        _: &Rc<ssl::ClientContext>,
+        _: &Rc<dyn ssl::ConnectContext>,
         params: socket::SSLSocketParams,
         done: http::SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {
@@ -651,7 +643,8 @@ pub(super) fn network_context(
         client_socket_factory,
         proxy_delegate: None,
         chain: base::direct_proxy_chain(),
-        host_tls: Some(Rc::new(UnexpectedTls)),
+        cert_verifier: None,
+        ssl_config_service: None,
     }
 }
 
@@ -887,7 +880,7 @@ impl http::ClientSocketFactory for BlockedOrigin {
     fn connect_ssl(
         &self,
         _: &Rc<socket::ConnectState>,
-        _: &Rc<ssl::ClientContext>,
+        _: &Rc<dyn ssl::ConnectContext>,
         _: socket::SSLSocketParams,
         _: http::SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {
@@ -2255,7 +2248,6 @@ fn test_client(conns: mpsc::UnboundedSender<DuplexStream>, alive: Arc<()>) -> cr
                 })
             }),
         },
-        tls: None,
     };
     crate::Client::new(&config, host).unwrap()
 }

@@ -2,10 +2,8 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Rust translation of net/socket/ssl_client_socket.cc in NaiveProxy v154.0.8037.49-5 (via naiveproxy-go e610e492).
 
-use std::rc::Rc;
-
 use super::*;
-use crate::internal::net::base::{CompletionOnceCallback, HostConn, HostPortPair, IOBuffer, StreamSocket};
+use crate::internal::net::base::{CompletionOnceCallback, IOBuffer, StreamSocket};
 
 /// ClientSocket is the StreamSocket surface of a TLS connection used by
 /// HttpProxyConnectJob and SpdySession. IsConnected is the StreamSocket
@@ -34,17 +32,4 @@ pub fn serialize_next_protos(next_protos: &[String]) -> Vec<u8> {
         wire_protos.extend_from_slice(proto.as_bytes());
     }
     wire_protos
-}
-
-impl ClientContext {
-    /// CreateSSLClientSocket takes ownership of the transport. Its caller
-    /// connects the TLS socket and must close it even if the handshake fails.
-    pub fn create_ssl_client_socket(
-        self: &Rc<Self>,
-        conn: HostConn,
-        host_and_port: HostPortPair,
-        config: SocketConfig,
-    ) -> Rc<Conn> {
-        Conn::new(self, conn, host_and_port, config)
-    }
 }

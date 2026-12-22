@@ -2432,9 +2432,11 @@ name = "meow-chromium-net"
 version = "0.1.0"
 dependencies = [
  "brotli-decompressor",
+ "bytes",
  "flate2",
  "getrandom 0.3.4",
  "libc",
+ "ring",
  "ruzstd",
  "tokio",
 ]

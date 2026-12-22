@@ -8,6 +8,6 @@ mod client;
 mod transport;
 
 #[cfg(feature = "p_naive")]
-pub use client::{Client, Config, Protocol, TunnelStream};
+pub use client::{Client, Config, Protocol, Trust, TunnelStream};
 #[cfg(feature = "p_naive")]
 pub use transport::*;

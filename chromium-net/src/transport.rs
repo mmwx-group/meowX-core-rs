@@ -4,30 +4,27 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::rc::Rc;
 use std::sync::{Arc, Mutex, Weak};
 
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 
-use crate::client::{Dial, Protocol};
+use crate::client::{Dial, Tls};
 use crate::internal::base::SingleThreadTaskExecutor;
-use crate::internal::net::base::direct_proxy_chain;
+use crate::internal::net::base::{direct_proxy_chain, EchMode};
 use crate::internal::net::tools::naive;
 use crate::internal::net::{http, socket, ssl};
 
 pub use crate::internal::net::base::{
     error_to_string, is_certificate_error, map_system_error, HostConn, HostPortPair, NetError,
 };
-pub use crate::internal::net::{base as net_base, socket as net_socket, ssl as net_ssl};
+pub use crate::internal::net::{base as net_base, socket as net_socket};
 
-/// What the embedder supplies for one proxy: the connection to it and TLS.
+/// What the embedder supplies for one proxy: the connection to it.
 /// A tunnel destination never reaches the host. It lives on the network
 /// thread, so none of it has to be Send.
 pub struct Host {
     pub network: socket::Network,
-    /// Required for HTTPS.
-    pub tls: Option<Rc<dyn ssl::HostTls>>,
 }
 
 type LocalTask = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
@@ -79,7 +76,7 @@ impl NetworkThread {
 /// Runs one client until its handle is dropped.
 pub(crate) async fn run_proxy(
     settings: naive::Config,
-    protocol: Protocol,
+    tls: Option<Tls>,
     host: Host,
     mut requests: mpsc::UnboundedReceiver<Dial>,
 ) {
@@ -89,7 +86,10 @@ pub(crate) async fn run_proxy(
         client_socket_factory: http::new_client_socket_factory(host.network),
         proxy_delegate: None,
         chain: direct_proxy_chain(),
-        host_tls: if protocol == Protocol::Http { None } else { host.tls },
+        cert_verifier: tls.as_ref().and_then(Tls::verifier),
+        ssl_config_service: tls
+            .filter(|tls| tls.ech)
+            .map(|_| ssl::new_naive_config_service_with_ech_mode(EchMode::EchStrict)),
     };
     let proxy = naive::new_proxy(&settings, context);
     let sequence = tokio::task::spawn_local(async move { executor.run().await });

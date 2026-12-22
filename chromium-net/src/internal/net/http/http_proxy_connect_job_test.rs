@@ -34,14 +34,6 @@ pub(super) fn test_chain(scheme: base::ProxyScheme, port: u16) -> base::ProxyCha
 }
 
 /// The TLS client of a session whose transport factory is a fake.
-struct UnexpectedTls;
-
-impl ssl::HostTls for UnexpectedTls {
-    fn connect(&self, _: HostConn, _: &HostPortPair, _: &ssl::SocketConfig) -> ssl::HostTlsFuture {
-        panic!("unexpected TLS handshake");
-    }
-}
-
 /// Go: a nil ClientSocketFactory.
 pub(super) struct UnexpectedFactory;
 
@@ -57,7 +49,7 @@ impl ClientSocketFactory for UnexpectedFactory {
     fn connect_ssl(
         &self,
         _: &Rc<socket::ConnectState>,
-        _: &Rc<ssl::ClientContext>,
+        _: &Rc<dyn ssl::ConnectContext>,
         _: socket::SSLSocketParams,
         _: SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {
@@ -75,7 +67,8 @@ pub(super) fn test_context(
         client_socket_factory,
         proxy_delegate: None,
         chain,
-        host_tls: Some(Rc::new(UnexpectedTls)),
+        cert_verifier: None,
+        ssl_config_service: None,
     }
 }
 
@@ -139,7 +132,7 @@ impl ClientSocketFactory for PendingTlsFactory {
     fn connect_ssl(
         &self,
         _: &Rc<socket::ConnectState>,
-        _: &Rc<ssl::ClientContext>,
+        _: &Rc<dyn ssl::ConnectContext>,
         params: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {
@@ -168,7 +161,7 @@ impl ClientSocketFactory for InlineTlsFactory {
     fn connect_ssl(
         &self,
         _: &Rc<socket::ConnectState>,
-        _: &Rc<ssl::ClientContext>,
+        _: &Rc<dyn ssl::ConnectContext>,
         _: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {

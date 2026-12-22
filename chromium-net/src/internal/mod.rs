@@ -2,6 +2,8 @@
 
 #[cfg(any(feature = "p_base_util", feature = "p_base_task"))]
 pub mod base;
+#[cfg(any(feature = "p_bssl_internal", feature = "p_pki_der"))]
+pub mod boringssl;
 #[cfg(feature = "p_embedder")]
 pub mod components;
 #[cfg(feature = "p_base_util")]
