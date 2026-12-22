@@ -106,6 +106,8 @@ mod benches;
 #[cfg(test)]
 mod provider_tests;
 
+/// 连接登记表、控制面状态、fake-ip 等是整个进程共用的，而用例并行跑：别的用例 `shutdown` / `closeConnections` 会关掉
+/// 登记表里的所有连接。会登记连接（经 `observe::Traffic`，含 `udp::Hub`、`ingress`）或改动这些状态的用例都要先拿这把锁
 #[cfg(test)]
 pub(crate) static CONNECTION_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 

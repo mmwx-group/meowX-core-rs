@@ -654,6 +654,7 @@ mod side_tests {
 
     #[tokio::test]
     async fn errors_talking_to_the_app_are_marked_as_app_side() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
         let flow = Flow { src: "127.0.0.1:40002".parse().unwrap(), dst: "127.0.0.1:443".parse().unwrap() };
         let (app, gone) = tokio::io::duplex(64);
@@ -668,6 +669,7 @@ mod side_tests {
 
     #[tokio::test]
     async fn healthy_app_side_is_not_marked() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let cfg = Config::parse(b"rules: ['MATCH,DIRECT']").unwrap();
         let flow = Flow { src: "127.0.0.1:40003".parse().unwrap(), dst: "127.0.0.1:443".parse().unwrap() };
         let (app, _peer) = tokio::io::duplex(64);
