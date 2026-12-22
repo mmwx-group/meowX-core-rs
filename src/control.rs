@@ -1415,10 +1415,11 @@ mod change_proxy_tests {
         let dir = tempfile::tempdir().unwrap();
         let node = |name: &str| json!({"name":name,"type":"socks5","server":"127.0.0.1","port":1080});
         let raw = json!({
-            "proxies":[node("a"),node("b"),node("c"),node("d")],
+            "proxies":[node("a"),node("b"),node("c"),node("d"),node("e"),node("f")],
             "proxy-groups":[
                 {"name":"G1","type":"select","proxies":["a","b"]},
-                {"name":"G2","type":"select","proxies":["c","d"]}],
+                {"name":"G2","type":"select","proxies":["c","d"]},
+                {"name":"G3","type":"select","proxies":["e","f"]}],
             "rules":["MATCH,G1"]});
         {
             let mut s = state();
@@ -1430,20 +1431,18 @@ mod change_proxy_tests {
         assert_eq!(selected("G1"), "b");
         assert!(dispatch("changeProxy", &json!({"group-name":"G1","proxy-name":"zzz"})).is_err());
 
-        let threads: Vec<_> = (0..8)
-            .map(|i| {
-                std::thread::spawn(move || {
-                    let (group, member) = if i % 2 == 0 { ("G1", "a") } else { ("G2", "d") };
-                    dispatch("changeProxy", &json!({"group-name":group,"proxy-name":member}))
-                })
-            })
-            .collect();
+        // 冲突三次才报错，而每次冲突都是因为另一个切换刚提交成功：三个并发切换各自最多冲突两次，必定都能成功。
+        // 再多几个线程就可能有切换合理地报错，断言不能依赖它们
+        let switches = [("G1", "a"), ("G2", "d"), ("G3", "f")];
+        let threads = switches.map(|(group, member)| {
+            std::thread::spawn(move || dispatch("changeProxy", &json!({"group-name":group,"proxy-name":member})))
+        });
         for t in threads {
-            // 重试三次仍冲突才报错；这里只要求最终两组的选择都在
-            let _ = t.join().unwrap();
+            t.join().unwrap().unwrap();
         }
-        assert_eq!(selected("G1"), "a");
-        assert_eq!(selected("G2"), "d");
+        for (group, member) in switches {
+            assert_eq!(selected(group), member);
+        }
         assert!(state().revision > before);
         // 无锁快路径：持着 STATE 锁时流量查询照样返回
         let s = state();
