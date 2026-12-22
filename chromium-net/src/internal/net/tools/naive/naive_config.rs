@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license in LICENSE.
 // Rust translation of net/tools/naive/naive_config.{h,cc} in NaiveProxy v154.0.8037.49-5 (via naiveproxy-go e610e492).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::internal::base;
 use crate::internal::net::base as netbase;
@@ -30,10 +30,9 @@ fn my_proxy_uri_to_proxy_server(uri: &str) -> netbase::ProxyServer {
     netbase::proxy_uri_to_proxy_server(uri.as_bytes(), netbase::ProxyScheme::SchemeInvalid)
 }
 
-/// QUIC is the second phase of the port. The set of origins that force QUIC
-/// comes with it.
 #[derive(Clone, Default)]
 pub(super) struct PerProxyConfig {
+    pub(super) origins_to_force_quic_on: HashSet<url::SchemeHostPort>,
     pub(super) auth_store: HashMap<url::SchemeHostPort, netbase::AuthCredentials>,
 }
 
@@ -119,6 +118,7 @@ impl Config {
                 if seen_tcp {
                     return Err("naive: QUIC proxy cannot follow TCP-based proxies");
                 }
+                proxy_config.origins_to_force_quic_on.insert(url::scheme_host_port_from_url(&proxy_url));
             } else if last.is_https() || last.is_http() {
                 seen_tcp = true;
             } else {

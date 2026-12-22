@@ -68,6 +68,14 @@ impl HttpProxyConnectJob {
         if let Some(request) = request {
             request.cancel_request();
         }
+        let quic_session_request = self.quic_session_request.take();
+        if let (Some(request), Some(pool)) = (quic_session_request, &self.session.quic_session_pool) {
+            pool.cancel_request(&request);
+        }
+        let quic_session = self.quic_session.take();
+        if let Some(quic_session) = quic_session {
+            quic_session.cancel_request();
+        }
         let transport_socket = self.transport_socket.take();
         let nested_socket = self.nested_socket.take();
         if let Some(conn) = conn {

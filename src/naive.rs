@@ -1,6 +1,6 @@
-//! naive 出站（NaiveProxy）：TLS 之上的 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退。
+//! naive 出站（NaiveProxy）：TLS 之上的 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退；protocol 写 quic 时是 HTTP/3 CONNECT。
 //!
-//! 协议和 TLS 都在 `chromium-net`（Chromium 客户端网络栈与 BoringSSL 的移植）里，这里只做内核这一头：解析节点字段，给它拨到
+//! 协议、TLS 和 QUIC 都在 `chromium-net`（Chromium 客户端网络栈与 BoringSSL 的移植）里，这里只做内核这一头：解析节点字段，给它拨到
 //! 服务器的线路（按内核的节点解析、保护 socket、dialer-proxy），再把一条隧道接到应用的连接上。
 //!
 //! HTTP/2 会话由许多条流量共用，所以拨号不挂在某条流量上：每个节点一个 `Client`，会话断了由它自己重拨。它跑在 `chromium-net`
@@ -10,25 +10,27 @@ use crate::{
     datagram::Codec,
     observe::Metered,
     relay::{Command, Network, NodeWire},
+    udp_batch::RECEIVE_BUFFER,
 };
 use meow_chromium_net as chromium;
 use meow_chromium_net::{
     net_base::{self, *},
-    net_socket,
+    net_http3, net_socket,
 };
 use serde_json::{Map, Value};
 use std::{
     future::Future,
     io,
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
     pin::Pin,
     rc::Rc,
     sync::{Arc, Mutex, Weak},
-    task::{Context, Poll},
+    task::{ready, Context, Poll},
     time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::UdpSocket,
     runtime::Handle,
     time::timeout,
 };
@@ -84,12 +86,12 @@ impl Options {
         let protocol = match text(map, "protocol")?.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
             None | Some("https") => chromium::Protocol::Https,
             Some("http") => chromium::Protocol::Http,
-            Some("quic") => return Err(diagnostic("暂不支持 naive 的 quic，protocol 只能是 https 或 http")),
-            Some(_) => return Err(diagnostic("naive 的 protocol 只能是 https 或 http")),
+            Some("quic") => chromium::Protocol::Quic,
+            Some(_) => return Err(diagnostic("naive 的 protocol 只能是 https、http 或 quic")),
         };
         // sni 同时是代理的源站名（:authority 与证书名）；不走 TLS 时也用得上，但通用解析不许没有 TLS 的节点写 sni
         let sni = text(map, "sni")?;
-        if let (chromium::Protocol::Https, Some(sni)) = (protocol, &sni) {
+        if let (true, Some(sni)) = (protocol != chromium::Protocol::Http, &sni) {
             map.insert("sni".into(), Value::from(sni.as_str()));
         }
         // 有没有 TLS 只看 protocol
@@ -155,8 +157,8 @@ pub struct Plan {
 }
 
 impl Plan {
-    pub fn https(&self) -> bool {
-        self.config.protocol == chromium::Protocol::Https
+    pub fn tls(&self) -> bool {
+        self.config.protocol != chromium::Protocol::Http
     }
 
     fn client<N: Network>(
@@ -176,6 +178,7 @@ impl Plan {
             config: Arc::downgrade(config),
             index,
             parent,
+            quic: self.config.protocol == chromium::Protocol::Quic,
             network: network.clone(),
             runtime: Handle::current(),
         };
@@ -204,6 +207,14 @@ impl Plan {
     ) -> io::Result<()> {
         if parent.rejects() {
             return Err(invalid("dialer-proxy rejected"));
+        }
+        // 拨号在别的线程上、只带得回错误码，前置节点不能用的原因在这里说清
+        if self.config.protocol == chromium::Protocol::Quic {
+            if let Target::Proxy(i) = config.packet_hop(Some(parent))? {
+                if !crate::udp::supported(config, &config.proxies[i]) {
+                    return Err(diagnostic("naive 用 quic 时，dialer-proxy 选中的节点要支持 UDP"));
+                }
+            }
         }
         let (host, port) = match command {
             Command::Udp(Codec::Uot, _) => (UOT_V2.to_owned(), 0),
@@ -306,6 +317,10 @@ fn describe(code: NetError) -> io::Error {
         code if code == ERR_PROXY_CERTIFICATE_INVALID || net_base::is_certificate_error(code) => {
             return diagnostic("naive 服务端证书不可信（不是受信任的签发者、域名不符或已过期）");
         }
+        // Chromium 的 QUIC 握手失败不分原因，证书错误也是这个码
+        ERR_QUIC_PROTOCOL_ERROR | ERR_QUIC_HANDSHAKE_FAILED => {
+            return diagnostic("naive 的 QUIC 连接出错（服务端证书不可信、域名不符，或服务端的 QUIC 有问题）");
+        }
         #[cfg(unix)]
         ERR_INSUFFICIENT_RESOURCES => return io::Error::from_raw_os_error(libc::EMFILE),
         code => return io::Error::other(format!("naive: {}", net_base::error_to_string(code))),
@@ -329,6 +344,7 @@ struct Node<N> {
     config: Weak<Config>,
     index: usize,
     parent: Target,
+    quic: bool,
     network: N,
     runtime: Handle,
 }
@@ -336,8 +352,22 @@ struct Node<N> {
 impl<N: Network> Node<N> {
     fn host(self) -> chromium::Host {
         let node = Rc::new(self);
+        let datagram = node.quic.then(|| {
+            let (resolver, dialer) = (node.clone(), node.clone());
+            net_http3::Network {
+                resolve: Rc::new(move || {
+                    let node = resolver.clone();
+                    Box::pin(async move { node.address().await.map_err(|err| code(&err)) })
+                }),
+                dial: Rc::new(move |addr| {
+                    let node = dialer.clone();
+                    Box::pin(async move { node.dial_udp(addr).await.map_err(|err| code(&err)) })
+                }),
+            }
+        });
         let (resolver, dialer) = (node.clone(), node);
         chromium::Host {
+            datagram,
             network: net_socket::Network {
                 resolve: Rc::new(move || {
                     let node = resolver.clone();
@@ -393,6 +423,56 @@ impl<N: Network> Node<N> {
             NodeWire::Hop(stream) => chromium::HostConn::new(stream),
         })
     }
+
+    /// QUIC 的会话认地址（换端口时要拨回同一个），所以先解析好
+    async fn address(&self) -> io::Result<net_socket::ServiceEndpoint> {
+        let ech_config_list = self.ech().await?.map(|ech| ech.bytes).unwrap_or_default();
+        let (config, network, index) = (self.config()?, self.network.clone(), self.index);
+        let addr = self.run(async move { crate::udp::node_address(&config, &config.proxies[index], &network).await }).await?;
+        Ok(net_socket::ServiceEndpoint { addr: Some(addr), ech_config_list })
+    }
+
+    async fn dial_udp(&self, addr: SocketAddr) -> io::Result<chromium::HostDatagramConn> {
+        let (config, network, parent) = (self.config()?, self.network.clone(), self.parent);
+        let (socket, bridge) = self
+            .run(async move {
+                let parent = config.packet_hop(Some(parent))?;
+                if parent != Target::Direct {
+                    let via = crate::udp::packet_socket(&config, parent, addr, &network).await?;
+                    let (socket, _, bridge) = crate::quic_path::bridge(via).await?;
+                    return Ok((socket, Some(bridge)));
+                }
+                let socket = crate::udp::protected_socket_to(&network, addr.ip())?;
+                let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(RECEIVE_BUFFER);
+                socket.connect(addr).await?;
+                Ok((socket.into_std()?, None))
+            })
+            .await?;
+        // 同 TCP：换到本线程的事件循环上
+        let socket = UdpSocket::from_std(socket)?;
+        Ok(chromium::HostDatagramConn {
+            // 经前置节点时本端是回环地址，不能当成出口地址报上去；不报就不做端口迁移
+            local_addr: if bridge.is_none() { socket.local_addr().ok() } else { None },
+            remote_addr: Some(addr),
+            io: Box::new(Datagrams { socket, _bridge: bridge }),
+        })
+    }
+}
+
+/// 一条到服务器的 UDP 线路。经前置节点时是一对回环套接字，另一头由前置节点收发
+struct Datagrams {
+    socket: UdpSocket,
+    _bridge: Option<Arc<crate::quic_path::Bridge>>,
+}
+impl chromium::HostDatagram for Datagrams {
+    fn poll_send(&mut self, cx: &mut Context<'_>, packet: &[u8]) -> Poll<io::Result<usize>> {
+        self.socket.poll_send(cx, packet)
+    }
+    fn poll_recv(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+        let mut buf = ReadBuf::new(buf);
+        ready!(self.socket.poll_recv(cx, &mut buf))?;
+        Poll::Ready(Ok(buf.filled().len()))
+    }
 }
 
 #[cfg(test)]
@@ -417,7 +497,7 @@ mod tests {
     fn fields_follow_mihomo() {
         let p = node(json!({})).unwrap();
         let plan = p.naive.as_ref().unwrap();
-        assert!(plan.https() && plan.udp.is_none());
+        assert!(plan.tls() && plan.udp.is_none());
         assert_eq!(plan.config.server_name, "example.com");
         assert_eq!(p.transport.as_ref().unwrap().server_name(), "example.com");
 
@@ -438,6 +518,9 @@ mod tests {
         let p = node(json!({"protocol":"http","sni":"front.example"})).unwrap();
         assert!(p.transport.is_none());
         assert_eq!(p.naive.unwrap().config.server_name, "front.example");
+        let p = node(json!({"protocol":"quic","sni":"front.example"})).unwrap();
+        assert_eq!(p.transport.as_ref().unwrap().server_name(), "front.example");
+        assert!(p.naive.unwrap().config.protocol == chromium::Protocol::Quic);
         assert!(node(json!({"server":"2001:db8::1"})).is_ok());
 
         let trust = |extra: Value| node(extra).unwrap().naive.unwrap().config.trust;
@@ -448,7 +531,6 @@ mod tests {
 
     #[test]
     fn rejects_what_it_cannot_do() {
-        assert!(message(json!({"protocol":"quic"})).contains("quic"));
         assert!(message(json!({"protocol":"socks"})).contains("protocol"));
         assert!(!message(json!({"udp-over-tcp-version":3})).is_empty());
         assert!(!message(json!({"idle-timeout":-1})).is_empty());
@@ -467,18 +549,13 @@ mod tests {
         assert!(crate::socket::local_exhaustion(&describe(code(&io::Error::from_raw_os_error(libc::EMFILE)))));
     }
 
-    struct Server {
-        port: u16,
+    /// 现签的 CA 与它发给 naive.test 的证书
+    struct Identity {
+        tls: tokio_rustls::rustls::ServerConfig,
         ca: String,
         leaf: String,
-        /// 每次握手成功记一次：是不是票据恢复
-        resumed: Arc<Mutex<Vec<bool>>>,
-        /// 叫一声就断开现有的连接
-        hang_up: Arc<tokio::sync::Notify>,
     }
-
-    /// 本机 HTTP/2 代理：TLS 1.3，证书由现签的 CA 发给 naive.test；CONNECT 一律答应，然后原样回显
-    async fn server() -> Server {
+    fn identity(alpn: &[u8]) -> Identity {
         use tokio_rustls::rustls::{self, pki_types::PrivatePkcs8KeyDer};
         let mut params = rcgen::CertificateParams::new(vec![]).unwrap();
         params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
@@ -493,7 +570,25 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![leaf.der().clone()], PrivatePkcs8KeyDer::from(key.serialize_der()).into())
             .unwrap();
-        tls.alpn_protocols = vec![b"h2".to_vec()];
+        tls.alpn_protocols = vec![alpn.to_vec()];
+        let pin = ring::digest::digest(&ring::digest::SHA256, leaf.der()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
+        Identity { tls, ca: ca.pem(), leaf: pin }
+    }
+
+    struct Server {
+        port: u16,
+        ca: String,
+        leaf: String,
+        /// 每次握手成功记一次：是不是票据恢复
+        resumed: Arc<Mutex<Vec<bool>>>,
+        /// 叫一声就断开现有的连接
+        hang_up: Arc<tokio::sync::Notify>,
+    }
+
+    /// 本机 HTTP/2 代理：TLS 1.3；CONNECT 一律答应，然后原样回显
+    async fn server() -> Server {
+        use tokio_rustls::rustls;
+        let Identity { tls, ca, leaf } = identity(b"h2");
         let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -526,8 +621,48 @@ mod tests {
                 });
             }
         });
-        let pin: String = ring::digest::digest(&ring::digest::SHA256, leaf.der()).as_ref().iter().map(|b| format!("{b:02x}")).collect();
-        Server { port, ca: ca.pem(), leaf: pin, resumed, hang_up }
+        Server { port, ca, leaf, resumed, hang_up }
+    }
+
+    /// 同上，HTTP/3。返回的计数是接过的 QUIC 连接数
+    fn server_h3() -> (quinn::Endpoint, String, Arc<std::sync::atomic::AtomicUsize>) {
+        use bytes::Buf;
+        let Identity { tls, ca, .. } = identity(b"h3");
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let endpoint = quinn::Endpoint::server(
+            quinn::ServerConfig::with_crypto(Arc::new(crypto)),
+            "127.0.0.1:0".parse().unwrap(),
+        )
+        .unwrap();
+        let accepted = Arc::<std::sync::atomic::AtomicUsize>::default();
+        let (listener, count) = (endpoint.clone(), accepted.clone());
+        tokio::spawn(async move {
+            while let Some(incoming) = listener.accept().await {
+                let count = count.clone();
+                tokio::spawn(async move {
+                    let quic = incoming.await.ok()?;
+                    count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let mut session = h3::server::Connection::<_, bytes::Bytes>::new(h3_quinn::Connection::new(quic)).await.ok()?;
+                    while let Ok(Some(request)) = session.accept().await {
+                        tokio::spawn(async move {
+                            let (request, mut stream) = request.resolve_request().await.ok()?;
+                            stream.send_response(Default::default()).await.ok()?;
+                            // 开隧道前先有一个普通的 GET（上游的 preamble）
+                            if request.method() != "CONNECT" {
+                                return stream.finish().await.ok();
+                            }
+                            let (mut send, mut recv) = stream.split();
+                            while let Ok(Some(mut data)) = recv.recv_data().await {
+                                send.send_data(data.copy_to_bytes(data.remaining())).await.ok()?;
+                            }
+                            send.finish().await.ok()
+                        });
+                    }
+                    Some(())
+                });
+            }
+        });
+        (endpoint, ca, accepted)
     }
 
     /// 经一个节点开隧道，发一段数据等它回来
@@ -580,6 +715,29 @@ mod tests {
             let err = echo(&config(extra.clone(), &roots)).await.unwrap_err();
             assert!(err.to_string().contains("证书不可信"), "{extra}: {err}");
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tunnels_over_the_ported_quic() {
+        let (server, ca, accepted) = server_h3();
+        let count = || accepted.load(std::sync::atomic::Ordering::Relaxed);
+        let port = server.local_addr().unwrap().port();
+        let config = |extra: Value| {
+            let mut node = json!({"name":"n","type":"naive","protocol":"quic","server":"127.0.0.1","port":port,
+                "username":"u","password":"p","sni":"naive.test","ca":ca});
+            node.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            Arc::new(Config::parse(json!({"proxies":[node],"rules":["MATCH,n"]}).to_string().as_bytes()).unwrap())
+        };
+        // 两条隧道共用一个会话；换网络后重新建
+        let trusted = config(json!({}));
+        echo(&trusted).await.unwrap();
+        echo(&trusted).await.unwrap();
+        assert_eq!(count(), 1);
+        network_changed(&trusted);
+        echo(&trusted).await.unwrap();
+        assert_eq!(count(), 2);
+        let err = echo(&config(json!({"sni":"other.test"}))).await.unwrap_err();
+        assert!(err.to_string().contains("证书不可信"), "{err}");
     }
 
     /// 手工互通用：按 MEOW_NAIVE_PROFILE（JSON 配置）的第一个节点，把 MEOW_NAIVE_MAP（「本地端口=目标主机:端口」，逗号分隔）

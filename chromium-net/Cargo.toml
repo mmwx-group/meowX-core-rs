@@ -27,8 +27,8 @@ libc = "0.2"
 tokio = { version = "1", features = ["test-util", "net", "rt-multi-thread"] }
 # 参考测试按上游的做法比对操作序列输出的 SHA-256
 sha2 = "0.10"
-# [会话2/证书] net/cert 的对照测试：内核现有的校验路径（rustls 标准校验器 + webpki-roots）
-# [会话1/BoringSSL] 加了 "tls12"：TLS 1.2 的握手互通测试
+# net/cert 的对照测试：内核现有的校验路径（rustls 标准校验器 + webpki-roots）
+# "tls12" 给 TLS 1.2 的握手互通测试用
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 webpki-roots = "1"
 
@@ -39,7 +39,7 @@ p_all = [
     "p_base_util", "p_base_task", "p_url", "p_quiche_common", "p_h2_decoder", "p_hpack", "p_h2",
     "p_net_base", "p_net_io", "p_net_ssl", "p_net_spdy", "p_net_http_util", "p_net_filter",
     "p_net_serverprops", "p_net_socket", "p_net_http_core", "p_net_http2", "p_net", "p_embedder", "p_naive",
-    "p_bssl_all", "p_cert_all",
+    "p_bssl_all", "p_cert_all", "p_quic_all",
 ]
 p_base_util = []
 p_base_task = []
@@ -60,12 +60,12 @@ p_net_socket = ["p_net_ssl", "p_net_spdy"]
 p_net_http_core = ["p_net_io", "p_net_http_util", "p_h2", "p_quiche_common"]
 p_net_http2 = ["p_net_spdy", "p_net_ssl", "p_net_serverprops", "p_quiche_common"]
 # net/http 的其余部分（会话、代理连接任务、代理套接字）
-p_net = ["p_net_socket", "p_net_http2", "p_net_http_core", "p_net_filter"]
+p_net = ["p_net_socket", "p_net_http2", "p_net_http_core", "p_net_filter", "p_net_http3"]
 p_embedder = ["p_net_http_core"]
 p_naive_padding = ["p_net_io", "p_hpack"]
 p_naive = ["p_net", "p_embedder", "p_naive_padding"]
 
-# [会话1/BoringSSL] internal/boringssl 与 net/ssl 握手实现的开关，合并时把 p_bssl_all 并进 p_all。
+# internal/boringssl 与 net/ssl 握手实现
 p_bssl_all = ["p_bssl_crypto", "p_bssl_ssl"]
 p_bssl_crypto = [
     "p_bssl_internal", "p_bssl_bytes", "p_bssl_base64", "p_bssl_keccak", "p_bssl_chacha", "p_bssl_sha",
@@ -93,13 +93,22 @@ p_bssl_hpke = ["p_bssl_aead", "p_bssl_curve25519", "p_bssl_digest"]
 p_bssl_evp = ["p_bssl_digest", "p_bssl_ec", "p_bssl_ecdsa", "p_bssl_mldsa", "p_bssl_rsa"]
 p_bssl_ssl = ["p_bssl_crypto"]
 
-# [会话2/证书] internal/boringssl/pki 与 internal/net/cert 的开关，合并时把 p_cert_all 并进 p_all。
-# p_bssl_* 是会话 1（BoringSSL）的开关，随它的 crypto 目录一起带过来。
+# internal/boringssl/pki 与 internal/net/cert
 p_cert_all = ["p_pki", "p_net_cert"]
 p_pki_der = ["p_bssl_bytes"]                                        # pki/der
 p_pki_parse = ["p_pki_der", "p_bssl_base64", "p_bssl_digest"]       # pki 里不验签的部分：解析、名称、策略、信任存储
 p_pki = ["p_pki_parse", "p_bssl_evp"]                               # pki 全部：验签、路径校验与构建、OCSP、MTC
 p_net_cert = ["p_pki", "p_net_io", "p_url"]                         # net/cert
+
+# QUIC / HTTP/3
+p_quic_all = ["p_quic_core", "p_quic_crypto", "p_qpack", "p_h3", "p_net_quic", "p_net_http3"]
+p_quic_core = ["p_quiche_common", "p_base_util", "p_base_task", "p_bssl_ssl", "p_quic_crypto", "p_net_quic", "p_net_serverprops", "p_net_ssl"]
+p_quic_crypto = ["p_base_util", "p_base_task", "p_bssl_ssl"]
+p_qpack = ["p_quiche_common", "p_hpack", "p_h2_decoder"]
+p_h3_codec = ["p_qpack"]
+p_h3 = ["p_h3_codec", "p_quic_core", "p_h2"]
+p_net_quic = ["p_quic_crypto", "p_net_base", "p_url"]
+p_net_http3 = ["p_h3", "p_net_quic", "p_net_socket"]
 
 [lints.rust]
 # 逐文件对照翻译：保留上游的名字与结构，有些项在第一期没有调用方

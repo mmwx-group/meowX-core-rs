@@ -8,7 +8,7 @@
 | `pki` 的上游 | BoringSSL `pki/`，提交 `ac39ea6853833c1f18fd23614091d11855e71752`（NaiveProxy v154.0.8037.49-5 的 DEPS 所钉） |
 | `net/cert` 的上游 | NaiveProxy v154.0.8037.49-5 的 `src/net/cert` |
 | 许可证 | `pki` 按 Apache-2.0（`licenses/boringssl.txt`），`net/cert` 按 BSD-3-Clause（`LICENSE`） |
-| 密码学 | 全部来自会话 (1) 的 `internal/boringssl/crypto`，本目录不实现任何原语 |
+| 密码学 | 全部来自 `internal/boringssl/crypto`，本目录不实现任何原语 |
 
 ## 模块与开关
 
@@ -19,15 +19,7 @@
 | `internal/boringssl/pki`（验签、路径校验与构建、OCSP、MTC） | 同上 | `p_pki` |
 | `internal/net/cert` | `src/internal/net/cert/` | `p_net_cert` |
 
-`p_cert_all` 是全部；合并时把它并进 `p_all`。
-
-公用文件里本会话加的行：
-
-- `Cargo.toml`：`[features]` 里 `# [会话2/证书]` 注释下的五行；`[dev-dependencies]` 里 `# [会话2/证书]` 注释下的 `rustls`、`webpki-roots`（只给对照测试用）。
-- `src/internal/mod.rs`：`#[cfg(any(feature = "p_bssl_internal", feature = "p_pki_der"))] pub mod boringssl;`（与会话 (1) 合用一行）。
-- `src/internal/boringssl/mod.rs`：`#[cfg(feature = "p_pki_der")] pub mod pki;`。
-- `src/internal/net/mod.rs`：`#[cfg(feature = "p_net_cert")] pub mod cert;`。
-- `licenses/boringssl.txt`（与会话 (1) 的同一份）。
+`p_cert_all` 是全部。
 
 ## 翻译约定（补充）
 
@@ -67,7 +59,7 @@ Rust 的 `der::Input` 是**自己持有底层存储的只读切片视图**（`Ar
 
 - C 风格的「返回 `bool` + 出参」**照原样**：`func ParseX(in der.Input, out *T) bool` → `pub fn parse_x(input: &Input, out: &mut T) -> bool`，
   调用处先 `let mut v = T::default();`。这样 `if !a(..) || !b(..) { return false }` 的连写与提前返回可以逐行对上，
-  失败前对出参的部分写入也与上游一致。会话 (1) 的 `bytestring` 是同一个约定。
+  失败前对出参的部分写入也与上游一致。`crypto/bytestring` 是同一个约定。
 - 可以传 `nil` 的出参 → `Option<&mut T>`。
 - Go 的多返回值 `(T, bool)` → `Option<T>`；`(T, error)` → `Result`。
 - 返回可空指针的工厂（`CreateGeneralNames(...) *GeneralNames`）→ `Option<Box<T>>`，被共享的（`*ParsedCertificate`）→ `Option<Arc<T>>`。
@@ -107,12 +99,12 @@ Rust 的 `der::Input` 是**自己持有底层存储的只读切片视图**（`Ar
 
 ### 测试
 
-- 参考测试的期望摘要照抄 Go。摘要用会话 (1) 的 SHA-256 算（Go 里用的是标准库）。
+- 参考测试的期望摘要照抄 Go。摘要用 `boringssl/crypto` 的 SHA-256 算（Go 里用的是标准库）。
 - 需要外部进程的分支（环境变量 `BORINGSSL_PKI_REFERENCE`、`BORINGSSL_DER_REFERENCE` 指向 C++ 参考程序）不翻，只保留「与钉住的摘要比」这一支。
   `TestPKIExternalBundle`（`BORINGSSL_PKI_BUNDLE` 指向额外证书包，Go 里默认跳过）整个没翻。
 - `net/cert` 里两个只能与 C++ 外部进程比的 `*Reference` 测试，改为与 Go 基线对同一批输入算出的摘要比。
 - `FuzzCertificateList` 改成对种子做固定变异的普通测试。
-- `chain_test.rs` 的测试签名用会话 (1) 的 `ec` / `bn` 算（Go 用 `crypto/elliptic`、`math/big`）。
+- `chain_test.rs` 的测试签名用 `boringssl/crypto` 的 `ec` / `bn` 算（Go 用 `crypto/elliptic`、`math/big`）。
 - 调试摘要不一致时：在 Go 基线的测试里把每个用例的输出行打印出来，与 Rust 的逐行比（见「怎么对照 Go 基线」）。
 
 ## 怎么对照 Go 基线

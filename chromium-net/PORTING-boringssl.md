@@ -1,4 +1,4 @@
-# BoringSSL 移植说明（会话 1）
+# BoringSSL 移植说明
 
 补充 `PORTING.md`，只管 `src/internal/boringssl/` 与 `src/internal/net/ssl` 的握手实现。先读 `PORTING.md`，两边冲突时以本文件为准（只在这两个目录里）。
 
@@ -12,18 +12,9 @@
 Go 基线的 `boringssl/crypto` 把一部分原语交给了 Go 标准库（`crypto/aes`、`crypto/cipher`、`crypto/sha*`、`crypto/hmac`、`crypto/ecdh`、
 `crypto/elliptic`、`math/big`、`crypto/subtle`、`crypto/rand`）。Rust 没有对应物，这些从上表的 BoringSSL C 源码补翻，不接任何 crate。
 
-**唯一的例外（用户 2026-12-22 定）**：`crypto/aead` 里的 AES-128/256-GCM（普通、TLS 1.2、TLS 1.3）和 ChaCha20-Poly1305 用 `ring::aead`。
-原因只有速度：自译版没有汇编。范围只到这几个 AEAD；X25519、ML-KEM、椭圆曲线、RSA、SHA、HMAC、HKDF、CBC 套件都仍用翻译的。
+**唯一的例外（用户 2026-12-22 定）**：`crypto/aead` 里的 AES-128/256-GCM（普通、TLS 1.2、TLS 1.3）和 ChaCha20-Poly1305 用 `ring::aead`，
+QUIC 的包保护与包头保护也是（在 `quiche/quic/core`，见那里的 `PORTING.md`）。原因只有速度：自译版没有汇编。范围只到这几个 AEAD 与包头掩码；X25519、ML-KEM、椭圆曲线、RSA、SHA、HMAC、HKDF、CBC 套件都仍用翻译的。
 自译的 `fipsmodule/aes` GCM 与 `crypto/chacha` 保留，在测试里与 ring 逐字节核对。
-
-## 公用文件里我加的行（合并时照着补）
-
-- `Cargo.toml`：`[dependencies]` 的 `ring = "0.17"`（及上面两行注释；内核本来就依赖 0.17.14，不会多一份），`[dev-dependencies]` 里 `rustls` 的 features 加 `"tls12"`；`[features]` 里从 `# [会话1/BoringSSL]` 注释到 `p_net_ssl_impl` 的整段。（2026-12-22 合进 naive 工作树后：`p_net_ssl_impl` 并进 `p_net_ssl`，`p_bssl_all` 已进 `p_all`。）
-- `src/internal/mod.rs`：`#[cfg(any(feature = "p_bssl_internal", feature = "p_pki_der"))] pub mod boringssl;` 两行。
-- `src/internal/boringssl/mod.rs`：`crypto`、`ssl` 两项（`pki` 归会话 2）。
-- `src/internal/net/ssl/mod.rs`：开头的 `#![allow(unexpected_cfgs)]`（`p_quic_crypto`、`p_quic_core` 定义后删掉）；从「下面是 BoringSSL 握手接线层」到文件末尾。
-- `licenses/boringssl.txt`：新增（照抄 Go 基线的同名文件）。
-- `Cargo.lock`：因 `ring` 重新生成。
 
 ## 约定
 
@@ -152,7 +143,7 @@ Go 基线的 `ssl` 包是 BoringSSL 逻辑加上 Go 的习惯（`error` 值、`c
 | `crypto/hkdf` 失败 | 返回 `nil` | `None`；长度 0 是 `Some(vec![])`；`tls1_prf` 不会失败 | 长度用 `usize`，表示不出负数 |
 | `fipsmodule/hmac` 判断哈希是否更换 | C 比 `EVP_MD` 指针 | 比哈希对象的具体类型 | Rust 函数指针地址不可靠 |
 | `fipsmodule/{sha,hmac}` | Go 标准库 | 从 C 补翻；去掉 FIPS service indicator、汇编分支 | Rust 无对应物；首版不含汇编 |
-| `fipsmodule/aes` | Go 标准库（有硬件加速） | 从 C 补翻 `nohw` 位切片实现、GCM / CBC / CTR；不翻 `hwaes` / `vpaes` / `bsaes` / 汇编 / SSE2 | 不含汇编，约 200 MB/s。非测试代码里只剩 CBC 套件和 QUIC 的包头保护用它；GCM 改用 ring，见下 |
+| `fipsmodule/aes` | Go 标准库（有硬件加速） | 从 C 补翻 `nohw` 位切片实现、GCM / CBC / CTR；不翻 `hwaes` / `vpaes` / `bsaes` / 汇编 / SSE2 | 不含汇编，约 200 MB/s。非测试代码里只剩 CBC 套件用它；GCM 与 QUIC 的包头保护改用 ring，见下 |
 | `fipsmodule/aes` 原地与双缓冲区 | C 允许 `in == out` | 以 `*_in_place` 为主体，双缓冲区版先复制 | Rust 借用规则 |
 | `fipsmodule/aes` CBC 长度、GCM 超长 | C 只在 debug 断言；超长时不写 `out` | release 也断言；失败时清零 `out` | 免得留下明文副本 |
 | 密钥对象析构 | 不清 | `AesKey`、`Gcm128Key`、`AeadChaCha20Poly1305`、`PrivateKey768`、`BigNum`、`EcdhPrivateKey`、CBC `Context` 析构清零；**ring 的 `LessSafeKey` 不清** | C 的 `OPENSSL_free` 会清；ring 没有提供清零 |
@@ -310,7 +301,7 @@ Rust 侧新增：`mod.rs`；`key_schedule_test.rs`、`ssl_key_share_test.rs`（�
 | `ssl_client_socket_impl_io.go` | `ssl_client_socket_impl_native_io.rs` | 同上；Go 的 `Conn` 在这里叫 `SslClientSocketImpl` |
 | `ssl_client_socket.go` 的 `CreateSSLClientSocket` | `native_client_context.rs` 的 `create_ssl_client_socket` | 接口本身用第一期的 |
 | `next_proto.go`、`ssl_cipher_suite_names.go`、`ssl_client_socket.go`、`ssl_config.go`、`ssl_connection_status_flags.go`、`ssl_info.go` | 第一期已翻 | 直接用 |
-| `proof_verifier_chromium.go`、`quic_chromium_client_session.go`、`quic_session_pool.go`、`tls_client_connection.go`、`tls_client_handshaker.go` | 同名 `.rs` | QUIC 胶水，还要 `p_quic_crypto`（会话 3 定义）才编译 |
+| `proof_verifier_chromium.go`、`quic_chromium_client_session.go`、`quic_session_pool.go`、`tls_client_connection.go`、`tls_client_handshaker.go` | 同名 `.rs` | QUIC 胶水，还要 `p_quic_crypto` 才编译 |
 | 无 | `native_host_tls.rs` | `impl HostTls for NativeClientContext`：第一期的 `ClientContext` 不改就能用上这套握手 |
 | 无 | `interop_test.rs`、`native_host_tls_test.rs`、`cert_compression_test.rs`、`quic_crypto_config_test.rs` | 真实 TCP 互通与导出 ClientHello（`#[ignore]`，手动用）；适配器；证书压缩；QUIC 胶水 |
 

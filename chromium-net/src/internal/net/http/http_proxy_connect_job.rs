@@ -12,14 +12,14 @@ use std::rc::{Rc, Weak};
 use super::*;
 use crate::internal::base::TimeDelta;
 use crate::internal::net::base::{self, CompletionOnceCallback, StreamSocket};
-use crate::internal::net::{http2, socket, spdy, ssl};
+use crate::internal::net::{http2, http3, socket, spdy, ssl};
 use crate::internal::url;
 
 pub(super) const MOBILE: bool = cfg!(any(target_os = "android", target_os = "ios"));
 
-/// kHttpProxyConnectJobTunnelTimeout starts after the TCP/TLS connection. It
-/// is unrelated to NaiveConfig's tunnel-timeout, which limits the lifetime of
-/// a network partition.
+/// kHttpProxyConnectJobTunnelTimeout starts after the TCP/TLS connection
+/// or before requesting the QUIC session. It is unrelated to NaiveConfig's
+/// tunnel-timeout, which limits the lifetime of a network partition.
 pub(super) fn http_proxy_connect_job_tunnel_timeout() -> TimeDelta {
     if MOBILE {
         return TimeDelta::from_seconds(10);
@@ -52,7 +52,7 @@ impl HttpProxySocketParams {
 }
 
 /// STATE_RESTART_WITH_AUTH is left out: a fixed proxy has no interactive auth
-/// callback. The QUIC states belong to the second phase of the port.
+/// callback.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum HttpProxyConnectState {
     BeginConnect,
@@ -62,6 +62,9 @@ pub(super) enum HttpProxyConnectState {
     HttpProxyConnectComplete,
     SpdyProxyCreateStream,
     SpdyProxyCreateStreamComplete,
+    QuicProxyCreateSession,
+    QuicProxyCreateStream,
+    QuicProxyCreateStreamComplete,
     None,
 }
 use HttpProxyConnectState as State;
@@ -101,6 +104,8 @@ pub(super) struct HttpProxyConnectJob {
     pub(super) nested_socket: RefCell<Option<NestedSocket>>,
     pub(super) transport_socket: RefCell<Option<Rc<dyn StreamSocket>>>,
     pub(super) spdy_stream_request: RefCell<Option<Rc<dyn spdy::StreamRequest>>>,
+    pub(super) quic_session_request: RefCell<Option<Rc<http3::SessionRequest>>>,
+    pub(super) quic_session: RefCell<Option<Rc<http3::SessionHandle>>>,
     pub(super) http_auth_controller: Rc<AuthController>,
 
     pub(super) session: Rc<NetworkSession>,
@@ -139,6 +144,8 @@ impl HttpProxyConnectJob {
             nested_socket: RefCell::new(None),
             transport_socket: RefCell::new(None),
             spdy_stream_request: RefCell::new(None),
+            quic_session_request: RefCell::new(None),
+            quic_session: RefCell::new(None),
             http_auth_controller,
             session: session.clone(),
             state,
@@ -183,6 +190,9 @@ impl HttpProxyConnectJob {
                 State::HttpProxyConnectComplete => self.do_http_proxy_connect_complete(rv),
                 State::SpdyProxyCreateStream => self.do_spdy_proxy_create_stream(),
                 State::SpdyProxyCreateStreamComplete => self.do_spdy_proxy_create_stream_complete(rv),
+                State::QuicProxyCreateSession => self.do_quic_proxy_create_session(),
+                State::QuicProxyCreateStream => self.do_quic_proxy_create_stream(rv),
+                State::QuicProxyCreateStreamComplete => self.do_quic_proxy_create_stream_complete(rv),
                 State::None => return base::ERR_FAILED,
             };
             if rv == base::ERR_IO_PENDING || self.next_state.get() == State::None {
@@ -194,12 +204,15 @@ impl HttpProxyConnectJob {
     fn do_begin_connect(&self) -> i32 {
         self.connect_job.reset_timer(alternate_nested_connection_timeout());
         match self.get_proxy_server_scheme() {
+            base::ProxyScheme::SchemeQUIC => {
+                self.next_state.set(State::QuicProxyCreateSession);
+                self.state.establishing_proxy_tunnel();
+                base::OK
+            }
             base::ProxyScheme::SchemeHTTP | base::ProxyScheme::SchemeHTTPS => {
                 self.next_state.set(State::TransportConnect);
                 base::OK
             }
-            // QUIC is the second phase of the port. The configuration
-            // already refuses it.
             _ => base::ERR_UNEXPECTED,
         }
     }
@@ -336,6 +349,65 @@ impl HttpProxyConnectJob {
             .expect("completed stream request without a stream");
         let socket = SpdyProxyClientSocket::new(
             stream,
+            self.params.proxy_chain.clone(),
+            self.params.proxy_chain_index,
+            self.params.endpoint.clone(),
+            self.http_auth_controller.clone(),
+            self.session.context.proxy_delegate.clone(),
+        );
+        self.transport_socket.replace(Some(socket.clone()));
+        socket.connect(self.io_callback())
+    }
+
+    fn do_quic_proxy_create_session(&self) -> i32 {
+        self.reset_tunnel_timer();
+        self.next_state.set(State::QuicProxyCreateStream);
+        let Some(pool) = &self.session.quic_session_pool else {
+            return base::ERR_UNEXPECTED;
+        };
+        let proxy_server = self.params.proxy_server().host_port_pair();
+        let request = http3::SessionRequest::new(pool);
+        self.quic_session_request.replace(Some(request.clone()));
+        let quic_proxies = self.params.proxy_chain.prefix(self.params.proxy_chain_index);
+        // The checking constructor receives HostPortPair::host(), including
+        // bare IPv6, not the bracketed serialization used in the proxy URL.
+        let destination = url::checked_https_origin(&proxy_server.host, proxy_server.port);
+        request.request(
+            destination,
+            quic_proxies,
+            self.params.network_anonymization_key.clone(),
+            &make_proxy_url(self.params.proxy_server()),
+            self.io_callback(),
+        )
+    }
+
+    fn do_quic_proxy_create_stream(&self, result: i32) -> i32 {
+        let request = self.quic_session_request.take();
+        if result != base::OK {
+            return result;
+        }
+        self.next_state.set(State::QuicProxyCreateStreamComplete);
+        let Some(quic_session) = request.and_then(|request| request.release_session_handle()) else {
+            return base::ERR_CONNECTION_CLOSED;
+        };
+        self.quic_session.replace(Some(quic_session.clone()));
+        quic_session.request_stream(self.io_callback())
+    }
+
+    fn do_quic_proxy_create_stream_complete(&self, result: i32) -> i32 {
+        if result != base::OK {
+            return result;
+        }
+        self.next_state.set(State::HttpProxyConnectComplete);
+        let quic_session = self.quic_session.take().expect("completed stream request without a session");
+        let quic_stream = quic_session.release_stream();
+        let rv = spdy::QUICClientStream::set_priority(&*quic_stream, spdy::DEFAULT_PRIORITY);
+        if rv != base::OK {
+            spdy::QUICClientStream::close(&*quic_stream);
+            return rv;
+        }
+        let socket = QuicProxyClientSocket::new(
+            quic_stream,
             self.params.proxy_chain.clone(),
             self.params.proxy_chain_index,
             self.params.endpoint.clone(),

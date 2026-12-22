@@ -462,7 +462,7 @@ impl Proxy {
                 p.kind,
                 Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
             ))
-            || p.naive.as_ref().is_some_and(|n| n.https());
+            || p.naive.as_ref().is_some_and(|n| n.tls());
         if matches!(
             p.kind,
             Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
@@ -1231,10 +1231,14 @@ impl Config {
         self.groups.resolve(name.to_owned(), &self.targets, false)
     }
     pub fn packet_parent(&self, node: &Proxy) -> io::Result<Target> {
-        let Some(parent) = &node.dialer else {
-            return Ok(Target::Direct);
-        };
-        match self.target(parent) {
+        match &node.dialer {
+            Some(parent) => self.packet_hop(self.target(parent)),
+            None => Ok(Target::Direct),
+        }
+    }
+    /// 拿一个前置节点来承载 UDP：它自己不能再有前置
+    pub fn packet_hop(&self, parent: Option<Target>) -> io::Result<Target> {
+        match parent {
             Some(Target::Direct) => Ok(Target::Direct),
             Some(Target::Proxy(i))
                 if self.proxies[i].dialer.is_none()

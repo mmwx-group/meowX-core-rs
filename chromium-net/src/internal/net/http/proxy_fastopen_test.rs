@@ -1,6 +1,6 @@
 // Rust translation of naiveproxy-go e610e492 internal/net/http/proxy_fastopen_test.go.
 //
-// The h3 cases wait for the QUIC proxy socket of the second phase. A socket
+// The h3 cases are in quic_proxy_client_socket_test.rs. A socket
 // refused after Fast Open reports one error, the cause, where Go joins it with
 // ERR_SOCKET_NOT_CONNECTED (see fastopen.rs).
 
@@ -56,7 +56,8 @@ fn test_fast_open_pending_and_late_io() {
     }
 }
 
-// The QUIC half of the Go test is left out. ReadHeadersPending is private:
+// The QUIC half of the Go test is in quic_proxy_client_socket_test.rs.
+// ReadHeadersPending is private:
 // a value of false keeps the last callback from being taken for a stray one.
 #[test]
 fn test_fast_open_read_headers_optional() {

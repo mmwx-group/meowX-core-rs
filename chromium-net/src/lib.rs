@@ -4,6 +4,8 @@
 pub mod internal;
 #[cfg(feature = "p_naive")]
 mod client;
+#[cfg(all(test, feature = "p_naive"))]
+mod client_quic_test;
 #[cfg(feature = "p_naive")]
 mod transport;
 

@@ -14,15 +14,16 @@ use crate::transport::{Host, NetworkThread};
 
 pub use crate::internal::net::tools::naive::TunnelStream;
 
-/// The transport to the proxy. QUIC is the second phase of the port.
+/// The transport to the proxy. QUIC carries HTTP/3 over a connected UDP socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Protocol {
     #[default]
     Https,
     Http,
+    Quic,
 }
 
-/// How the certificate of an HTTPS proxy is judged.
+/// How the certificate of an HTTPS or QUIC proxy is judged.
 #[derive(Clone)]
 pub enum Trust {
     /// The compiled Chrome Root Store and these additional roots (PEM or DER).
@@ -75,16 +76,16 @@ pub struct Config {
     /// Limits tunnel inactivity, in seconds. Zero selects 10 minutes (5 on
     /// Android). Cleanup runs once per minute.
     pub idle_timeout: i32,
-    /// The HTTPS partition lifetime in seconds. Zero selects 30 minutes (10
-    /// on Android). Expired partitions rotate on their next use and keep
-    /// existing streams with a shorter idle limit.
+    /// The HTTPS or QUIC partition lifetime in seconds. Zero selects 30
+    /// minutes (10 on Android). Expired partitions rotate on their next use
+    /// and keep existing streams with a shorter idle limit.
     pub tunnel_timeout: i32,
 
     /// HTTP ignores this field.
     pub trust: Trust,
-    /// Whether the host's resolver supplies an ECHConfigList. HTTPS then
-    /// requires ECH and cleartext HTTP is invalid. Otherwise the client keeps
-    /// NaiveProxy's default ECH GREASE behavior.
+    /// Whether the host's resolver supplies an ECHConfigList. HTTPS and QUIC
+    /// then require ECH and cleartext HTTP is invalid. Otherwise the client
+    /// keeps NaiveProxy's default ECH GREASE behavior.
     pub ech: bool,
 }
 
@@ -148,7 +149,7 @@ impl Client {
     pub fn new(cfg: &Config, host: impl FnOnce() -> Host + Send + 'static) -> Result<Client, &'static str> {
         Ok(Client {
             settings: cfg.settings()?,
-            tls: (cfg.protocol == Protocol::Https).then(|| Tls { trust: cfg.trust.clone(), ech: cfg.ech }),
+            tls: (cfg.protocol != Protocol::Http).then(|| Tls { trust: cfg.trust.clone(), ech: cfg.ech }),
             host: Mutex::new(Some(Box::new(host))),
             proxy: OnceLock::new(),
         })
@@ -211,6 +212,7 @@ impl Config {
         let scheme = match self.protocol {
             Protocol::Https => "https",
             Protocol::Http => "http",
+            Protocol::Quic => "quic",
         };
         let address = HostPortPair { host: self.server_name.clone(), port: self.port };
         naive::Options {
