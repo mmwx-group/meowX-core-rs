@@ -645,6 +645,7 @@ pub(super) fn network_context(
         chain: base::direct_proxy_chain(),
         cert_verifier: None,
         ssl_config_service: None,
+        origins_to_force_quic_on: Default::default(),
     }
 }
 
@@ -2248,6 +2249,7 @@ fn test_client(conns: mpsc::UnboundedSender<DuplexStream>, alive: Arc<()>) -> cr
                 })
             }),
         },
+        datagram: None,
     };
     crate::Client::new(&config, host).unwrap()
 }

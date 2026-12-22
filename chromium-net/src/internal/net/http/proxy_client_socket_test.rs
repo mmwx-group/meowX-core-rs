@@ -1,10 +1,8 @@
 // Rust translation of naiveproxy-go e610e492 internal/net/http/proxy_client_socket_test.go.
 //
 // The first part holds the helpers which Go shares with the other tests of the
-// package. The QUIC proxy socket belongs to the second phase of the port, so
-// the QUIC half of each table and the tests which only cover it are absent:
-// TestQUICProxyConnectDetachedHandle, TestQuicFastOpenSynchronousReply and
-// TestFastOpen/quic.
+// package. The QUIC half of each table and the tests which only cover it are
+// in quic_proxy_client_socket_test.rs.
 //
 // Go's tests read fields of the sockets. They are private to their modules
 // here, so the same states are told apart by what the socket does in them.

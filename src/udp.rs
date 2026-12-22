@@ -458,7 +458,7 @@ pub(crate) fn packet_channel<'a, N: Network>(
     })
 }
 /// 发往 [ip] 的直连 UDP socket：按地址族开 v4 / v6，绑物理网卡
-fn protected_socket_to(net: &impl Network, ip: std::net::IpAddr) -> io::Result<UdpSocket> {
+pub(crate) fn protected_socket_to(net: &impl Network, ip: std::net::IpAddr) -> io::Result<UdpSocket> {
     let raw = std::net::UdpSocket::bind(if ip.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" })?;
     raw.set_nonblocking(true)?;
     net.protect_to(crate::socket::handle(&raw), ip)?;

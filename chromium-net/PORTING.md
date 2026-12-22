@@ -17,12 +17,13 @@ Go 基线是把 C++ 逐文件翻成 Go，本 crate 再把 Go 逐文件翻成 Rus
 - 已有：走 HTTPS 的 naive（TLS 之上 HTTP/2 CONNECT，带 HTTP/1.1 CONNECT 回退）与明文 `http`；
   TLS 是 BoringSSL 的移植（`internal/boringssl`、`internal/net/ssl`，说明见 `PORTING-boringssl.md`），
   证书由 Chromium 的校验器与 Chrome 根证书库判断（`internal/net/cert`，说明见 `PORTING_CERT.md`）。
-- 还没有：QUIC / HTTP/3（`internal/quiche/quic`、`internal/net/http3`、`quic_proxy_client_socket`），由 QUIC 工作树移植。
+- 已有：走 QUIC 的 naive（HTTP/3 CONNECT；`internal/quiche/quic`、`internal/net/http3`、`internal/net/quic`、
+  `net/http/quic_proxy_client_socket`，说明见 `src/internal/quiche/quic/PORTING.md`）。
 - brotli / zstd / zlib 解码用现成 crate（`brotli-decompressor`、`ruzstd`、`flate2`），不翻译 `internal/{brotli,zstd,zlib}`。
 
-## 公用文件（合并别的工作树时看这里）
+## 编译开关
 
-`Cargo.toml` 的 `p_*` 特性只在移植期间用：各模块能单独编译，互不拖累。QUIC 工作树还按这些名字开关，等它合回来再收掉。现有的开关：
+`Cargo.toml` 的 `p_*` 特性是移植期间留下的：各模块能单独编译，互不拖累。默认全开（`p_all`），平时用不着管。现有的开关：
 
 | 特性 | 目录 | 说明 |
 |---|---|---|
@@ -40,6 +41,7 @@ Go 基线是把 C++ 逐文件翻成 Go，本 crate 再把 Go 逐文件翻成 Rus
 | `p_net_socket` | `net/socket` | 2026-12-22 从 `p_net` 拆出 |
 | `p_net_http_core` | `net/http` 的头、认证、HTTP/1 流解析 | 2026-12-22 从 `p_net` 拆出 |
 | `p_net_http2` | `net/http2` | 2026-12-22 从 `p_net` 拆出 |
+| `p_quic_*` `p_qpack` `p_h3*` `p_net_quic` `p_net_http3` | `quiche/quic`、`net/quic`、`net/http3`、`net/http/quic_proxy_client_socket` | `p_quic_all` 是全部 |
 | `p_net` | `net/http` 其余文件（会话、代理连接任务、代理套接字） | |
 | `p_embedder` | `components/embedder_support` | 2026-12-22 从 `p_naive` 拆出 |
 | `p_naive_padding` | `net/tools/naive` 的填充帧与应用侧连接 | 不依赖会话与连接池；`internal/net/mod.rs` 里 `tools` 由它打开 |
@@ -172,7 +174,7 @@ Chromium 的网络对象全活在一条序列上，互相持有指针、互相�
 | `net/filter/` | 解码器用现成 crate，对合法输入逐字节一致（692 组、57409 步与 Go 的摘要相同）。只对损坏的输入有差别：个别情况下报错位置或已消费字节数不同，zstd 的超大窗口检查没有翻译 |
 | `net/tools/naive/naive_connection.rs` | 拉 / 推两个方向用循环代替递归；每条连接一个下行读缓冲；填充帧在缓冲里原地解 |
 | `net/tools/naive/naive_proxy.rs` | 拨号请求排队等 Accept，代替 Go 的 channel；取消经 oneshot |
-| `client.rs`、`transport.rs` | 所有客户端共用一条网络线程，各有自己的任务队列；对外给 `TunnelStream`（`AsyncRead` + `AsyncWrite`），代替 `net.Conn`；超时以秒为单位；没有 QUIC 分支 |
+| `client.rs`、`transport.rs` | 所有客户端共用一条网络线程，各有自己的任务队列；对外给 `TunnelStream`（`AsyncRead` + `AsyncWrite`），代替 `net.Conn`；超时以秒为单位；UDP 拨号另走 `Host::datagram`，只有 `Protocol::Quic` 需要 |
 | `net/cert/cert_verifier.rs`、`caching_cert_verifier.rs` | 多了内核要的两样，Chromium 没有：`with_additional_roots`（Chrome 根证书库之外再信任整份配置里的 `tls.custom-certificates`）、`leaf_only`（证书指纹固定 / 跳过校验，只看叶证书，握手签名照验） |
 | `client.rs` `Config::trust`、`Config::ech` | 代替 Go 的 `RootCAs`、`ResolveECH`；设了 `ech` 时同 Go，必须协商出 ECH |
 
@@ -180,7 +182,6 @@ Chromium 的网络对象全活在一条序列上，互相持有指针、互相�
 
 | 测试 | 原因 |
 |---|---|
-| `net/http` 的 `TestQUICProxyConnectDetachedHandle`、`TestQuicFastOpenSynchronousReply`，以及 `TestFastOpen/quic` 等 7 个用例里 QUIC 的那一半 | 还没有 QUIC |
 | `net/http2/tls_interop_test` 的真实 TLS 与 Python hyper-h2 对端 | 依赖外部进程，改成内存管道加回显对端 |
 | 各参考测试里对外部 C++ 程序的调用 | Go 里没设环境变量时也跳过；期望摘要照用 |
 | `net/tools/naive` 的三个参考测试对外部 C++ 程序的调用 | 改成与 Go 基线输出的 SHA-256 比对，五组输入（约 2.9 万个）全部一致；User-Agent 随内核变化的 6 个用例改为逐字比对 |
@@ -265,6 +266,31 @@ AEAD 单列（16 KiB 一条，ms/GiB）：加密 133、解密 144，与直接调
 
 所有 naive 客户端共用一条网络线程。手机上没有实测。
 
+## QUIC 的端到端结果
+
+2026-12-22，本机，服务端是同一个 mihomo 的 naive 入站（`network: [tcp, udp]`），参考客户端是同一份 mihomo 的 `protocol: quic`。
+
+**互通**（21 个用例）：直连、socks5 前置（UDP）、自定义 SNI、`ca`、整份配置的 `tls.custom-certificates`、指纹固定、跳过校验、ECH 都通；
+线路上有 1% 的包被翻转比特、3% 丢包加 3% 乱序时下载内容仍正确。96 MiB 下载与 64 MiB 上传校验和一致，120 条并发隧道全部成功，
+UDP over TCP v1 / v2、服务端重启与冻结后恢复正常。
+
+**该失败的都失败**：不受信任的证书、伪造的 CA、主机名不符、指纹不符、ECH 过期 / 外层证书不符 / 服务端不支持 ECH、密码错误、前置节点不支持 UDP。
+
+**证书错误不分原因**：Chromium 的 QUIC 握手失败一律是 `ERR_QUIC_PROTOCOL_ERROR`。Go 把校验结果写在 `error` 链的文字里，
+这里只有错误码，所以内核给的是一条合并的提示（证书不可信、域名不符，或服务端的 QUIC 有问题）。
+
+**吞吐**，MiB/s，两个客户端同时跑，取中位数（机器上还有别的任务，单次波动约 ±15%）：
+
+| 线路 | 下载：参考 / 本 crate | 上传：参考 / 本 crate |
+|---|---|---|
+| 本机回环 | 117 / 118 | 120 / 140 |
+| 往返 20 ms，丢 1% | 0.91 / 1.03 | 1.44 / 1.42 |
+| 往返 5 ms，丢 1% | 3.39 / 3.38 | 5.30 / 5.10 |
+| 往返 2 ms，丢 3%、乱序 3% | 2.53 / 2.13 | 4.34 / 4.33 |
+
+**定时器精度**：tokio 的定时器按毫秒取整，发包节奏比 Go 的粗。试过让 3 ms 以内的等待改成自旋，往返 5 ms、丢 1% 时下载从 3.38 升到 3.87，
+上传从 5.10 升到 5.74；代价是等待期间占满一个核，手机上不划算，没有采用。上表最后一行下载慢 16%，应当也与此有关，没有单独验证。
+
 ## 文件对应表
 
 路径规则：`internal/<目录>/<名字>.go` ↔ `src/internal/<目录>/<名字>.rs`，下表按目录列出名字（`*` 是测试）。
@@ -277,10 +303,12 @@ AEAD 单列（16 KiB 一条，ms/GiB）：加密 133、解密 144，与直接调
 | `modp_b64` | 2 | 58 → 64 | `modp_b64` `modp_b64_data` |
 | `net/base` | 34 | 2881 → 3576 | `auth` `auth_test`* `ech_mode` `gurl_test`* `host_port_pair` `io_buffer` `io_buffer_test`* `ip_address` `ip_address_test`* `load_states` `lookup_string_in_fixed_set` `net_error_list` `net_errors` `net_errors_errno` `net_errors_errno_test`* `net_errors_native` `net_errors_other` `net_errors_posix` `net_errors_system` `net_errors_win` `net_string_util_icu_alternatives_dummy` `network_anonymization_key` `priority_queue` `priority_queue_test`* `proxy_chain` `proxy_chain_test`* `proxy_server` `proxy_string_util` `registry_controlled_domain` `registry_controlled_domain_test`* `stream_socket_io` `url_util` `url_util_io` `url_util_test`* |
 | `net/filter` | 7 | 829 → 2138 | `brotli_source_stream` `filter_source_stream` `filter_source_stream_test`* `gzip_header` `gzip_source_stream` `source_stream` `zstd_source_stream` |
-| `net/http` | 49 | 6792 → 9994 | `client_socket_handle` `client_socket_pool_manager` `connect_fuzz_test`* `connect_job_params_factory` `connect_job_params_factory_test`* `fastopen` `http_auth` `http_auth_cache` `http_auth_cache_test`* `http_auth_challenge_tokenizer` `http_auth_controller` `http_auth_handler` `http_auth_handler_basic` `http_auth_handler_digest` `http_auth_handler_factory` `http_auth_handler_ntlm` `http_auth_handler_ntlm_portable` `http_auth_multi_round_parse` `http_auth_ntlm_mechanism` `http_auth_reference_test`* `http_auth_scheme` `http_auth_test`* `http_connection_info` `http_headers_test`* `http_network_session` `http_network_session_io` `http_proxy_client_socket` `http_proxy_connect_job` `http_proxy_connect_job_io` `http_proxy_connect_job_test`* `http_request_headers` `http_request_info` `http_response_headers` `http_response_info` `http_stream_parser` `http_stream_parser_test`* `http_util` `http_util_test`* `http_version` `proxy_client_socket` `proxy_client_socket_test`* `proxy_fastopen_test`* `reference_test`* `session_pool_test`* `spdy_http_utils` `spdy_http_utils_test`* `spdy_proxy_client_socket` `stream_reference_test`* `structured_headers` |
+| `net/http` | 51 | 7222 → 11115 | `client_socket_handle` `client_socket_pool_manager` `connect_fuzz_test`* `connect_job_params_factory` `connect_job_params_factory_test`* `fastopen` `http_auth` `http_auth_cache` `http_auth_cache_test`* `http_auth_challenge_tokenizer` `http_auth_controller` `http_auth_handler` `http_auth_handler_basic` `http_auth_handler_digest` `http_auth_handler_factory` `http_auth_handler_ntlm` `http_auth_handler_ntlm_portable` `http_auth_multi_round_parse` `http_auth_ntlm_mechanism` `http_auth_reference_test`* `http_auth_scheme` `http_auth_test`* `http_connection_info` `http_headers_test`* `http_network_session` `http_network_session_io` `http_proxy_client_socket` `http_proxy_connect_job` `http_proxy_connect_job_io` `http_proxy_connect_job_test`* `http_request_headers` `http_request_info` `http_response_headers` `http_response_info` `http_stream_parser` `http_stream_parser_test`* `http_util` `http_util_test`* `http_version` `proxy_client_socket` `proxy_client_socket_test`* `proxy_fastopen_test`* `quic_proxy_client_socket` `quic_proxy_client_socket_test`* `reference_test`* `session_pool_test`* `spdy_http_utils` `spdy_http_utils_test`* `spdy_proxy_client_socket` `stream_reference_test`* `structured_headers` |
 | `net/http/httputil` | 1 | 65 → 89 | `http_util` |
 | `net/http/serverproperties` | 3 | 328 → 506 | `broken_alternative_services` `http_server_properties` `http_server_properties_test`* |
 | `net/http2` | 23 | 6374 → 8212 | `http_network_session` `http_server_properties_test`* `spdy_chromium_flow_test`* `spdy_flow_control_test`* `spdy_fragmentation_test`* `spdy_proxy_client_socket` `spdy_proxy_client_socket_io` `spdy_proxy_client_socket_io_test`* `spdy_proxy_client_socket_test`* `spdy_read_loop_test`* `spdy_session` `spdy_session_frames` `spdy_session_io` `spdy_session_key` `spdy_session_pool` `spdy_session_pool_test`* `spdy_session_request` `spdy_session_test`* `spdy_stream` `spdy_stream_test`* `spdy_write_queue` `spdy_write_queue_test`* `tls_interop_test`* |
+| `net/http3` | 19 | 5734 → 5846 | `http3_interop_test`* `quic_chromium_client_session` `quic_chromium_client_session_io` `quic_chromium_client_session_stream_request` `quic_chromium_client_stream` `quic_chromium_client_stream_io` `quic_chromium_client_stream_io_test`* `quic_chromium_client_stream_test`* `quic_clock_skew_detector` `quic_session_attempt` `quic_session_attempt_test`* `quic_session_pool` `quic_session_pool_crypto` `quic_session_pool_crypto_test`* `quic_session_pool_direct_job` `quic_session_pool_io` `quic_session_pool_job` `quic_session_pool_test`* `quic_stream_flow_test`* |
+| `net/quic` | 2 | 40 → 39 | `quic_session_alias_key` `quic_session_key` |
 | `net/socket` | 20 | 3393 → 5123 | `client_socket_handle` `client_socket_handle_test`* `client_socket_pool` `client_socket_pool_manager` `client_socket_pool_manager_impl` `client_socket_pool_manager_impl_test`* `connect_job` `connect_job_io` `connect_job_test`* `socket_pool_additional_capacity` `ssl_connect_job` `ssl_connect_job_retry_test`* `ssl_connect_job_test`* `tcp_connect_job` `tcp_connect_job_connector` `transport_client_socket_pool` `transport_client_socket_pool_group` `transport_client_socket_pool_idle` `transport_client_socket_pool_io` `transport_client_socket_pool_test`* |
 | `net/spdy` | 13 | 1151 → 1769 | `alps_decoder` `buffered_spdy_framer` `header_coalescer` `http2_priority_dependencies` `protocol_test`* `quic_http_utils` `request_priority` `session` `spdy_buffer` `spdy_buffer_producer` `spdy_buffer_test`* `spdy_http_utils` `spdy_read_queue` |
 | `net/ssl` | 10 | 1465 → 786 | `next_proto` `ssl_cipher_suite_names` `ssl_client_context` `ssl_client_socket` `ssl_client_socket_impl_io` `ssl_client_socket_impl_test`* `ssl_config` `ssl_connection_status_flags` `ssl_connection_status_flags_test`* `ssl_info` |
@@ -289,6 +317,10 @@ AEAD 单列（16 KiB 一条，ms/GiB）：加密 133、解密 144，与直接调
 | `quiche/http2` | 13 | 2920 → 4058 | `chromium_framer_test`* `header_validator` `http2_frame_decoder_adapter` `spdy_alt_svc_wire_format` `spdy_alt_svc_wire_format_test`* `spdy_frame_builder` `spdy_frame_builder_test`* `spdy_framer` `spdy_framer_error` `spdy_framer_test`* `spdy_no_op_visitor` `spdy_protocol` `spdy_protocol_test`* |
 | `quiche/http2/decoder` | 25 | 1989 → 2898 | `altsvc_payload_decoder` `continuation_payload_decoder` `data_payload_decoder` `decode_buffer` `decode_buffer_test`* `decode_http2_structures` `decode_status` `frame_decoder_state` `goaway_payload_decoder` `headers_payload_decoder` `http2_constants` `http2_constants_test`* `http2_frame_decoder` `http2_frame_decoder_listener` `http2_frame_decoder_test`* `http2_structure_decoder` `http2_structures` `ping_payload_decoder` `priority_payload_decoder` `priority_update_payload_decoder` `push_promise_payload_decoder` `rst_stream_payload_decoder` `settings_payload_decoder` `unknown_payload_decoder` `window_update_payload_decoder` |
 | `quiche/http2/hpack` | 33 | 3653 → 5216 | `chunked_queue` `hpack_block_decoder` `hpack_codec_test`* `hpack_constants` `hpack_decoder` `hpack_decoder_adapter` `hpack_decoder_listener` `hpack_decoder_state` `hpack_decoder_string_buffer` `hpack_decoder_tables` `hpack_decoding_error` `hpack_encoder` `hpack_entry` `hpack_entry_decoder` `hpack_entry_decoder_listener` `hpack_entry_type_decoder` `hpack_header_table` `hpack_header_table_test`* `hpack_huffman_decoder` `hpack_huffman_encoder` `hpack_output_stream` `hpack_static_table` `hpack_string_decoder` `hpack_string_decoder_listener` `hpack_varint_decoder` `hpack_varint_encoder` `hpack_whole_entry_buffer` `hpack_whole_entry_listener` `http2_hpack_constants` `huffman_decoder_tables` `huffman_spec_tables` `no_op_headers_handler` `tables` |
+| `quiche/quic/core` | 148 | 36590 → 41425 | `aead_base_crypter` `aes_base_crypter` `cell_ext` `chacha_base_crypter` `congestion_control_test`* `crypto_utils` `crypto_utils_test`* `cubic_bytes` `datagram_socket_io` `general_loss_algorithm` `hybrid_slow_start` `loss_detection_interface` `pacing_sender` `priority_write_scheduler` `priority_write_scheduler_test`* `prr_sender` `quic_ack_frame` `quic_ack_frame_test`* `quic_alarm` `quic_alarm_reference_test`* `quic_bandwidth` `quic_chaos_protector` `quic_chaos_protector_test`* `quic_chromium_alarm_factory` `quic_chromium_client_session` `quic_chromium_client_session_path` `quic_chromium_client_stream` `quic_chromium_client_stream_stop_test`* `quic_chromium_packet_reader` `quic_chromium_packet_reader_io` `quic_chromium_packet_reader_test`* `quic_chromium_packet_writer` `quic_chromium_packet_writer_io` `quic_chromium_packet_writer_test`* `quic_coalesced_packet` `quic_config` `quic_config_test`* `quic_connection` `quic_connection_alarms` `quic_connection_alarms_test`* `quic_connection_close_frame` `quic_connection_config` `quic_connection_flusher` `quic_connection_id` `quic_connection_id_manager` `quic_connection_path` `quic_connection_receive` `quic_connection_stats` `quic_connection_test`* `quic_connection_timeouts` `quic_connection_write` `quic_constants` `quic_context` `quic_control_frame_manager` `quic_controllers_test`* `quic_crypto_client_stream` `quic_crypto_stream` `quic_crypto_stream_test`* `quic_data_reader` `quic_data_writer` `quic_error` `quic_error_codes` `quic_error_tables` `quic_flow_controller` `quic_frame` `quic_framer` `quic_framer_close` `quic_framer_decrypt` `quic_framer_header` `quic_framer_read` `quic_framer_test`* `quic_framer_write` `quic_idle_network_detector` `quic_inlined_string_view` `quic_interop_test`* `quic_interval_deque` `quic_interval_deque_test`* `quic_interval_set` `quic_interval_set_test`* `quic_migration_concurrency_test`* `quic_network_blackhole_detector` `quic_packet_creator` `quic_packet_creator_path` `quic_packet_creator_test`* `quic_packet_flusher` `quic_packet_flusher_test`* `quic_packet_number` `quic_packets` `quic_packets_test`* `quic_path_validator` `quic_path_validator_test`* `quic_ping_manager` `quic_port_migration_caddy_test`* `quic_received_packet_manager` `quic_received_packet_manager_test`* `quic_sent_packet_manager` `quic_sent_packet_manager_test`* `quic_session` `quic_session_config` `quic_session_config_test`* `quic_session_io` `quic_session_pool` `quic_session_pool_test`* `quic_session_saved_config` `quic_session_test`* `quic_spdy_session` `quic_spdy_stream` `quic_spdy_stream_test`* `quic_stream` `quic_stream_buffer_test`* `quic_stream_id_manager` `quic_stream_io` `quic_stream_io_test`* `quic_stream_peek_test`* `quic_stream_priority` `quic_stream_reset_test`* `quic_stream_send_buffer_inlining` `quic_stream_sequencer` `quic_stream_sequencer_buffer` `quic_stream_write` `quic_sustained_bandwidth_recorder` `quic_tag` `quic_time` `quic_transmission_info` `quic_types` `quic_unacked_packet_map` `quic_unacked_packet_map_test`* `quic_utils` `quic_varint_test`* `quic_versions` `quic_versions_test`* `quic_write_blocked_list` `quiche_data_test`* `quiche_linked_hash_map` `quiche_linked_hash_map_test`* `quiche_random` `rtt_stats` `tcp_cubic_sender_bytes` `tls_client_connection` `tls_client_handshaker` `tls_handshaker` `tls_handshaker_test`* `transport_parameters` `transport_parameters_string` `transport_parameters_test`* `uber_loss_algorithm` `uber_quic_stream_id_manager` `uber_received_packet_manager` |
+| `quiche/quic/core/crypto` | 5 | 363 → 431 | `crypto_handshake` `quic_client_session_cache` `quic_client_session_cache_test`* `quic_crypto_client_config` `quic_lru_cache` |
+| `quiche/quic/core/http` | 22 | 4410 → 5203 | `http_codec_test`* `http_constants` `http_decoder` `http_decoder_visitor` `http_encoder` `http_error_codes` `http_frames` `quic_control_reference_test`* `quic_receive_control_stream` `quic_receive_control_stream_test`* `quic_send_control_stream` `quic_spdy_client_session_base` `quic_spdy_session` `quic_spdy_session_test`* `quic_spdy_stream` `quic_spdy_stream_body_manager` `quic_spdy_stream_body_manager_test`* `quic_spdy_stream_test`* `quic_stream_priority_test`* `spdy_utils` `spdy_utils_test`* `transport_stream` |
+| `quiche/quic/core/qpack` | 28 | 3286 → 3861 | `new_qpack_blocking_manager` `qpack_codec_test`* `qpack_decoded_headers_accumulator` `qpack_decoder` `qpack_decoder_stream_receiver` `qpack_decoder_stream_sender` `qpack_encoder` `qpack_encoder_stream_receiver` `qpack_encoder_stream_sender` `qpack_header_table` `qpack_index_conversions` `qpack_instruction_decoder` `qpack_instruction_encoder` `qpack_instructions` `qpack_instructions_test`* `qpack_progressive_decoder` `qpack_receive_stream` `qpack_receive_stream_test`* `qpack_required_insert_count` `qpack_send_stream` `qpack_send_stream_test`* `qpack_static_table` `qpack_static_table_test`* `quic_error_codes` `quic_header_list` `tables` `value_splitting_header_list` `value_splitting_header_list_test`* |
 | `testutil` | 2 | 173 → 133 | `request` `ssl_client_socket` |
 | `url` | 20 | 3072 → 4037 | `gurl` `gurl_test`* `origin` `scheme_host_port` `url_canon` `url_canon_etc` `url_canon_host` `url_canon_icu_alternatives_dummy` `url_canon_internal` `url_canon_ip` `url_canon_non_special_url` `url_canon_path` `url_canon_pathurl` `url_canon_query` `url_canon_relative` `url_canon_stdurl` `url_parse` `url_parse_component` `url_parse_internal` `url_util` |
 
@@ -296,12 +328,14 @@ crate 根：`client.go` → `client.rs`，`transport.go` → `transport.rs`。
 
 Go 有而这里没有：
 
-- `brotli`、`zlib`、`zstd`：用现成 crate。`quiche/quic/`、`net/quic`、`net/http3`、`net/http/quic_proxy_client_socket`：等 QUIC 工作树。
+- `brotli`、`zlib`、`zstd`：用现成 crate。
 - `boringssl/`、`net/ssl` 的握手、`net/cert` 的对应表在 `PORTING-boringssl.md` 与 `PORTING_CERT.md`。
 - `net/base/net_errors_{wasip1,wasm}`：没有对应平台。
-- `testutil/{caddy,proxy}`、`testutil/{codec,peer}`、`integration`、`quiche/internal/reference`：依赖外部进程或只服务于 QUIC。
+- `testutil/{caddy,proxy}`、`testutil/{codec,peer}`、`integration`、`quiche/internal/reference`：依赖外部进程。
 
 Rust 有而 Go 没有：
 
 - `quiche/http2/decoder/go_math_rand`（测试用，Go `math/rand` 的移植，许可证见 `licenses/go.txt`）。
 - `net/base/stream_socket_io_test`、`net/tools/naive/client_socket_test`：宿主边界与应用侧连接是 Rust 自己的实现，单独写了测试。
+- `quiche/quic/core` 的 `datagram_socket_io`（宿主的 UDP 边界）、`quic_error`、`cell_ext`，`quiche/quic/core/http/transport_stream`：见那里的 `PORTING.md`。
+- crate 根的 `client_quic_test`：Go `client_test.go` 里 QUIC 的用例。

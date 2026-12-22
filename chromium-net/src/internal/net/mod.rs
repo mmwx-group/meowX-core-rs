@@ -14,3 +14,8 @@ pub mod spdy;
 pub mod ssl;
 #[cfg(feature = "p_naive_padding")]
 pub mod tools;
+// QUIC / HTTP/3
+#[cfg(feature = "p_net_http3")]
+pub mod http3;
+#[cfg(feature = "p_net_quic")]
+pub mod quic;

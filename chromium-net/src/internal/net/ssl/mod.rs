@@ -1,9 +1,6 @@
 // 本目录对应 naiveproxy-go 的 internal/net/ssl。连接任务经 `ConnectContext` / `ConnectSocket` 使用这里的 TLS。
 // `HostTls`、`ClientContext`、`Conn` 是第一期由宿主做握手时的接口，现在只给测试当替身。
 
-// p_quic_crypto 在 QUIC 那边合并进来之前没有定义（写在条目上的 allow 对被 cfg 掉的条目不起作用）。
-#![allow(unexpected_cfgs)]
-
 mod next_proto;
 use next_proto::*;
 mod ssl_cipher_suite_names;

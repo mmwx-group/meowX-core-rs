@@ -69,6 +69,7 @@ pub(super) fn test_context(
         chain,
         cert_verifier: None,
         ssl_config_service: None,
+        origins_to_force_quic_on: Default::default(),
     }
 }
 

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::internal::base::SingleThreadTaskRunner;
 use crate::internal::net::base::HostConn;
-use crate::internal::net::{socket, ssl};
+use crate::internal::net::{http3, socket, ssl};
 
 pub type TcpConnectCallback = Box<dyn FnOnce(Option<HostConn>, i32)>;
 pub type SslConnectCallback = Box<dyn FnOnce(Option<Rc<dyn ssl::ClientSocket>>, i32)>;
@@ -29,16 +29,25 @@ pub trait ClientSocketFactory {
         params: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>>;
+    fn datagram_network(&self) -> Option<http3::Network> {
+        None
+    }
 }
 
-impl ClientSocketFactory for socket::Network {
+/// Go uses socket.Network for both transports.
+struct HostSocketFactory {
+    network: socket::Network,
+    datagram: Option<http3::Network>,
+}
+
+impl ClientSocketFactory for HostSocketFactory {
     fn connect_tcp(
         &self,
         state: &Rc<socket::ConnectState>,
         runner: &Rc<SingleThreadTaskRunner>,
         done: TcpConnectCallback,
     ) -> Option<Rc<dyn Any>> {
-        socket::Network::connect_tcp(self, state, runner, done)
+        self.network.connect_tcp(state, runner, done)
     }
 
     fn connect_ssl(
@@ -48,10 +57,17 @@ impl ClientSocketFactory for socket::Network {
         params: socket::SSLSocketParams,
         done: SslConnectCallback,
     ) -> Option<Rc<dyn Any>> {
-        socket::Network::connect_ssl(self, state, client, params, done)
+        self.network.connect_ssl(state, client, params, done)
+    }
+
+    fn datagram_network(&self) -> Option<http3::Network> {
+        self.datagram.clone()
     }
 }
 
-pub fn new_client_socket_factory(network: socket::Network) -> Rc<dyn ClientSocketFactory> {
-    Rc::new(network)
+pub fn new_client_socket_factory(
+    network: socket::Network,
+    datagram: Option<http3::Network>,
+) -> Rc<dyn ClientSocketFactory> {
+    Rc::new(HostSocketFactory { network, datagram })
 }

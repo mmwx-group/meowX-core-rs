@@ -204,3 +204,11 @@ mod structured_headers;
 #[cfg(feature = "p_net_http_core")]
 #[allow(unused_imports)]
 pub use structured_headers::*;
+// QUIC / HTTP/3
+#[cfg(feature = "p_net")]
+mod quic_proxy_client_socket;
+#[cfg(feature = "p_net")]
+#[allow(unused_imports)]
+pub use quic_proxy_client_socket::*;
+#[cfg(all(test, feature = "p_net"))]
+mod quic_proxy_client_socket_test;

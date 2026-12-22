@@ -3,12 +3,13 @@
 // Rust translation of net/http/http_network_session.cc in NaiveProxy v154.0.8037.49-5 (via naiveproxy-go e610e492).
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use super::*;
 use crate::internal::base::SingleThreadTaskRunner;
-use crate::internal::net::{base, cert, http2, socket, spdy, ssl};
+use crate::internal::net::{base, cert, http2, http3, socket, spdy, ssl};
+use crate::internal::url;
 
 /// NetworkSessionContext holds the services of one client. Its single
 /// configured chain replaces the browser proxy resolution service.
@@ -20,6 +21,7 @@ pub struct NetworkSessionContext {
     pub chain: base::ProxyChain,
     pub cert_verifier: Option<Rc<cert::Verifier>>,
     pub ssl_config_service: Option<Rc<dyn ssl::ConfigService>>,
+    pub origins_to_force_quic_on: HashSet<url::SchemeHostPort>,
 }
 
 /// SpdySessionPool is the part of net::SpdySessionPool used by proxy jobs.
@@ -34,9 +36,9 @@ pub trait SpdySessionPool {
     fn close_all_sessions(&self);
 }
 
-/// NetworkSession owns one proxy's connection pools. Only the transient
-/// NetworkAnonymizationKey varies in the session keys for this single-hop
-/// client.
+/// NetworkSession owns one proxy's connection pools and the QUIC network
+/// state. Only the transient NetworkAnonymizationKey varies in the session
+/// keys for this single-hop client.
 pub struct NetworkSession {
     pub(super) http_server_properties: Rc<serverproperties::ServerProperties>,
     pub(super) http_auth_handler_factory: Rc<dyn AuthHandlerFactory>,
@@ -44,6 +46,8 @@ pub struct NetworkSession {
     pub(super) application_settings: BTreeMap<String, Vec<u8>>,
     pub http_auth_cache: Rc<AuthCache>,
     pub(super) ssl_client_context: Option<Rc<dyn ssl::ConnectContext>>,
+    /// Set for a QUIC proxy whose host supplies a datagram network.
+    pub(super) quic_session_pool: Option<Rc<http3::SessionPool>>,
     pub spdy_session_pool: Rc<dyn SpdySessionPool>,
     pub normal_socket_pool_manager: Rc<socket::PoolManager>,
     pub context: NetworkSessionContext,
@@ -66,12 +70,25 @@ impl NetworkSession {
         spdy_session_pool: Rc<dyn SpdySessionPool>,
     ) -> Rc<NetworkSession> {
         let mut ssl_client_context: Option<Rc<dyn ssl::ConnectContext>> = None;
+        let mut quic_session_pool = None;
         if context.chain.length() > 0 && context.chain.last().is_secure_http_like() {
-            ssl_client_context = Some(ssl::NativeClientContext::new(
+            let client = ssl::NativeClientContext::new(
                 &context.runner,
                 context.ssl_config_service.clone(),
                 context.cert_verifier.clone(),
-            ));
+            );
+            if context.chain.last().is_quic() {
+                quic_session_pool = context.client_socket_factory.datagram_network().map(|network| {
+                    http3::SessionPool::new(
+                        &context.runner,
+                        network,
+                        &client,
+                        &http_server_properties,
+                        &context.origins_to_force_quic_on,
+                    )
+                });
+            }
+            ssl_client_context = Some(client);
         }
         Rc::new(NetworkSession {
             http_server_properties,
@@ -81,6 +98,7 @@ impl NetworkSession {
             application_settings: BTreeMap::from([("h2".to_string(), Vec::new())]),
             http_auth_cache: Rc::new(AuthCache::new(false)),
             ssl_client_context,
+            quic_session_pool,
             spdy_session_pool,
             normal_socket_pool_manager: Rc::new(socket::PoolManager::new(&context.runner, limits)),
             context,
@@ -91,6 +109,9 @@ impl NetworkSession {
     pub fn close(&self) {
         self.closed.set(true);
         self.spdy_session_pool.close_all_sessions();
+        if let Some(pool) = &self.quic_session_pool {
+            pool.shut_down();
+        }
         self.normal_socket_pool_manager.close();
         self.context.runner.stop();
     }

@@ -13,18 +13,21 @@ use crate::client::{Dial, Tls};
 use crate::internal::base::SingleThreadTaskExecutor;
 use crate::internal::net::base::{direct_proxy_chain, EchMode};
 use crate::internal::net::tools::naive;
-use crate::internal::net::{http, socket, ssl};
+use crate::internal::net::{http, http3, socket, ssl};
 
 pub use crate::internal::net::base::{
     error_to_string, is_certificate_error, map_system_error, HostConn, HostPortPair, NetError,
 };
-pub use crate::internal::net::{base as net_base, socket as net_socket};
+pub use crate::internal::net::{base as net_base, http3 as net_http3, socket as net_socket};
+pub use crate::internal::quiche::quic::core::{HostDatagram, HostDatagramConn};
 
 /// What the embedder supplies for one proxy: the connection to it.
 /// A tunnel destination never reaches the host. It lives on the network
 /// thread, so none of it has to be Send.
 pub struct Host {
     pub network: socket::Network,
+    /// Required for [`Protocol::Quic`](crate::Protocol).
+    pub datagram: Option<http3::Network>,
 }
 
 type LocalTask = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()>>> + Send>;
@@ -83,9 +86,10 @@ pub(crate) async fn run_proxy(
     let executor = SingleThreadTaskExecutor::new();
     let context = http::NetworkSessionContext {
         runner: executor.task_runner(),
-        client_socket_factory: http::new_client_socket_factory(host.network),
+        client_socket_factory: http::new_client_socket_factory(host.network, host.datagram),
         proxy_delegate: None,
         chain: direct_proxy_chain(),
+        origins_to_force_quic_on: Default::default(),
         cert_verifier: tls.as_ref().and_then(Tls::verifier),
         ssl_config_service: tls
             .filter(|tls| tls.ech)

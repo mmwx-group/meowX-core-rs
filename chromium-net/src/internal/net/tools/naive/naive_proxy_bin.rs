@@ -47,6 +47,7 @@ pub(super) fn build_url_request_context(
     let delegate = NaiveProxyDelegate::new(&config.extra_headers, &[PaddingType::Variant1, PaddingType::None]);
     context.chain = chain;
     context.proxy_delegate = Some(delegate.clone());
+    context.origins_to_force_quic_on = config.proxy_config.origins_to_force_quic_on.clone();
     if context.ssl_config_service.is_none() {
         context.ssl_config_service = Some(ssl::new_naive_config_service());
     }
