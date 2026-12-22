@@ -1,3 +1,4 @@
 /target/
 /build/
 /tailscale-control/target/
+/chromium-net/target/

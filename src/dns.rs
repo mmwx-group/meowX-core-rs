@@ -264,6 +264,7 @@ pub fn network_changed(config: &Config) {
     crate::dns_trace::clear();
     config.dns_cache.clear();
     config.groups.network_changed();
+    crate::naive::network_changed(config);
     crate::fake_ip::clear_real();
     clear_bootstrap();
     clear();

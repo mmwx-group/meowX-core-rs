@@ -13,6 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Codec {
     Uot,
+    /// UDP over TCP v1：没有请求头，每个包自带地址（mihomo naive 的默认版本）
+    UotLegacy,
     Singmux,
     Trojan,
     Length,
@@ -29,6 +31,7 @@ impl Codec {
         match proxy.kind {
             Kind::Miu | Kind::Anytls => Some(Self::Uot),
             Kind::Mieru => Some(Self::Mieru),
+            Kind::Naive => proxy.naive.as_ref().and_then(|n| n.udp),
             Kind::Trojan if proxy.udp => Some(Self::Trojan),
             Kind::Snell if proxy.udp => Some(Self::Snell),
             Kind::Vless if proxy.flow.is_some() && port == 443 => None,
@@ -118,8 +121,8 @@ impl Codec {
         let address = socks_address(dst, host)?;
         buf.clear();
         match self {
-            Self::Uot => {
-                if first {
+            Self::Uot | Self::UotLegacy => {
+                if first && self == Self::Uot {
                     buf.push(0);
                     buf.extend_from_slice(&address);
                 }
@@ -174,20 +177,20 @@ impl Codec {
     ) -> io::Result<Option<(SocketAddrV4, usize)>> {
         let mut source = Some(assoc.endpoint);
         match self {
-            Self::Uot | Self::Trojan | Self::Singmux => {
+            Self::Uot | Self::UotLegacy | Self::Trojan | Self::Singmux => {
                 let family = input.read_u8().await?;
                 source = match (self, family) {
-                    (Self::Uot, 0) | (Self::Trojan | Self::Singmux, 1) => {
+                    (Self::Uot | Self::UotLegacy, 0) | (Self::Trojan | Self::Singmux, 1) => {
                         let mut addr = [0; 6];
                         input.read_exact(&mut addr).await?;
                         assoc.v4_reply(ipv4(&addr))
                     }
-                    (Self::Uot, 1) | (Self::Trojan | Self::Singmux, 4) => {
+                    (Self::Uot | Self::UotLegacy, 1) | (Self::Trojan | Self::Singmux, 4) => {
                         let mut v6 = [0; 18];
                         input.read_exact(&mut v6).await?;
                         assoc.v6_reply(&v6[..16], u16::from_be_bytes([v6[16], v6[17]]))
                     }
-                    (Self::Uot, 2) | (Self::Trojan | Self::Singmux, 3) => {
+                    (Self::Uot | Self::UotLegacy, 2) | (Self::Trojan | Self::Singmux, 3) => {
                         let n = input.read_u8().await? as usize;
                         let mut name = [0; 257];
                         input.read_exact(&mut name[..n + 2]).await?;

@@ -75,6 +75,7 @@ pub enum Kind {
     Snell,
     Mieru,
     Miu,
+    Naive,
     Wireguard,
     Tailscale,
     #[serde(alias = "hy2")]
@@ -96,6 +97,7 @@ impl Kind {
             Kind::Snell => "snell",
             Kind::Mieru => "mieru",
             Kind::Miu => "miu",
+            Kind::Naive => "naive",
             Kind::Wireguard => "wireguard",
             Kind::Tailscale => "tailscale",
             Kind::Hysteria2 => "hysteria2",
@@ -225,6 +227,8 @@ pub struct Proxy {
     pub wg: Option<crate::wireguard::Peer>,
     #[serde(skip)]
     pub ssh: Option<crate::ssh::Plan>,
+    #[serde(skip)]
+    pub naive: Option<crate::naive::Plan>,
 }
 fn proxy_uuid<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Option<uuid::Uuid>, D::Error> {
     let Some(id) = Option::<String>::deserialize(de)? else {
@@ -353,6 +357,7 @@ impl Proxy {
         } else {
             None
         };
+        let naive = crate::naive::Options::take(&mut fields)?;
         let mut p: Self = loop {
             let err = match serde_json::from_value::<Self>(fields.clone()) {
                 Ok(p) => break p,
@@ -386,6 +391,11 @@ impl Proxy {
         p.hy_options = hy_options;
         if p.kind == Kind::Ssh {
             p.ssh = Some(crate::ssh::Plan::build(ssh, p.password.as_deref())?);
+        }
+        let mut ca = None;
+        if let Some(options) = naive {
+            ca = options.ca.clone();
+            p.naive = Some(options.build(&p)?);
         }
         p.shadow_tls = shadow_tls;
         if let Some(options) = obfs {
@@ -453,7 +463,8 @@ impl Proxy {
             || p.tls.unwrap_or(matches!(
                 p.kind,
                 Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
-            ));
+            ))
+            || p.naive.as_ref().is_some_and(|n| n.https());
         if matches!(
             p.kind,
             Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
@@ -542,6 +553,7 @@ impl Proxy {
                         .iter()
                         .all(|v| v.as_ref().is_none_or(|s| !s.is_empty() && s.len() <= 255))
             }
+            Kind::Naive => p.uuid.is_none() && p.reality.is_none(),
             Kind::Ssh => {
                 !tls && p.uuid.is_none() && p.username.as_ref().is_some_and(|s| !s.is_empty())
             }
@@ -615,7 +627,10 @@ impl Proxy {
                 return Err(invalid("certificate pin on REALITY is unsupported"));
             }
             let alpn = p.carrier.alpn(&p.alpn);
-            let mut transport = Tls::with_trust(name, roots, &alpn, pin, p.insecure)?;
+            let mut transport = match ca {
+                Some(ca) => Tls::with_ca(name, ca, pin, p.insecure)?,
+                None => Tls::with_trust(name, roots, &alpn, pin, p.insecure)?,
+            };
             if let Some(options) = &p.reality {
                 transport.reality = Some(options.parse()?);
             } else if let Some(opts) = p.ech_opts.take() {
@@ -624,7 +639,9 @@ impl Proxy {
                     return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
                 }
             }
-            transport.set_profile(p.client_fingerprint.as_deref())?;
+            // naive 就是要长得像 Chrome，不看 client-fingerprint
+            let profile = if p.naive.is_some() { Some("chrome") } else { p.client_fingerprint.as_deref() };
+            transport.set_profile(profile)?;
             p.transport = Some(transport);
         }
         if (p.reality.is_some()
