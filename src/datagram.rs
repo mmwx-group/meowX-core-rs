@@ -353,6 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn snell_v6_delivers_ipv4_mapped_udp_replies() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let flow = Flow {

@@ -51,8 +51,10 @@ allow-git = ["https://github.com/cfal/rustls"]
 yanked = "warn"
 # 每条都写明为什么暂不处理；条件变了就删掉对应条目
 ignore = [
-    # maxminddb 的 Reader::open_mmap 不安全。内核只用 Reader<Vec<u8>>（整份读进内存），没开 mmap
-    { id = "RUSTSEC-2025-0132", reason = "只用 Reader<Vec<u8>>，不调用 open_mmap" },
+    # curve25519-dalek 的 AVX-512 后端标量乘会算错。5.x 已在 5.1.0 修好；4.1.3 没有修复版，经 boringtun、crypto_box、
+    # age、hpke 和 x25519-dalek 2 带入。4.1.3 的这个后端只有 nightly 编译才编进去（正式包用 stable），内核经它也只做 X25519，
+    # 公告写明不受影响。等 boringtun、crypto_box 出了用 5.x 的版本，把 4.x 整个换掉后删掉这条
+    { id = "RUSTSEC-2026-0620", reason = "仅剩 4.1.3；只影响 nightly 编译的 AVX-512 后端，正式包用 stable" },
     # crypto-bigint 0.5 的常数时间问题。经 hpke → p256 → elliptic-curve 0.13 带入，只在 ECH 的 P-256 KEM 用到，
     # 每条连接用临时密钥；elliptic-curve 0.13 钉死了 0.5，等 hpke 升到 0.14 系列再去掉
     { id = "RUSTSEC-2026-0387", reason = "仅 ECH 的 P-256 临时密钥，上游 hpke 尚无可升级版本" },
