@@ -483,6 +483,9 @@ impl Pool {
             return;
         };
         let handle = request.handle();
+        if result != OK {
+            handle.failure.replace(job.state.failure());
+        }
         if let Some(socket) = job.pass_socket() {
             self.hand_out_socket(socket, &handle, g);
         }

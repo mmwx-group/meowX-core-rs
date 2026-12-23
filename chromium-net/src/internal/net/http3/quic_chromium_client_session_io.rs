@@ -5,7 +5,8 @@
 use std::rc::Rc;
 
 use super::*;
-use crate::internal::net::base::{NetError, ERR_ABORTED, ERR_QUIC_PROTOCOL_ERROR, OK};
+use crate::internal::net::base::{NetError, ERR_ABORTED, ERR_QUIC_PROTOCOL_ERROR, ERR_TIMED_OUT, OK};
+use crate::internal::net::{socket, ssl};
 use crate::internal::quiche::quic::core::{self as quic_core, http as qh, ConnectionError, QuicError};
 
 // Packet processing and HTTP/3 callbacks share the network sequence.
@@ -129,6 +130,19 @@ impl Session {
     pub(super) fn get_active_stream(&self, id: u64) -> Option<Rc<qh::SpdyStream>> {
         self.active.borrow().get(&id).map(|stream| stream.h3())
     }
+}
+
+/// Go returns the transport failure itself. Here only its NetError is returned, and this goes with it.
+pub(super) fn connect_failure(err: &QuicError) -> socket::ConnectFailure {
+    let error = match err {
+        QuicError::Connection(closed) if closed.timeout() => ERR_TIMED_OUT,
+        QuicError::Connection(closed) => match closed.cause() {
+            Some(QuicError::Tls(cause)) => ssl::map_last_open_ssl_error(cause),
+            _ => net_error(err),
+        },
+        _ => net_error(err),
+    };
+    socket::ConnectFailure { error, detail: err.to_string() }
 }
 
 /// The NetError of a transport failure: its own one, else that of its cause.

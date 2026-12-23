@@ -38,6 +38,8 @@ pub struct ClientSocketHandle {
     pub(super) pool: RefCell<Option<Weak<Pool>>>,
     pub(super) group: RefCell<Option<Rc<Group>>>,
     pub(super) callback: RefCell<Option<CompletionOnceCallback>>,
+    /// Go returns this inside the error.
+    pub(super) failure: RefCell<Option<ConnectFailure>>,
 }
 
 impl ClientSocketHandle {
@@ -49,7 +51,13 @@ impl ClientSocketHandle {
             pool: RefCell::new(None),
             group: RefCell::new(None),
             callback: RefCell::new(None),
+            failure: RefCell::new(None),
         })
+    }
+
+    /// Why the last request failed, if a connect job knows.
+    pub fn connect_failure(&self) -> Option<ConnectFailure> {
+        self.failure.borrow().clone()
     }
 
     /// Go: the exported field Socket. The handle keeps the socket.
@@ -75,6 +83,7 @@ impl ClientSocketHandle {
             "invalid socket group destination"
         );
         self.reset();
+        self.failure.take();
 
         // A posted result cannot overtake callback registration on this sequence.
         *self.pool.borrow_mut() = Some(Rc::downgrade(pool));

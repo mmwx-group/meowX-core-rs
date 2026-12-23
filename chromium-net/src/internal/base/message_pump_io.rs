@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::high_resolution_timer::{HighResolutionTimer, HIGH_RESOLUTION_LIMIT};
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,6 +108,7 @@ impl MessagePump {
 
     pub(super) async fn run(&self, delegate: &ThreadControllerWithMessagePumpImpl) {
         let mut turns_since_runtime_turn = 0u32;
+        let timer = HighResolutionTimer::new();
         loop {
             let next = delegate.do_work();
             if next.quit {
@@ -134,12 +136,17 @@ impl MessagePump {
             if !delay.is_positive() {
                 continue;
             }
+            let delay = delay.to_std();
+            let timer = timer.as_ref().filter(|_| delay < HIGH_RESOLUTION_LIMIT);
             tokio::select! {
                 biased;
                 _ = self.shared.wake.notified() => {
                     self.shared.wake_pending.store(false, Ordering::SeqCst);
                 }
-                _ = tokio::time::sleep(delay.to_std()) => {}
+                // Ends a short wait on time. The tokio timer stays as the
+                // fallback, and as the only one a paused test clock moves.
+                _ = async { timer.unwrap().sleep(delay).await }, if timer.is_some() => {}
+                _ = tokio::time::sleep(delay) => {}
             }
         }
     }

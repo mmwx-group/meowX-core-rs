@@ -12,7 +12,8 @@ use crate::internal::net::cert::Verifier;
 use crate::internal::net::tools::naive;
 use crate::transport::{Host, NetworkThread};
 
-pub use crate::internal::net::tools::naive::TunnelStream;
+pub use crate::internal::net::socket::ConnectFailure;
+pub use crate::internal::net::tools::naive::{DialError, TunnelStream};
 
 /// The transport to the proxy. QUIC carries HTTP/3 over a connected UDP socket.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -104,7 +105,7 @@ pub(crate) struct Dial {
     pub(crate) endpoint: crate::internal::url::SchemeHostPort,
     /// Resolves once the caller has stopped waiting.
     pub(crate) canceled: oneshot::Receiver<()>,
-    pub(crate) done: oneshot::Sender<Result<TunnelStream, NetError>>,
+    pub(crate) done: oneshot::Sender<Result<TunnelStream, DialError>>,
 }
 
 type HostFactory = Box<dyn FnOnce() -> Host + Send>;
@@ -158,14 +159,14 @@ impl Client {
     /// Opens a TCP tunnel to a destination, which only the proxy resolves. A
     /// proxy may use port zero for a reserved CONNECT destination. Dropping
     /// the future cancels the dial. The error is a negative NetError.
-    pub async fn dial(&self, host: &str, port: u16) -> Result<TunnelStream, NetError> {
+    pub async fn dial(&self, host: &str, port: u16) -> Result<TunnelStream, DialError> {
         let endpoint = request_endpoint(host, port)?;
         let running = self.proxy.get_or_init(|| self.start_proxy()).as_ref().ok_or(ERR_ABORTED)?;
         let (_waiting, canceled) = oneshot::channel();
         let (done, result) = oneshot::channel();
         running.dials.send(Dial { endpoint, canceled, done }).map_err(|_| ERR_ABORTED)?;
         // The client closed if the sender is gone.
-        result.await.unwrap_or(Err(ERR_ABORTED))
+        result.await.unwrap_or(Err(ERR_ABORTED.into()))
     }
 
     /// The proxy shares one network context across its transient keys.

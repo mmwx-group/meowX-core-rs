@@ -37,7 +37,7 @@ async fn dial(cfg: Config, resolved: Result<SocketAddr, i32>) -> (i32, usize, us
         }
     };
     let client = Client::new(&cfg, host).unwrap();
-    let err = client.dial("target.example", 443).await.unwrap_err();
+    let err = client.dial("target.example", 443).await.unwrap_err().error;
     (err, counts.0.load(Ordering::Relaxed), counts.1.load(Ordering::Relaxed))
 }
 

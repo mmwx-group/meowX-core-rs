@@ -15,7 +15,7 @@ use crate::internal::net::base::{
     ERR_QUIC_PROTOCOL_ERROR, OK,
 };
 use crate::internal::net::quic::SessionAliasKey;
-use crate::internal::net::spdy;
+use crate::internal::net::{socket, spdy};
 use crate::internal::quiche::quic::core::{self as quic_core, http as qh, QuicError};
 use crate::internal::url::{scheme_host_port_from_url, SchemeHostPort, GURL};
 
@@ -80,6 +80,11 @@ impl SessionHandle {
     /// requests fail, independently of the pool removing its last alias.
     pub fn is_connected(&self) -> bool {
         self.session.as_ref().is_some_and(|session| !session.conn.handles_closed())
+    }
+
+    /// Why the connection under this handle ended.
+    pub fn connect_failure(&self) -> Option<socket::ConnectFailure> {
+        self.session.as_ref().and_then(|session| session.conn.error()).map(|err| connect_failure(&err))
     }
 
     pub fn request_stream(&self, callback: CompletionOnceCallback) -> i32 {

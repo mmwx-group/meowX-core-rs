@@ -116,6 +116,11 @@ impl DirectJob {
         }))
     }
 
+    /// Why the attempt failed.
+    pub(super) fn failure(&self) -> Option<socket::ConnectFailure> {
+        self.session_attempt.borrow().as_ref().and_then(|attempt| attempt.failure.borrow().clone())
+    }
+
     pub(super) fn on_resolve_host_complete(&self, rv: i32) {
         self.io_state.set(State::ResolveHostComplete);
         let rv = self.do_loop(rv);

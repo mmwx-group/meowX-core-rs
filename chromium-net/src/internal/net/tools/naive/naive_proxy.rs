@@ -148,7 +148,7 @@ impl Proxy {
             self.next_state.set(State::Accept);
             let accepted = self.accepted.take();
             if let Some(accepted) = accepted {
-                accepted.complete(Err(result));
+                accepted.complete(Err(result.into()));
             }
             return base::OK;
         }
@@ -225,7 +225,7 @@ impl Proxy {
         self.next_state.set(State::Accept);
         let d = self.accepted.take().expect("connect without an accepted dial");
         if let Some(err) = self.dial_error(&d) {
-            d.complete(Err(err));
+            d.complete(Err(err.into()));
             return base::OK;
         }
 
@@ -264,9 +264,10 @@ impl Proxy {
         };
         let result = self.dial_error(&d).unwrap_or(result);
         if result != base::OK {
+            let failure = conn.server_socket_handle.connect_failure();
             self.close_connection(conn);
             conn.disconnect(result);
-            d.complete(Err(result));
+            d.complete(Err(DialError { error: result, failure }));
         } else {
             self.do_run(conn);
             let proxy_addr = conn.server().transport_socket.remote_addr();

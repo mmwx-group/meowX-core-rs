@@ -276,20 +276,30 @@ UDP over TCP v1 / v2、服务端重启与冻结后恢复正常。
 
 **该失败的都失败**：不受信任的证书、伪造的 CA、主机名不符、指纹不符、ECH 过期 / 外层证书不符 / 服务端不支持 ECH、密码错误、前置节点不支持 UDP。
 
-**证书错误不分原因**：Chromium 的 QUIC 握手失败一律是 `ERR_QUIC_PROTOCOL_ERROR`。Go 把校验结果写在 `error` 链的文字里，
-这里只有错误码，所以内核给的是一条合并的提示（证书不可信、域名不符，或服务端的 QUIC 有问题）。
+**失败说得出原因**：Chromium 的 QUIC 握手失败一律是 `ERR_QUIC_PROTOCOL_ERROR`，HTTPS 一头则汇成 `ERR_PROXY_CONNECTION_FAILED` 与
+`ERR_PROXY_CERTIFICATE_INVALID`；Go 把真正的原因包在 `error` 链里。这里返回的错误码仍照 Chromium（重试等逻辑只看它），原因另走一路：
+`socket::ConnectFailure`（出错那一层的错误码 + TLS / QUIC 的原文）由连接任务记在 `ConnectState` 上，经套接字池、句柄到 `DialError::failure`。
+内核据此分开提示：域名不符、过期、签发者不可信、指纹不符、ECH 没被接受、TLS 握手出错、QUIC 没有回应、连接被拒绝；其余带上 QUIC 的原文。
+20 种失败与参考客户端逐条对过，没有一种说得比它含糊。
 
-**吞吐**，MiB/s，两个客户端同时跑，取中位数（机器上还有别的任务，单次波动约 ±15%）：
+**吞吐**，MiB/s，中位数。有丢包的线路两个客户端同时跑；不丢包时瓶颈是 CPU，轮流单独跑：
 
 | 线路 | 下载：参考 / 本 crate | 上传：参考 / 本 crate |
 |---|---|---|
-| 本机回环 | 117 / 118 | 120 / 140 |
-| 往返 20 ms，丢 1% | 0.91 / 1.03 | 1.44 / 1.42 |
-| 往返 5 ms，丢 1% | 3.39 / 3.38 | 5.30 / 5.10 |
-| 往返 2 ms，丢 3%、乱序 3% | 2.53 / 2.13 | 4.34 / 4.33 |
+| 本机回环 | 110 / 118 | 160 / 160 |
+| 往返 30 ms，不丢包 | 171 / 172 | 19.0 / 20.1（同时跑） |
+| 往返 60 ms，丢 0.5% | 0.43 / 0.45 | 0.69 / 0.73 |
+| 往返 20 ms，丢 1% | 0.98 / 0.97 | 1.33 / 1.54 |
+| 往返 4 ms，丢 1% | 4.28 / 4.38 | 5.99 / 6.25 |
+| 往返 2 ms，丢 3%、乱序 3% | 2.69 / 2.66 | 5.11 / 5.36 |
 
-**定时器精度**：tokio 的定时器按毫秒取整，发包节奏比 Go 的粗。试过让 3 ms 以内的等待改成自旋，往返 5 ms、丢 1% 时下载从 3.38 升到 3.87，
-上传从 5.10 升到 5.74；代价是等待期间占满一个核，手机上不划算，没有采用。上表最后一行下载慢 16%，应当也与此有关，没有单独验证。
+回环上每传 1 GiB 的 CPU 时间：下载 13.7 秒 / 7.1 秒，上传 7.3 秒 / 5.4 秒。几个客户端同时把同一个服务端进程跑满时，参考客户端分到的下载多 4%～10%，
+单独跑没有这个差距。
+
+**定时器精度**：tokio 的定时器按毫秒向上取整，Windows 上还受 15.6 ms 的系统节拍限制，而 QUIC 的确认最短只等往返时间的四分之一。用它时
+最后一行的下载只有 2.31，比参考慢 14%～16%。50 ms 以内的等待改用系统的高精度定时器（`base/high_resolution_timer.rs`：Linux / 安卓 timerfd，
+苹果 kqueue，Windows 高精度可等待定时器），睡着等、不自旋；建不出来时仍由 tokio 的定时器兜底。三个系统上都实际跑过它的测试（安卓是模拟器）；
+Windows 的这种定时器按 0.5 ms 一格到期，等 0.5 ms 实际约 1 ms。吞吐只在 macOS 上量过。
 
 ## 文件对应表
 
@@ -338,4 +348,5 @@ Rust 有而 Go 没有：
 - `quiche/http2/decoder/go_math_rand`（测试用，Go `math/rand` 的移植，许可证见 `licenses/go.txt`）。
 - `net/base/stream_socket_io_test`、`net/tools/naive/client_socket_test`：宿主边界与应用侧连接是 Rust 自己的实现，单独写了测试。
 - `quiche/quic/core` 的 `datagram_socket_io`（宿主的 UDP 边界）、`quic_error`、`cell_ext`，`quiche/quic/core/http/transport_stream`：见那里的 `PORTING.md`。
+- `base/high_resolution_timer`：短等待用的系统定时器，见「QUIC 的端到端结果」。
 - crate 根的 `client_quic_test`：Go `client_test.go` 里 QUIC 的用例。

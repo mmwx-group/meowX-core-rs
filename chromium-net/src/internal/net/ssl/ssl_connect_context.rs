@@ -32,6 +32,8 @@ pub trait ConnectSocket: ClientSocket {
     fn get_ech_retry_configs(&self) -> Vec<u8>;
     /// A retry must release its old connection before starting another attempt.
     fn disconnect_for_retry(&self, done: OnceClosure) -> i32;
+    /// What BoringSSL says about a failed handshake.
+    fn handshake_error(&self) -> Option<String>;
 }
 
 impl ConnectContext for NativeClientContext {
@@ -68,6 +70,10 @@ impl ConnectSocket for SslClientSocketImpl {
 
     fn disconnect_for_retry(&self, done: OnceClosure) -> i32 {
         SslClientSocketImpl::disconnect_for_retry(self, done)
+    }
+
+    fn handshake_error(&self) -> Option<String> {
+        SslClientSocketImpl::handshake_error(self)
     }
 }
 
@@ -107,5 +113,9 @@ impl ConnectSocket for Conn {
 
     fn disconnect_for_retry(&self, done: OnceClosure) -> i32 {
         Conn::disconnect_for_retry(self, done)
+    }
+
+    fn handshake_error(&self) -> Option<String> {
+        Conn::handshake_error(self)
     }
 }

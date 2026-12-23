@@ -242,6 +242,10 @@ impl HttpProxyConnectJob {
             if result == base::ERR_ABORTED {
                 return result;
             }
+            // The TLS job has more to say than its net error.
+            if self.state.failure().is_none() {
+                self.state.set_failure(Some(socket::ConnectFailure { error: result, detail: String::new() }));
+            }
             if base::is_certificate_error(result) {
                 return base::ERR_PROXY_CERTIFICATE_INVALID;
             }
@@ -384,6 +388,7 @@ impl HttpProxyConnectJob {
     fn do_quic_proxy_create_stream(&self, result: i32) -> i32 {
         let request = self.quic_session_request.take();
         if result != base::OK {
+            self.state.set_failure(request.and_then(|request| request.connect_failure()));
             return result;
         }
         self.next_state.set(State::QuicProxyCreateStreamComplete);
@@ -399,7 +404,8 @@ impl HttpProxyConnectJob {
             return result;
         }
         self.next_state.set(State::HttpProxyConnectComplete);
-        let quic_session = self.quic_session.take().expect("completed stream request without a session");
+        // It stays here until the tunnel is up, to tell why the connection ended before.
+        let quic_session = self.quic_session.borrow().clone().expect("completed stream request without a session");
         let quic_stream = quic_session.release_stream();
         let rv = spdy::QUICClientStream::set_priority(&*quic_stream, spdy::DEFAULT_PRIORITY);
         if rv != base::OK {

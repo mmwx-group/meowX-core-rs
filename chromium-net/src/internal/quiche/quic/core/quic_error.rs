@@ -5,6 +5,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use super::*;
+use crate::internal::boringssl::ssl;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum QuicError {
@@ -12,6 +13,8 @@ pub enum QuicError {
     Stream(StreamError),
     /// A Chromium net error (base.ERR_* in Go).
     Net(i32),
+    /// Any other error of the TLS stack.
+    Tls(Rc<ssl::Error>),
     /// io.EOF
     Eof,
     /// io.ErrUnexpectedEOF
@@ -59,6 +62,7 @@ impl fmt::Display for QuicError {
             QuicError::Connection(e) => e.fmt(f),
             QuicError::Stream(e) => e.fmt(f),
             QuicError::Net(code) => write!(f, "net error {code}"),
+            QuicError::Tls(e) => e.fmt(f),
             QuicError::Eof => f.write_str("EOF"),
             QuicError::UnexpectedEof => f.write_str("unexpected EOF"),
             QuicError::ShortWrite => f.write_str("short write"),
