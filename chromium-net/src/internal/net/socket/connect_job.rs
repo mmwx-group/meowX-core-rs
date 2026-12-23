@@ -8,15 +8,27 @@ use std::rc::{Rc, Weak};
 
 use crate::internal::base::{OneShotTimer, SingleThreadTaskRunner, TimeDelta};
 use crate::internal::net::base::{
-    close_host, CompletionOnceCallback, HostConn, LoadState, StreamSocket, ERR_IO_PENDING,
+    close_host, CompletionOnceCallback, HostConn, LoadState, NetError, StreamSocket, ERR_IO_PENDING,
     ERR_TIMED_OUT,
 };
+
+/// Why a connection to the proxy failed. Go wraps this in the error it returns; here it travels next to
+/// the net error, from the connect job through the pool to the handle (ClientSocketHandle::
+/// SetAdditionalErrorState in Chromium). Nothing but the message to the user depends on it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectFailure {
+    /// The net error of the layer that failed, such as ERR_CERT_DATE_INVALID.
+    pub error: NetError,
+    /// What the TLS or QUIC layer says about it. Parts of it may come from the peer.
+    pub detail: String,
+}
 
 /// The backup timer and nested job observe the same network sequence.
 #[derive(Default)]
 pub struct ConnectState {
     load_state: Cell<LoadState>,
     has_established_connection: Cell<bool>,
+    failure: RefCell<Option<ConnectFailure>>,
 }
 
 impl ConnectState {
@@ -33,6 +45,14 @@ impl ConnectState {
 
     pub(super) fn snapshot(&self) -> (LoadState, bool) {
         (self.load_state.get(), self.has_established_connection.get())
+    }
+
+    pub fn set_failure(&self, failure: Option<ConnectFailure>) {
+        self.failure.replace(failure);
+    }
+
+    pub fn failure(&self) -> Option<ConnectFailure> {
+        self.failure.borrow().clone()
     }
 
     pub fn establishing_proxy_tunnel(&self) {

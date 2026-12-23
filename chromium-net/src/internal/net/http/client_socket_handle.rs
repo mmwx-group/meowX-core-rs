@@ -27,6 +27,11 @@ impl ClientSocketHandle {
         self.handle.socket().is_some()
     }
 
+    /// Why the last request failed, if its connect job knows.
+    pub fn connect_failure(&self) -> Option<socket::ConnectFailure> {
+        self.handle.connect_failure()
+    }
+
     pub fn hold_preamble_socket(&self) {
         if let Some(socket) = self.handle.socket() {
             socket.observe_idle_transport();

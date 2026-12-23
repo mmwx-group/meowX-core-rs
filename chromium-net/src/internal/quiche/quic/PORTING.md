@@ -69,7 +69,7 @@
 
 | 位置 | Go | Rust | 原因 |
 |---|---|---|---|
-| 对外的错误 | `error`，可以联结、包裹 | `i32` 的 `NetError`，不带原因链；快速打开被拒后只报原因，不联结 `ERR_SOCKET_NOT_CONNECTED` | 同总约定与第一期的 `fastopen.rs` |
+| 对外的错误 | `error`，可以联结、包裹 | `i32` 的 `NetError`；连接失败的原因另放在 `socket::ConnectFailure` 里（见总说明「QUIC 的端到端结果」）；快速打开被拒后只报原因，不联结 `ERR_SOCKET_NOT_CONNECTED` | 同总约定与第一期的 `fastopen.rs` |
 | `Network` | `socket.Network` 管 TCP 与 UDP | `quic_session_pool_io.rs` 自己的 `Network { resolve, dial }`，只有数据报拨号 | 数据报套接字与字节流是两种宿主类型 |
 | 宿主解析、拨号的取消 | `context` | 丢掉 `HostTask` | 同总约定 |
 | 会话池关闭 | `Close()` 阻塞等待 | `shut_down()` 同步发起；`close().await` 另外等会话收尾 | 第一期的 `NetworkSession::close` 是同步的 |

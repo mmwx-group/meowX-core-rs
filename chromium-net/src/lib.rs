@@ -10,6 +10,6 @@ mod client_quic_test;
 mod transport;
 
 #[cfg(feature = "p_naive")]
-pub use client::{Client, Config, Protocol, Trust, TunnelStream};
+pub use client::{Client, Config, ConnectFailure, DialError, Protocol, Trust, TunnelStream};
 #[cfg(feature = "p_naive")]
 pub use transport::*;

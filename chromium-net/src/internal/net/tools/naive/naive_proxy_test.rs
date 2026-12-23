@@ -730,7 +730,7 @@ impl TestDial {
                 let _ = canceled.await;
             },
             Box::new(move |rv| {
-                let old = r.borrow_mut().replace(rv);
+                let old = r.borrow_mut().replace(rv.map_err(|err| err.error));
                 assert!(old.is_none(), "second result of a dial");
             }),
         );
@@ -2041,7 +2041,7 @@ async fn test_idle_disconnect_order() {
             p.dial(
                 target(),
                 std::future::pending(),
-                Box::new(move |rv| order.borrow_mut().push((id, rv.unwrap_err()))),
+                Box::new(move |rv| order.borrow_mut().push((id, rv.unwrap_err().error))),
             );
             settle().await;
             assert!(p.has_connection(id));
@@ -2377,7 +2377,7 @@ async fn test_client_dial_cancellation() {
     .await;
     assert_eq!(
         client.dial("a/b", 443).await.unwrap_err(),
-        base::ERR_ADDRESS_INVALID
+        base::ERR_ADDRESS_INVALID.into()
     );
     drop(client);
     wait_released(alive).await;

@@ -656,7 +656,7 @@ impl SslClientSocketImpl {
     }
 }
 
-pub(super) fn map_last_open_ssl_error(err: &Error) -> NetError {
+pub fn map_last_open_ssl_error(err: &Error) -> NetError {
     let (mut net_error, reason) = map_open_ssl_error_with_details(err);
     // A CertificateRequest stops the proxy handshake at the certificate
     // callback. No client certificate was requested on this path.

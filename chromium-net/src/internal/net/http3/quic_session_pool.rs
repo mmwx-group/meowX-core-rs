@@ -33,9 +33,16 @@ pub struct SessionRequest {
     pub(super) session: RefCell<Option<Rc<SessionHandle>>>,
     pub(super) was_added_to_job: Cell<bool>,
     pub(super) was_removed_from_job: Cell<bool>,
+    /// Go returns this inside the error.
+    pub(super) failure: RefCell<Option<socket::ConnectFailure>>,
 }
 
 impl SessionRequest {
+    /// Why the request failed, if the connection attempt knows.
+    pub fn connect_failure(&self) -> Option<socket::ConnectFailure> {
+        self.failure.borrow().clone()
+    }
+
     pub fn new(pool: &Rc<SessionPool>) -> Rc<SessionRequest> {
         Rc::new_cyclic(|weak_self| SessionRequest {
             weak_self: weak_self.clone(),
@@ -45,6 +52,7 @@ impl SessionRequest {
             session: RefCell::default(),
             was_added_to_job: Cell::default(),
             was_removed_from_job: Cell::default(),
+            failure: RefCell::default(),
         })
     }
 
@@ -235,6 +243,8 @@ impl SessionPool {
                 Some(session) => request.set_session(session.create_handle()),
                 None => return ERR_QUIC_PROTOCOL_ERROR,
             }
+        } else {
+            request.failure.replace(job.failure());
         }
         rv
     }
@@ -327,6 +337,10 @@ impl SessionPool {
             // Set every handle before a callback can start a new request.
             for request in &requests {
                 request.set_session(session.create_handle());
+            }
+        } else {
+            for request in &requests {
+                request.failure.replace(job.failure());
             }
         }
         // Callbacks may request another session or cancel a sibling inline.

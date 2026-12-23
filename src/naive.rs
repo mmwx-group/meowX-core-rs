@@ -227,11 +227,11 @@ impl Plan {
         let client = self.client(config, index, parent, network)?;
         let tunnel = match timeout(HANDSHAKE, client.dial(&host, port)).await? {
             Ok(tunnel) => tunnel,
-            Err(code) => {
-                if code == ERR_ABORTED {
+            Err(err) => {
+                if err.error == ERR_ABORTED {
                     self.forget(&client);
                 }
-                return Err(describe(code));
+                return Err(refusal(err, &self.config));
             }
         };
         if let Some(session) = app.session() {
@@ -313,19 +313,49 @@ fn describe(code: NetError) -> io::Error {
             return diagnostic("naive 用户名或密码错误");
         }
         ERR_TUNNEL_CONNECTION_FAILED => return diagnostic("naive 服务端拒绝建立隧道"),
-        // 开隧道时遇到的证书错误都汇成 ERR_PROXY_CERTIFICATE_INVALID
-        code if code == ERR_PROXY_CERTIFICATE_INVALID || net_base::is_certificate_error(code) => {
-            return diagnostic("naive 服务端证书不可信（不是受信任的签发者、域名不符或已过期）");
+        ERR_CERT_COMMON_NAME_INVALID => return explain("naive 服务端证书的域名不符，请检查 sni", code),
+        ERR_CERT_DATE_INVALID => return explain("naive 服务端证书过期或还没生效，也可能是本机时间不对", code),
+        ERR_CERT_AUTHORITY_INVALID => return explain("naive 服务端证书不是受信任的机构签发的", code),
+        code if net_base::is_certificate_error(code) => return explain("naive 服务端证书有问题", code),
+        ERR_ECH_NOT_NEGOTIATED => return diagnostic("naive 服务端没有接受 ECH（ECH 配置过期，或服务端没有开）"),
+        ERR_ECH_FALLBACK_CERTIFICATE_INVALID => {
+            return diagnostic("naive 服务端没有接受 ECH，外层域名的证书也不对（ECH 配置过期，或服务端没有开）");
         }
-        // Chromium 的 QUIC 握手失败不分原因，证书错误也是这个码
-        ERR_QUIC_PROTOCOL_ERROR | ERR_QUIC_HANDSHAKE_FAILED => {
-            return diagnostic("naive 的 QUIC 连接出错（服务端证书不可信、域名不符，或服务端的 QUIC 有问题）");
+        ERR_STRICT_ECH_REQUIRED => return diagnostic("naive 没有可用的 ECH 配置（DNS 里没有，或服务端不认又没给新的）"),
+        ERR_QUIC_PROTOCOL_ERROR | ERR_QUIC_HANDSHAKE_FAILED => return explain("naive 的 QUIC 连接出错", code),
+        ERR_SSL_PROTOCOL_ERROR | ERR_SSL_VERSION_OR_CIPHER_MISMATCH => {
+            return explain("naive 服务端的 TLS 握手出错", code);
         }
         #[cfg(unix)]
         ERR_INSUFFICIENT_RESOURCES => return io::Error::from_raw_os_error(libc::EMFILE),
         code => return io::Error::other(format!("naive: {}", net_base::error_to_string(code))),
     };
     kind.into()
+}
+
+fn explain(text: &str, code: NetError) -> io::Error {
+    io::Error::other(format!("{text}（{}）", net_base::error_to_string(code).trim_start_matches("net::")))
+}
+
+/// 开隧道失败的说明。Chromium 交出来的错误码很笼统（连不上服务器、证书不对、QUIC 出错各只有一个），
+/// 连接服务器时 TLS 或 QUIC 那一层给了原因的，以那个为准
+fn refusal(err: chromium::DialError, config: &chromium::Config) -> io::Error {
+    let Some(failure) = err.failure else {
+        return describe(err.error);
+    };
+    match failure.error {
+        code if net_base::is_certificate_error(code) && matches!(config.trust, chromium::Trust::Pinned(_)) => {
+            diagnostic("naive 服务端证书与填写的指纹不符")
+        }
+        // 普通的「超时」看不出是 UDP 的问题
+        ERR_TIMED_OUT if config.protocol == chromium::Protocol::Quic => {
+            diagnostic("naive 服务端的 QUIC 没有回应（UDP 不通，或服务端没有开 QUIC）")
+        }
+        ERR_QUIC_PROTOCOL_ERROR | ERR_QUIC_HANDSHAKE_FAILED if !failure.detail.is_empty() => {
+            io::Error::other(format!("naive 的 QUIC 连接出错：{}", failure.detail.trim_start_matches("quic: ")))
+        }
+        code => describe(code),
+    }
 }
 
 /// 内核的错误换成 Chromium 的错误码
@@ -670,7 +700,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let plan = config.proxies[0].naive.as_ref().unwrap();
         let client = plan.client(config, 0, Target::Direct, &SystemNet)?;
-        let mut tunnel = timeout(HANDSHAKE, client.dial("target.invalid", 443)).await?.map_err(describe)?;
+        let mut tunnel = timeout(HANDSHAKE, client.dial("target.invalid", 443)).await?.map_err(|err| refusal(err, &plan.config))?;
         let data: Vec<u8> = (0..50_000u32).map(|i| (i * 7) as u8).collect();
         tunnel.write_all(&data).await?;
         let mut got = vec![0; data.len()];
@@ -706,15 +736,19 @@ mod tests {
         network_changed(&trusted);
         echo(&trusted).await.unwrap();
         assert!(server.resumed.lock().unwrap().len() > after);
-        // 不受信任的签发者、名字不符、指纹不符都拒绝，且说得出是证书的问题
-        for (extra, roots) in [
-            (json!({}), vec![]),
-            (json!({"ca":server.ca,"sni":"other.test"}), vec![]),
-            (json!({"fingerprint":"00".repeat(32)}), vec![server.ca.as_str()]),
-        ] {
-            let err = echo(&config(extra.clone(), &roots)).await.unwrap_err();
-            assert!(err.to_string().contains("证书不可信"), "{extra}: {err}");
+        for (extra, want) in untrusted(&server.ca) {
+            let err = echo(&config(extra.clone(), &[])).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{extra}: {err}");
         }
+    }
+
+    /// 不受信任的签发者、名字不符、指纹不符都拒绝，且各有各的说法
+    fn untrusted(ca: &str) -> [(Value, &'static str); 3] {
+        [
+            (json!({"ca":null}), "不是受信任的机构签发的（ERR_CERT_AUTHORITY_INVALID）"),
+            (json!({"ca":ca,"sni":"other.test"}), "域名不符，请检查 sni（ERR_CERT_COMMON_NAME_INVALID）"),
+            (json!({"fingerprint":"00".repeat(32)}), "与填写的指纹不符"),
+        ]
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -736,8 +770,35 @@ mod tests {
         network_changed(&trusted);
         echo(&trusted).await.unwrap();
         assert_eq!(count(), 2);
-        let err = echo(&config(json!({"sni":"other.test"}))).await.unwrap_err();
-        assert!(err.to_string().contains("证书不可信"), "{err}");
+        for (extra, want) in untrusted(&ca) {
+            let err = echo(&config(extra.clone())).await.unwrap_err();
+            assert!(err.to_string().contains(want), "{extra}: {err}");
+        }
+    }
+
+    /// QUIC 端口上没有服务、收了包不回、不是 HTTP/3 的服务，分得出来
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn quic_failures_tell_the_reason() {
+        let silent = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let closed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port();
+        let Identity { tls, ca, .. } = identity(b"other");
+        let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls).unwrap();
+        let other = quinn::Endpoint::server(quinn::ServerConfig::with_crypto(Arc::new(crypto)), "127.0.0.1:0".parse().unwrap());
+        let other = other.unwrap();
+        let listener = other.clone();
+        tokio::spawn(async move { while let Some(Ok(_)) = listener.accept().await.map(|incoming| incoming.accept()) {} });
+        let fail = |port: u16| {
+            let node = json!({"name":"n","type":"naive","protocol":"quic","server":"127.0.0.1","port":port,"sni":"naive.test","ca":ca});
+            let config = Config::parse(json!({"proxies":[node],"rules":["MATCH,n"]}).to_string().as_bytes()).unwrap();
+            async move { echo(&Arc::new(config)).await.unwrap_err() }
+        };
+        let (silent, closed, other) =
+            tokio::join!(fail(silent.local_addr().unwrap().port()), fail(closed), fail(other.local_addr().unwrap().port()));
+        println!("{silent} | {closed} | {other}");
+        assert!(silent.to_string().contains("QUIC 没有回应"), "{silent}");
+        #[cfg(unix)]
+        assert_eq!(closed.kind(), io::ErrorKind::ConnectionRefused);
+        assert!(other.to_string().contains("naive 的 QUIC 连接出错：peer transport error"), "{other}");
     }
 
     /// 手工互通用：按 MEOW_NAIVE_PROFILE（JSON 配置）的第一个节点，把 MEOW_NAIVE_MAP（「本地端口=目标主机:端口」，逗号分隔）

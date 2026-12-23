@@ -9,9 +9,26 @@ use std::rc::{Rc, Weak};
 use super::*;
 use crate::internal::base::HostTask;
 use crate::internal::net::base::{self, NetError};
+use crate::internal::net::socket;
 use crate::internal::url;
 
-pub type DialCallback = Box<dyn FnOnce(Result<TunnelStream, NetError>)>;
+/// Why there is no tunnel. Go returns one error that wraps both.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialError {
+    /// Chromium's result, which names the failure only roughly: ERR_PROXY_CONNECTION_FAILED,
+    /// ERR_PROXY_CERTIFICATE_INVALID and ERR_QUIC_PROTOCOL_ERROR each have many reasons.
+    pub error: NetError,
+    /// The reason, if the connection to the proxy failed.
+    pub failure: Option<socket::ConnectFailure>,
+}
+
+impl From<NetError> for DialError {
+    fn from(error: NetError) -> DialError {
+        DialError { error, failure: None }
+    }
+}
+
+pub type DialCallback = Box<dyn FnOnce(Result<TunnelStream, DialError>)>;
 
 /// DialRequest binds the host's dial to one Accept and Connect. Only the
 /// network sequence touches it.
@@ -25,7 +42,7 @@ pub struct DialRequest {
 }
 
 impl DialRequest {
-    pub(super) fn complete(&self, result: Result<TunnelStream, NetError>) {
+    pub(super) fn complete(&self, result: Result<TunnelStream, DialError>) {
         let watcher = self.watcher.take();
         drop(watcher);
         let callback = self.callback.take();
@@ -49,7 +66,7 @@ impl Proxy {
         callback: DialCallback,
     ) {
         if self.closed.get() {
-            callback(Err(ERR_CLOSED));
+            callback(Err(ERR_CLOSED.into()));
             return;
         }
         let d = Rc::new(DialRequest {
@@ -115,7 +132,7 @@ impl Proxy {
         let position = self.waiting.borrow().iter().position(|waiting| Rc::ptr_eq(waiting, d));
         if let Some(position) = position {
             self.waiting.borrow_mut().remove(position);
-            d.complete(Err(err));
+            d.complete(Err(err.into()));
         }
         // Otherwise the posted accept is about to find dial_error.
     }
@@ -154,7 +171,7 @@ impl Proxy {
         }
         let waiting = self.waiting.take();
         for d in waiting {
-            d.complete(Err(ERR_CLOSED));
+            d.complete(Err(ERR_CLOSED.into()));
         }
         self.destroy_tunnels();
         self.context.session.close();

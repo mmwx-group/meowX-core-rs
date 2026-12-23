@@ -74,6 +74,9 @@ impl HttpProxyConnectJob {
         }
         let quic_session = self.quic_session.take();
         if let Some(quic_session) = quic_session {
+            if let Some(failure) = quic_session.connect_failure() {
+                self.state.set_failure(Some(failure));
+            }
             quic_session.cancel_request();
         }
         let transport_socket = self.transport_socket.take();

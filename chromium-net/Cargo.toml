@@ -7,7 +7,8 @@ license = "BSD-3-Clause"
 description = "Chromium 客户端网络栈（NaiveProxy v154.0.8037.49-5）的 Rust 移植，基线 MetaCubeX/naiveproxy-go e610e492。见 PORTING.md"
 
 [dependencies]
-tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util"] }
+# "net" 给高精度定时器用（AsyncFd）
+tokio = { version = "1", features = ["rt", "sync", "time", "macros", "io-util", "net"] }
 getrandom = "0.3"
 # 接收缓冲只追加、不清零（tokio 本来就依赖它）
 bytes = "1"
@@ -20,8 +21,12 @@ ruzstd = "0.9.1"
 ring = "0.17"
 
 [target.'cfg(unix)'.dependencies]
-# errno 到网络错误码的对应表（net_errors_posix）
+# errno 到网络错误码的对应表（net_errors_posix）；高精度定时器
 libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+# 高精度定时器
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["test-util", "net", "rt-multi-thread"] }

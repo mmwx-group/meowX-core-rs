@@ -34,6 +34,8 @@ pub(super) struct SessionAttempt {
     pub(super) next_state: Cell<State>,
     in_loop: Cell<bool>,
     pub(super) session: RefCell<Option<Rc<Session>>>,
+    /// Go returns this as the error.
+    pub(super) failure: RefCell<Option<socket::ConnectFailure>>,
     /// The socket being connected. Go cancels it through the context of the job.
     dial: RefCell<Option<HostTask>>,
 }
@@ -50,6 +52,7 @@ impl SessionAttempt {
             next_state: Cell::new(State::None),
             in_loop: Cell::default(),
             session: RefCell::default(),
+            failure: RefCell::default(),
             dial: RefCell::default(),
         })
     }
@@ -135,11 +138,13 @@ impl SessionAttempt {
         }
         self.next_state.set(State::CryptoConnect);
         let session = self.session();
-        if session.conn.error().is_some() {
+        if let Some(err) = session.conn.error() {
+            self.failure.replace(Some(connect_failure(&err)));
             return ERR_CONNECTION_CLOSED;
         }
         session.conn.start_reading();
-        if session.conn.error().is_some() {
+        if let Some(err) = session.conn.error() {
+            self.failure.replace(Some(connect_failure(&err)));
             return ERR_QUIC_PROTOCOL_ERROR;
         }
         OK
@@ -158,12 +163,11 @@ impl SessionAttempt {
                 a.on_crypto_connect_complete(result);
             }
         }));
-        if session
-            .conn
-            .error()
-            .is_some_and(|err| err.connection().is_some_and(|err| err.internal_code() == quic_core::QUIC_PROOF_INVALID))
-        {
-            return ERR_QUIC_HANDSHAKE_FAILED;
+        if let Some(err) = session.conn.error() {
+            self.failure.replace(Some(connect_failure(&err)));
+            if err.connection().is_some_and(|err| err.internal_code() == quic_core::QUIC_PROOF_INVALID) {
+                return ERR_QUIC_HANDSHAKE_FAILED;
+            }
         }
         result.map_or_else(|err| net_error(&err), |()| OK)
     }
@@ -204,6 +208,9 @@ impl SessionAttempt {
         }
         if self.next_state.get() != State::ConfirmConnection {
             panic!("unexpected QUIC handshake callback");
+        }
+        if let Err(err) = &result {
+            self.failure.replace(Some(connect_failure(err)));
         }
         let rv = self.do_loop(result.map_or_else(|err| net_error(&err), |()| OK));
         self.maybe_invoke_callback(rv);

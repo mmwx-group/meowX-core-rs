@@ -26,6 +26,10 @@ mod escape;
 #[cfg(feature = "p_base_util")]
 #[allow(unused_imports)]
 pub use escape::*;
+#[cfg(feature = "p_base_task")]
+mod high_resolution_timer;
+#[cfg(all(test, feature = "p_base_task"))]
+mod high_resolution_timer_test;
 #[cfg(feature = "p_base_util")]
 mod icu_utf;
 #[cfg(feature = "p_base_util")]

@@ -41,7 +41,7 @@ pub(super) fn to_ssl_error(err: QuicError) -> ssl::Error {
 pub(super) fn from_ssl_error(err: ssl::Error) -> QuicError {
     match err {
         ssl::Error::Net(code) => QuicError::Net(code),
-        err => QuicError::new(err.to_string()),
+        err => QuicError::Tls(Rc::new(err)),
     }
 }
 

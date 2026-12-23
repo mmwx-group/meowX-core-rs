@@ -274,6 +274,10 @@ impl SslConnectJob {
             *self.ech_retry_configs.borrow_mut() = Some(retry_configs);
             return self.reset_state_for_restart();
         }
+        if result != OK {
+            let detail = self.ssl_socket.borrow().as_ref().and_then(|ssl_socket| ssl_socket.handshake_error());
+            self.state.set_failure(Some(ConnectFailure { error: code, detail: detail.unwrap_or_default() }));
+        }
         if result == OK || is_certificate_error(code) {
             let ssl_socket = self.ssl_socket.borrow_mut().take();
             self.set_socket(ssl_socket);
