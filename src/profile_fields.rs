@@ -16,6 +16,121 @@ const CHECK: Section = Section(
 );
 const SECTIONS: &[&Section] = &[&TOP, &DNS, &TUN, &GROUP, &PROVIDER, &RULE, &CHECK];
 
+/// 只在检查配置字段时跳过顶层自定义模板。getConfig 仍把这些字段交给覆写脚本。
+/// serde_yaml_ng 展开别名后不保留锚点位置，需从原文检查自定义键下的整个块。
+pub(crate) fn remove_templates(raw: &mut Value, source: &[u8]) {
+    if !source.contains(&b'&') {
+        return;
+    }
+    let (Some(fields), Ok(text)) = (raw.as_object_mut(), std::str::from_utf8(source)) else {
+        return;
+    };
+    let mut root_indent = None;
+    let mut candidate = None;
+    let mut scan = AnchorScan::default();
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let mut content = line.trim_start();
+        if content.is_empty() || (scan.quote.is_none() && content.starts_with(['#', '%'])) {
+            continue;
+        }
+        if root_indent.is_none() && content.starts_with("---") {
+            continue;
+        }
+        let indent = line.len() - content.len();
+        // YAML 允许列表的 - 和所属的键同缩进，因此 - name: ... 不是下一个顶层键。
+        if indent == *root_indent.get_or_insert(indent)
+            && scan.quote.is_none()
+            && scan.flow == 0
+            && !content
+                .strip_prefix('-')
+                .is_some_and(|s| s.is_empty() || s.starts_with(char::is_whitespace))
+        {
+            let Some((key, value)) = content.split_once(':') else {
+                continue;
+            };
+            let key = key.trim_end().trim_matches(['\'', '"']);
+            candidate = (fields.contains_key(key)
+                && !TOP.1.split_ascii_whitespace().any(|k| k == key))
+            .then_some(key);
+            scan = AnchorScan::default();
+            content = value;
+        }
+        if let Some(key) = candidate {
+            if scan.line(content, indent) {
+                fields.shift_remove(key);
+                candidate = None;
+                scan = AnchorScan::default();
+            }
+        }
+    }
+}
+
+/// 输入已经通过 YAML 解析。这里只识别值开头的锚点，跳过字符串、注释和块标量。
+#[derive(Default)]
+struct AnchorScan {
+    quote: Option<u8>,
+    flow: usize,
+    scalar_indent: Option<usize>,
+}
+
+impl AnchorScan {
+    fn line(&mut self, text: &str, indent: usize) -> bool {
+        if self.scalar_indent.is_some_and(|n| indent > n) {
+            return false;
+        }
+        self.scalar_indent = None;
+        let mut start = self.quote.is_none();
+        let mut bytes = text.bytes().enumerate().peekable();
+        while let Some((i, c)) = bytes.next() {
+            let next = bytes.peek().map(|&(_, b)| b);
+            if let Some(q) = self.quote {
+                if (q == b'"' && c == b'\\') || (q == b'\'' && c == q && next == Some(q)) {
+                    bytes.next();
+                } else if c == q {
+                    self.quote = None;
+                }
+                continue;
+            }
+            if c == b'#' && (i == 0 || text.as_bytes()[i - 1].is_ascii_whitespace()) {
+                break;
+            }
+            if c.is_ascii_whitespace() {
+                continue;
+            }
+            match c {
+                b'&' if start => {
+                    return next
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                }
+                b'\'' | b'"' if start => self.quote = Some(c),
+                b'|' | b'>' if start => {
+                    self.scalar_indent = Some(indent);
+                    break;
+                }
+                b'{' | b'[' if start => {
+                    self.flow += 1;
+                    continue;
+                }
+                b'-' if start && next.is_some_and(|b| b.is_ascii_whitespace()) => continue,
+                b'}' | b']' => self.flow = self.flow.saturating_sub(1),
+                _ => {}
+            }
+            start = match c {
+                // 流式映射里，引号包住的键和它的值之间可以没有空格。
+                b':' => {
+                    next.is_some_and(|b| b.is_ascii_whitespace())
+                        || (self.flow > 0
+                            && i > 0
+                            && matches!(text.as_bytes()[i - 1], b'"' | b'\''))
+                }
+                b',' => self.flow > 0,
+                _ => false,
+            };
+        }
+        false
+    }
+}
+
 pub fn inspect(raw: &Value) -> Vec<Value> {
     let mut warnings = Vec::new();
     let mut section = |value: &Value, s: &Section, path: &str| {
@@ -76,6 +191,64 @@ pub fn inspect(raw: &Value) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anchors_anywhere_in_a_custom_block_only_remove_that_field() {
+        let source = r#"
+  templates:
+    note: no anchor here
+    nested:
+      group: &g {type: select, proxies: [DIRECT]}
+  keep: {}
+  x-anchors:
+    - &hk {name: 香港}
+  flow: {a: &a {type: http}}
+  nested-list: {items: ['# literal', &entry example]}
+  nodes:
+  - &node {name: local}
+  dns:
+    nameserver: &ns [1.1.1.1]
+    direct-nameserver: *ns
+  proxy-group: [*g]
+"#;
+        let mut raw = crate::control::yaml(source.as_bytes()).unwrap();
+        remove_templates(&mut raw, source.as_bytes());
+        assert_eq!(
+            raw,
+            json!({
+                "keep": {},
+                "dns": {"nameserver":["1.1.1.1"], "direct-nameserver":["1.1.1.1"]},
+                "proxy-group": [{"type":"select", "proxies":["DIRECT"]}]
+            })
+        );
+    }
+
+    #[test]
+    fn strings_comments_and_urls_are_not_anchor_declarations() {
+        let source = r#"
+extra:
+  quoted: "https://x/?a=1&b=2"
+  plain: https://x/?a=1&b=2
+  double: "name: \"quoted\" - &fake"
+  single: 'it''s a: &fake'
+  # entry: &fake
+  value: abc # - &fake
+other: {text: "a: &fake", label: 'b: &fake'}
+compact: {"label":"a: &fake"}
+multiline: "text
+  - &fake"
+literal: |
+  key: &fake
+  - &fake
+proxy-group: [] # &fake
+dns: {nameserver: &ns [1.1.1.1]}
+"#;
+        let mut raw = crate::control::yaml(source.as_bytes()).unwrap();
+        let expected = raw.clone();
+        remove_templates(&mut raw, source.as_bytes());
+        assert_eq!(raw, expected);
+    }
+
     #[test]
     fn reports_misplaced_keys_without_warn_on_disabled_defaults() {
         let warnings = inspect(&json!({
