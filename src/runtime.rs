@@ -1,4 +1,17 @@
-use std::{num::NonZeroUsize, thread};
+use std::{
+    num::NonZeroUsize,
+    sync::atomic::{AtomicBool, Ordering},
+    thread,
+};
+
+/// 低内存档（1 GB 的电视盒子）：工作线程、管道缓冲与 UDP 排队预算都减小。宿主在 `initClash` 里给，之后不改
+static LOW_MEMORY: AtomicBool = AtomicBool::new(false);
+pub(crate) fn set_low_memory(on: bool) {
+    LOW_MEMORY.store(on, Ordering::Relaxed);
+}
+pub(crate) fn low_memory() -> bool {
+    LOW_MEMORY.load(Ordering::Relaxed)
+}
 
 pub(crate) fn worker_threads(limit: usize) -> usize {
     worker_count(thread::available_parallelism().ok(), limit)

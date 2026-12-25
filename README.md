@@ -66,6 +66,14 @@ cd fuzz && cargo +nightly fuzz run config -- -max_total_time=60
 
 产物为 `build/MeowRustTunnel-arm64.aar`，最低 API 28。Android 实际服务入口为界面仓库 android/app/src/rustTun/ 下的 RustTunBackend，桌面实际入口为界面仓库的 lib/clash/service.dart。
 
+安卓 TV 版要兼容 32 位系统与安卓 6，另出一份双架构的（先 `rustup target add armv7-linux-androideabi`），产物为 `build/MeowRustTunnel-multi.aar`：
+
+```sh
+MEOWX_ANDROID_API=23 MEOWX_ANDROID_ABIS="armeabi-v7a arm64-v8a" bash build.sh
+```
+
+TV 版是原生 Kotlin，控制动作走 `RustCore.action`（JNI），不经 Dart FFI。
+
 ## 许可证
 
 本仓库自己的代码以 GPL-3.0 发布，见 `LICENSE`。GPL-3.0 允许商用和收费。把内核或带内核的安装包发给别人时，要：

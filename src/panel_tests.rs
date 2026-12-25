@@ -415,3 +415,72 @@ fn entry_ipv6_reaches_every_dial_path() {
     });
     panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
 }
+
+/// 主控 RPC：证书只拉一次；主控换了密钥（回 400 bad envelope）就重拉证书重发一次；非 2xx 的业务应答照样解出来
+#[test]
+fn rpc_reuses_the_certificate_and_recovers_from_a_new_master_key() {
+    let signer = Ed25519KeyPair::from_seed_unchecked(&[12; 32]).unwrap();
+    let license = signer.public_key().as_ref().to_vec();
+    RT.block_on(async {
+        let net = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/panel", net.local_addr().unwrap());
+        let paths = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        tokio::spawn(async move {
+            let (mut master, mut calls) = (StaticSecret::from([21; 32]), 0);
+            loop {
+                let (raw, _) = net.accept().await.unwrap();
+                let mut reader = BufReader::new(raw);
+                let (mut line, mut length) = (String::new(), 0);
+                reader.read_line(&mut line).await.unwrap();
+                let path = line.split(' ').nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let mut body = vec![0; length];
+                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut body).await.unwrap();
+                seen.lock().unwrap().push(path.clone());
+                let public = PublicKey::from(&master);
+                let (status, reply) = if path == "/panel/api/secure/cert" {
+                    let (key, exp) = (STANDARD.encode(public.as_bytes()), now() / 1000 + 300);
+                    let sig = signer.sign(format!("mmx-cert-v1\n{key}\n127.0.0.1\n{exp}").as_bytes());
+                    (200, json!({"masterPub":key,"expireUnix":exp,"domain":"127.0.0.1","sig":STANDARD.encode(sig)}).to_string().into_bytes())
+                } else {
+                    calls += 1;
+                    if calls == 2 {
+                        master = StaticSecret::from([22; 32]);
+                        (400, br#"{"error":"bad envelope"}"#.to_vec())
+                    } else {
+                        let hello: [u8; 32] = body[..32].try_into().unwrap();
+                        let shared = master.diffie_hellman(&PublicKey::from(hello));
+                        let salt = [hello, *public.as_bytes()].concat();
+                        let recv = derive(shared.as_bytes(), &salt, b"mmx-secure-rpc-c2s-v1").unwrap();
+                        let send = derive(shared.as_bytes(), &salt, b"mmx-secure-rpc-s2c-v1").unwrap();
+                        let inner = open(&recv, body[32..44].try_into().unwrap(), &mut body[44..].to_vec()).unwrap();
+                        let nonce = random().unwrap();
+                        (401, [&nonce[..], &seal(&send, nonce, &json!({"echo": inner})).unwrap()].concat())
+                    }
+                };
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len());
+                reader.into_inner().write_all(&[head.as_bytes(), &reply].concat()).await.unwrap();
+            }
+        });
+        let arg = json!({"base": base, "path": "/login", "payload": {"username": "a"}, "token": "t"});
+        for _ in 0..2 {
+            let v = rpc_with(&arg, &license).await.unwrap();
+            assert_eq!(v["status"], 401);
+            let echo = &v["body"]["echo"];
+            assert_eq!((&echo["path"], &echo["method"], &echo["username"], &echo["token"]), (&json!("/login"), &json!("POST"), &json!("a"), &json!("t")));
+        }
+        let (cert, rpc) = ("/panel/api/secure/cert", "/panel/api/secure/rpc");
+        assert_eq!(*paths.lock().unwrap(), [cert, rpc, rpc, cert, rpc]);
+        assert!(rpc_with(&json!({"base": base.replace("127.0.0.1", "localhost"), "path": "/x"}), &license).await.is_err());
+    });
+}

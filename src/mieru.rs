@@ -10,14 +10,14 @@ use std::{
     io,
     net::SocketAddrV4,
     num::NonZeroU32,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
 };
 
 fn seconds() -> io::Result<u64> {
-    Ok(SystemTime::now()
+    Ok(crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs())

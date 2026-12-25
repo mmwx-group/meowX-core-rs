@@ -580,6 +580,7 @@ fn stateless(m: &str, arg: &V, data: &V) -> Option<V> {
             json!(true)
         }
         "getMemory" => json!(memory().to_string()),
+        "meowCryptoBench" => text(crate::crypto_bench::run(arg["ms"].as_u64().unwrap_or(300))),
         _ => return None,
     })
 }
@@ -697,6 +698,18 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
     }
     if m == "meowDirectFetch" {
         return Ok(text(RT.block_on(crate::direct_fetch::fetch(&arg))));
+    }
+    // 安卓电视用的联网动作，都不碰控制面的状态
+    let tv = match m {
+        "meowPanelRpc" => Some(RT.block_on(crate::panel_wire::rpc(&arg))),
+        "meowPair" => Some(RT.block_on(crate::tv_pair::action(&arg))),
+        "meowClock" => Some(RT.block_on(crate::clock::sync(&arg))),
+        "meowDownload" => Some(crate::download::action(&arg)),
+        "meowQr" => Some(crate::tv_pair::qr(string(&arg, "text"))),
+        _ => None,
+    };
+    if let Some(result) = tv {
+        return result.map(text);
     }
     if m == "meowPo0Report" {
         return Ok(text(RT.block_on(crate::firewall::report(&arg))));
@@ -864,6 +877,7 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             if !dir.is_dir() {
                 return Err(invalid("configuration directory missing"));
             }
+            crate::runtime::set_low_memory(arg["low-memory"] == true);
             crate::geodata::set_home(&dir);
             crate::panel::home(&dir)?;
             crate::failure_log::load(&dir);
@@ -1019,14 +1033,18 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 let mixed = s.desktop.is_none();
                 s.mixed_mesh.replace(&cfg, mixed);
             }
-            #[cfg(not(target_os = "android"))]
-            if s.config.is_some() {
+            // 安卓上通常由隧道报「已启动」；电视的本机代理模式没有隧道，由宿主说明
+            if s.config.is_some() && (cfg!(not(target_os = "android")) || arg["standalone"] == true) {
                 started()
             }
             json!(true)
         }
         "stopListener" => {
             stop_listeners(&mut s);
+            #[cfg(target_os = "android")]
+            if arg["standalone"] == true {
+                stopped()
+            }
             json!(true)
         }
         "getCurrentProfileName" => json!(string(&s.state, "current-profile-name")),
@@ -1153,7 +1171,7 @@ struct Reply<'a> {
     data: V,
     code: i32,
 }
-fn action(raw: &[u8]) -> String {
+pub(crate) fn action(raw: &[u8]) -> String {
     let v: V = serde_json::from_slice(raw).unwrap_or_default();
     let m = string(&v, "method");
     install_panic_log();

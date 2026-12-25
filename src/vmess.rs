@@ -9,7 +9,7 @@ use sha2::Sha256;
 use std::{
     io,
     net::SocketAddrV4,
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use uuid::Uuid;
@@ -148,7 +148,7 @@ pub async fn relay(
         ]
         .concat(),
     );
-    let now = SystemTime::now()
+    let now = crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs();

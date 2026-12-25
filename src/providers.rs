@@ -394,6 +394,7 @@ impl Provider {
             return self.install(&bytes);
         }
         let agent = ureq::AgentBuilder::new()
+            .tls_config(crate::transport::Tls::plain())
             .timeout(Duration::from_secs(20))
             .build();
         let mut request = agent.get(url);

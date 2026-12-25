@@ -5,7 +5,7 @@ use crate::{
 };
 use jni::{
     objects::{GlobalRef, JByteArray, JClass, JIntArray, JObject, JValue},
-    sys::{jboolean, jint, jlong},
+    sys::{jboolean, jbyteArray, jint, jlong},
     JNIEnv, JavaVM,
 };
 use std::{
@@ -171,6 +171,11 @@ pub(crate) async fn overlay(
     stream.set_nodelay(true)?;
     Ok((Box::new(stream), Box::new(registration)))
 }
+/// 系统解析域名是调 Java，失败时 JNI 只说「Java exception was thrown」，用户看不懂
+fn unresolved(host: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, format!("找不到 {host}，请检查地址和网络"))
+}
+
 impl Network for Platform {
     fn network_changes(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
         Some(self.generation.subscribe())
@@ -191,12 +196,12 @@ impl Network for Platform {
         tokio::task::spawn_blocking(move||{
             let mut env=me.vm.attach_current_thread_as_daemon().map_err(io::Error::other)?;
             let result=env.with_local_frame(8,|env|->jni::errors::Result<_>{
-                let name=env.new_string(host)?;
+                let name=env.new_string(&host)?;
                 let array=env.call_method(me.owner.as_obj(),"resolve6","(Ljava/lang/String;)[B",&[JValue::Object(&name)])?.l()?;
                 env.convert_byte_array(JByteArray::from(array))
             });
             if result.is_err() && env.exception_check().unwrap_or(false){let _=env.exception_clear();}
-            let raw=result.map_err(io::Error::other)?;
+            let raw=result.map_err(|_|unresolved(&host))?;
             Ok(raw.chunks_exact(16).map(|b|std::net::Ipv6Addr::from(<[u8;16]>::try_from(b).unwrap())).collect())
         }).await?
     }
@@ -209,7 +214,7 @@ impl Network for Platform {
                 .attach_current_thread_as_daemon()
                 .map_err(io::Error::other)?;
             let result = env.with_local_frame(8, |env| -> jni::errors::Result<Vec<Ipv4Addr>> {
-                let name = env.new_string(host)?;
+                let name = env.new_string(&host)?;
                 let value = env
                     .call_method(
                         platform.owner.as_obj(),
@@ -229,7 +234,7 @@ impl Network for Platform {
             if result.is_err() && env.exception_check().unwrap_or(false) {
                 let _ = env.exception_clear();
             }
-            result.map_err(io::Error::other)
+            result.map_err(|_| unresolved(&host))
         })
         .await?
     }
@@ -640,7 +645,7 @@ fn start_with(
     // 收发包的主循环跑在 meow-rust-tun 线程（block_on），每条连接的转发、TLS、AEAD 分到 worker 上。
     // 以前整个数据面挤在一个线程，JNI 一卡所有流一起卡
     let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(crate::runtime::worker_threads(4))
+        .worker_threads(crate::runtime::worker_threads(if crate::runtime::low_memory() { 2 } else { 4 }))
         .thread_name("meow-rust-tun-worker")
         .enable_all()
         .build()?;
@@ -701,6 +706,35 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_start(
         Err(e) => {
             let _ = env.throw_new("java/io/IOException", e.to_string());
             0
+        }
+    }
+}
+/// 控制动作的 JNI 入口，给不经 Dart FFI 的宿主（安卓 TV 版是原生 Kotlin）用，请求 / 应答同 `meow_action`。
+/// 进出都是 UTF-8 字节：JNI 的字符串是变种 UTF-8，节点名里的 emoji 来回转换会坏。
+#[no_mangle]
+pub extern "system" fn Java_com_meowx_rustcore_RustCore_action(
+    mut env: JNIEnv,
+    _: JClass,
+    input: JByteArray,
+) -> jbyteArray {
+    crate::control::install_panic_log();
+    let reply = env
+        .convert_byte_array(input)
+        .map_err(io::Error::other)
+        .and_then(|raw| {
+            if raw.len() > 8 << 20 {
+                return Err(invalid("request exceeds 8 MiB"));
+            }
+            Ok(crate::control::action(&raw))
+        })
+        .and_then(|reply| env.byte_array_from_slice(reply.as_bytes()).map_err(io::Error::other));
+    match reply {
+        Ok(bytes) => bytes.into_raw(),
+        Err(e) => {
+            if !env.exception_check().unwrap_or(false) {
+                let _ = env.throw_new("java/io/IOException", e.to_string());
+            }
+            std::ptr::null_mut()
         }
     }
 }

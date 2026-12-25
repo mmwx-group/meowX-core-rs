@@ -14,7 +14,7 @@ use ring::{
 use std::{
     io,
     net::SocketAddrV4,
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
@@ -190,7 +190,7 @@ impl Method {
     }
 }
 fn epoch() -> io::Result<u64> {
-    Ok(SystemTime::now()
+    Ok(crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_err(io::Error::other)?
         .as_secs())

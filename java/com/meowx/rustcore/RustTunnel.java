@@ -102,7 +102,10 @@ public final class RustTunnel implements Closeable {
             for (android.net.LinkAddress link : links.getLinkAddresses()) {
                 if (java.util.Arrays.equals(address, link.getAddress().getAddress())) ours = true;
             }
-            if (!ours || !links.getRoutes().stream().anyMatch(route -> route.matches(destination))) continue;
+            // 不用 stream()：它是 API 24 起才有，安卓 6 上会 NoSuchMethodError
+            boolean routed = false;
+            for (android.net.RouteInfo route : links.getRoutes()) routed |= route.matches(destination);
+            if (!ours || !routed) continue;
             try (ParcelFileDescriptor copy = ParcelFileDescriptor.fromFd(fd)) {
                 network.bindSocket(copy.getFileDescriptor());
                 return true;
