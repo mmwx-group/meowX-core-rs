@@ -1,6 +1,6 @@
 # meowX-core-rs
 
-MeowX 的跨平台 Rust 代理内核（Android / Windows / Linux）。界面在 [meowX-android](https://github.com/mmwx-group/meowX-android)，以子模块方式把本仓库放在它的 `core/` 目录下：Android 打包先跑本仓库的 `build.sh` 出 aar，桌面由界面仓库的 CMake 编译本仓库的动态库、TUN 组件（`meowx-tun`）与 Windows 辅助服务（`meowx-helper`）。以 GPL-3.0 发布，第三方声明见 `NOTICE.md`。
+MeowX 的跨平台 Rust 代理内核（Android / Windows / Linux）。界面在 [meowX-android](https://github.com/mmwx-group/meowX-android)，以子模块方式把本仓库放在它的 `core/` 目录下：Android 打包先跑本仓库的 `build.sh` 出 aar，桌面由界面仓库的 CMake 编译本仓库的动态库、TUN 组件（`meowx-tun`）与 Windows 辅助服务（`meowx-helper`）。以 GPL-3.0 发布，见文末「许可证」。
 
 
 Android 通过系统 TCP 栈处理 IPv4 和 IPv6 的 TCP（把包改写到本机监听端口，两族共用一张 NAT 表实现），IPv6 的 UDP、ICMP 及带扩展首部的包走用户态 IP 栈；TUN 没有 IPv6 地址时 IPv6 TCP 也退回用户态栈。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
@@ -62,3 +62,19 @@ cd fuzz && cargo +nightly fuzz run config -- -max_total_time=60
 ```
 
 产物为 `build/MeowRustTunnel-arm64.aar`，最低 API 28。Android 实际服务入口为界面仓库 android/app/src/rustTun/ 下的 RustTunBackend，桌面实际入口为界面仓库的 lib/clash/service.dart。
+
+## 许可证
+
+本仓库自己的代码以 GPL-3.0 发布，见 `LICENSE`。GPL-3.0 允许商用和收费。把内核或带内核的安装包发给别人时，要：
+
+- 附上 GPL-3.0 许可证，并让对方能拿到**对应版本**的完整源码（含构建脚本）；
+- 不限制对方按 GPL-3.0 继续使用、修改和分发；
+- 附上第三方声明：`NOTICE.md`、`THIRD_PARTY_LICENSES.txt`、`chromium-net/LICENSE` 与 `chromium-net/licenses/`。只发二进制时也要附，客户端一般放在「开源许可」页。
+
+naive 出站（`chromium-net/`）来自 Chromium 与 naiveproxy，可以商用，条件是保留版权声明，且不得用原作者的名义做宣传。
+
+依赖变动后重新生成依赖的许可证汇总：
+
+```sh
+python3 scripts/third_party_licenses.py
+```
