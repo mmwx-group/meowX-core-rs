@@ -2,11 +2,15 @@
 
 meowX-rust-core（MeowX 的跨平台 Rust 代理内核）以 GNU General Public License v3.0 发布，完整许可证见 `LICENSE`。界面在另一个仓库 meowX-android，以子模块方式引用本仓库。
 
-Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The Hickory DNS Developers，© 2017 Google LLC），使用 chrono 0.4.45 记录本地日期（Copyright © 2014–2026 Kang Seonghoon and contributors）。两者均以 MIT 或 Apache-2.0 发布，MIT 许可正文见本文件。
+Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The Hickory DNS Developers，© 2017 Google LLC），使用 chrono 0.4.45 记录本地日期（Copyright © 2014–2026 Kang Seonghoon and contributors）。两者均以 MIT 或 Apache-2.0 发布。这两个库和其余随二进制分发的 Rust 依赖，清单与许可证正文见 `THIRD_PARTY_LICENSES.txt`。
 
 内核随附 netstack-smoltcp 0.2.5（上游提交 `0dd8eac3`），本地修改限制 TUN 的 TCP 套接字和收包队列。原始许可证保存在 `vendor/netstack-smoltcp/LICENSE-MIT` 和 `LICENSE-APACHE`。
 
 naive 出站使用 `chromium-net/`，它是 Chromium 客户端网络栈的 Rust 移植，按 BSD-3-Clause 发布。来源是 MetaCubeX/naiveproxy-go（提交 `e610e492`）与 klzgrad/naiveproxy v154.0.8037.49-5。版权归 The Chromium Authors 与 klzgrad，许可证正文见 `chromium-net/LICENSE`，其中引用的 Quiche、Abseil、ICU、modp_b64、url_parse 与 Go 的许可证见 `chromium-net/licenses/`。它的 TLS 与密码学部分移植自 BoringSSL，按 Apache-2.0 发布，许可证正文见 `chromium-net/licenses/boringssl.txt`。
+
+其中 `chromium-net/src/internal/url/` 的 URL 解析部分源自 Mozilla 的 nsURLParsers.cc（Copyright © 1998 Netscape Communications Corporation，原作者 Darin Fisher），以 MPL-1.1、GPL-2.0 或更新版本、LGPL-2.1 或更新版本三选一发布；随本内核分发时按 GPL-3.0 使用。声明原文见 `chromium-net/licenses/url_parse.txt`。
+
+以上许可证都允许商用，条件是分发源码或二进制时保留版权声明与许可证正文。Google、Chromium、naiveproxy 等名称只用于说明来源，不表示原作者为本项目背书。
 
 ## 内核随附的第三方许可正文
 
