@@ -1,7 +1,7 @@
 meowX-core-rs 随二进制分发的第三方 Rust 依赖
 由 scripts/third_party_licenses.py 生成，不要手改。其余第三方声明见 NOTICE.md。
 
-共 449 个包：
+共 450 个包：
 
   adler2 2.0.1 — 0BSD OR MIT OR Apache-2.0 — https://github.com/oyvindln/adler2
   aead 0.5.2 — MIT OR Apache-2.0 — https://github.com/RustCrypto/traits
@@ -285,6 +285,7 @@ meowX-core-rs 随二进制分发的第三方 Rust 依赖
   prost-derive 0.14.6 — Apache-2.0 — https://github.com/tokio-rs/prost
   psl 2.1.263 — MIT/Apache-2.0 — https://github.com/addr-rs/psl
   psl-types 2.0.11 — MIT/Apache-2.0 — https://github.com/addr-rs/psl-types
+  qrcodegen 1.8.0 — MIT — https://github.com/nayuki/QR-Code-generator
   quinn 0.11.12 — MIT OR Apache-2.0 — https://github.com/quinn-rs/quinn
   quinn-proto 0.11.19 — MIT OR Apache-2.0 — https://github.com/quinn-rs/quinn
   quinn-udp 0.5.16 — MIT OR Apache-2.0 — https://github.com/quinn-rs/quinn
@@ -11901,6 +11902,31 @@ SOFTWARE.
 MIT License
 
 Copyright (c) 2021 Rushmore Mushambi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+==============================================================================
+适用于：qrcodegen 1.8.0
+==============================================================================
+
+Copyright (c) Project Nayuki.
+https://www.nayuki.io/page/qr-code-generator-library
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
