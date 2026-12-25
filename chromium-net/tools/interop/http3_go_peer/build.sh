@@ -22,8 +22,10 @@ awk '
 /^import \($/ { print; print "\t\"sync/atomic\""; next }
 { print }
 /^func \(f \*framer\) HasData\(\) bool \{$/ { print "\tif f.corked.Load() {\n\t\treturn false\n\t}" }
-/^\) \(\[\]ackhandler.Frame, \[\]ackhandler.StreamFrame, protocol.ByteCount\) \{$/ {
-    print "\tif f.corked.Load() {\n\t\treturn frames, streamFrames, 0\n\t}"
+/^\) \(\[\]ackhandler.Frame, \[\]ackhandler.StreamFrame, protocol.ByteCount\) \{$/ { append = 1 }
+append && /^\tf.controlFrameMutex.Lock\(\)$/ {
+    print "\tif f.corked.Load() {\n\t\tf.controlFrameMutex.Unlock()\n\t\treturn frames, streamFrames, 0\n\t}"
+    append = 0
 }' "$cache/quic-go@v0.59.1/framer.go" > "$quic/framer.go"
 
 cat > "$quic/interop_hooks.go" <<'GO'
@@ -36,7 +38,12 @@ import (
 
 // Between Cork and Uncork the connection sends nothing but acknowledgements,
 // so the writes in between share a packet, in order.
-func (c *Conn) Cork() { c.framer.corked.Store(true) }
+// The lock keeps out a packet that is being filled: it would take only the first of the writes.
+func (c *Conn) Cork() {
+	c.framer.controlFrameMutex.Lock()
+	defer c.framer.controlFrameMutex.Unlock()
+	c.framer.corked.Store(true)
+}
 
 func (c *Conn) Uncork() {
 	c.framer.corked.Store(false)
