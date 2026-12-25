@@ -63,9 +63,88 @@ pub(crate) async fn request_full(
 }
 
 #[derive(Clone, Copy)]
-enum Family {
+pub(crate) enum Family {
     V4,
     V6,
+}
+
+/// 直连发一个请求，应答头到了就返回，正文由调用方读
+pub(crate) async fn open(
+    url: &Url,
+    method: http::Method,
+    headers: &[(&str, &str)],
+    data: Vec<u8>,
+    allow_self_signed: bool,
+    family: Option<Family>,
+) -> io::Result<http::Response<hyper::body::Incoming>> {
+    if !matches!(url.scheme(), "https" | "http") {
+        return Err(invalid("无效的服务地址"));
+    }
+    let host = url.host().ok_or(invalid("服务地址缺少主机名"))?;
+    let port = url
+        .port_or_known_default()
+        .ok_or(invalid("无效的服务端口"))?;
+    let ips: Vec<IpAddr> = match (host, family) {
+        (Host::Ipv4(ip), None | Some(Family::V4)) => vec![ip.into()],
+        (Host::Ipv6(ip), None | Some(Family::V6)) => vec![ip.into()],
+        (Host::Domain(name), Some(Family::V6)) => SystemNet
+            .resolve6(name)
+            .await?
+            .into_iter()
+            .map(IpAddr::from)
+            .collect(),
+        (Host::Domain(name), _) => SystemNet
+            .resolve(name)
+            .await?
+            .into_iter()
+            .map(IpAddr::from)
+            .collect(),
+        _ => return Err(invalid("地址与请求的 IP 协议族不匹配")),
+    };
+    let mut wire = None;
+    for ip in ips {
+        let socket = if ip.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        SystemNet.protect(crate::socket::handle(&socket))?;
+        if let Ok(s) = socket.connect(SocketAddr::new(ip, port)).await {
+            wire = Some(s);
+            break;
+        }
+    }
+    let mut wire: BoxStream = Box::new(wire.ok_or(invalid("直连服务失败"))?);
+    if url.scheme() == "https" {
+        let name = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
+        wire = Tls::with_trust(
+            name.to_owned(),
+            &[],
+            &["http/1.1".into()],
+            None,
+            allow_self_signed,
+        )?
+        .connect(wire)
+        .await?;
+    }
+    let mut req = http::Request::builder()
+        .method(method)
+        .uri(&url[url::Position::BeforePath..url::Position::AfterQuery])
+        .header(
+            "host",
+            &url[url::Position::BeforeHost..url::Position::AfterPort],
+        );
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let req = req
+        .body(Full::new(Bytes::from(data)))
+        .map_err(|_| invalid("请求参数无效"))?;
+    let (mut client, driver) = hyper::client::conn::http1::handshake(TokioIo::new(wire))
+        .await
+        .map_err(|_| invalid("连接失败"))?;
+    tokio::spawn(driver);
+    client.send_request(req).await.map_err(|_| invalid("服务应答失败"))
 }
 
 async fn request_full_on(
@@ -79,77 +158,7 @@ async fn request_full_on(
     family: Option<Family>,
 ) -> io::Result<(u16, http::HeaderMap, Vec<u8>)> {
     timeout(duration, async {
-        if !matches!(url.scheme(), "https" | "http") {
-            return Err(invalid("无效的服务地址"));
-        }
-        let host = url.host().ok_or(invalid("服务地址缺少主机名"))?;
-        let port = url
-            .port_or_known_default()
-            .ok_or(invalid("无效的服务端口"))?;
-        let ips: Vec<IpAddr> = match (host, family) {
-            (Host::Ipv4(ip), None | Some(Family::V4)) => vec![ip.into()],
-            (Host::Ipv6(ip), None | Some(Family::V6)) => vec![ip.into()],
-            (Host::Domain(name), Some(Family::V6)) => SystemNet
-                .resolve6(name)
-                .await?
-                .into_iter()
-                .map(IpAddr::from)
-                .collect(),
-            (Host::Domain(name), _) => SystemNet
-                .resolve(name)
-                .await?
-                .into_iter()
-                .map(IpAddr::from)
-                .collect(),
-            _ => return Err(invalid("地址与请求的 IP 协议族不匹配")),
-        };
-        let mut wire = None;
-        for ip in ips {
-            let socket = if ip.is_ipv4() {
-                TcpSocket::new_v4()?
-            } else {
-                TcpSocket::new_v6()?
-            };
-            SystemNet.protect(crate::socket::handle(&socket))?;
-            if let Ok(s) = socket.connect(SocketAddr::new(ip, port)).await {
-                wire = Some(s);
-                break;
-            }
-        }
-        let mut wire: BoxStream = Box::new(wire.ok_or(invalid("直连服务失败"))?);
-        if url.scheme() == "https" {
-            let name = url.host_str().unwrap_or_default().trim_matches(['[', ']']);
-            wire = Tls::with_trust(
-                name.to_owned(),
-                &[],
-                &["http/1.1".into()],
-                None,
-                allow_self_signed,
-            )?
-            .connect(wire)
-            .await?;
-        }
-        let mut req = http::Request::builder()
-            .method(method)
-            .uri(&url[url::Position::BeforePath..url::Position::AfterQuery])
-            .header(
-                "host",
-                &url[url::Position::BeforeHost..url::Position::AfterPort],
-            );
-        for (k, v) in headers {
-            req = req.header(*k, *v);
-        }
-        let req = req
-            .body(Full::new(Bytes::from(data)))
-            .map_err(|_| invalid("请求参数无效"))?;
-        let (mut client, driver) = hyper::client::conn::http1::handshake(TokioIo::new(wire))
-            .await
-            .map_err(|_| invalid("连接失败"))?;
-        tokio::spawn(driver);
-        let res = client
-            .send_request(req)
-            .await
-            .map_err(|_| invalid("服务应答失败"))?;
+        let res = open(url, method, headers, data, allow_self_signed, family).await?;
         let status = res.status().as_u16();
         let reply_headers = res.headers().clone();
         if limit == 0 {

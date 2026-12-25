@@ -140,7 +140,7 @@ pub(super) async fn handshake(
     let intermediates: Vec<_> = certificates[1..].iter().map(|c| CertificateDer::from(c.clone())).collect();
     let name = ServerName::try_from(config.server_name.clone()).map_err(io::Error::other)?;
     verifier
-        .verify_server_cert(&leaf, &intermediates, &name, &[], UnixTime::now())
+        .verify_server_cert(&leaf, &intermediates, &name, &[], crate::clock::unix())
         .map_err(io::Error::other)?;
 
     // ECDHE：组必须是我们在 supported_groups 里声明、TLS 1.2 能用的
