@@ -66,8 +66,9 @@ func (t *trace) checkPosted() error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for _, p := range t.packets {
-		// quic-go may add the QPACK acknowledgement of the request in front.
-		streams := slices.DeleteFunc(slices.Clone(p.streams), func(id uint64) bool { return id == 11 })
+		// The QPACK streams may share the packet: the acknowledgement of the request on 11, and on 7
+		// the table capacity, if the client's SETTINGS came in just before the request.
+		streams := slices.DeleteFunc(slices.Clone(p.streams), func(id uint64) bool { return id == 7 || id == 11 })
 		if p.sent && slices.Equal(streams, []uint64{0, 3}) {
 			return nil
 		}
