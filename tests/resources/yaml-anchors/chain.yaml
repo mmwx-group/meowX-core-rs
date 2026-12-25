@@ -1,0 +1,8 @@
+base: &base {type: select, proxies: [DIRECT]}
+middle: &middle {<<: *base, hidden: true}
+last: &last {<<: *middle, url: https://probe.example/}
+fallback: &fallback {type: fallback, proxies: [REJECT], icon: second}
+proxy-groups:
+  - {name: chained, <<: *last}
+  - {name: combined, <<: [*middle, *fallback]}
+rules: ['MATCH,combined']

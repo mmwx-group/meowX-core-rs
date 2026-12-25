@@ -1,0 +1,12 @@
+pr: &pr {type: select, proxies: [节点选择, 香港, 日本, DIRECT]}
+list: &list [香港, 日本]
+testurl: &testurl https://probe.example/generate_204
+proxies:
+  - {name: 香港, type: socks5, server: hk.example, port: 1080}
+  - {name: 日本, type: socks5, server: jp.example, port: 1080}
+  - {name: 美国, type: socks5, server: us.example, port: 1080}
+proxy-groups:
+  - {name: 流媒体, <<: *pr}
+  - {name: AI, <<: *pr, proxies: [美国]}
+  - {name: 节点选择, type: select, proxies: *list, url: *testurl}
+rules: ['DOMAIN,ai.example,AI', 'MATCH,流媒体']

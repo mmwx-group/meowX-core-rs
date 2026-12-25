@@ -183,32 +183,25 @@ pub(crate) fn yaml(data: &[u8]) -> io::Result<V> {
     if data.len() > 4 << 20 {
         return Err(invalid("configuration exceeds 4 MiB"));
     }
-    let mut tree: serde_yaml_ng::Value = serde_yaml_ng::from_slice(data).map_err(|e| {
-        io::Error::other(format!(
-            "invalid YAML near line {}",
-            e.location().map_or(0, |l| l.line())
-        ))
-    })?;
-    tree.apply_merge()
-        .map_err(|_| invalid("invalid YAML merge key"))?;
+    let tree = crate::yaml::parse(data)?;
     let v = serde_json::to_value(tree).map_err(|_| invalid("invalid YAML mapping key"))?;
     if !v.is_object() {
         return Err(invalid("profile must be a YAML mapping"));
     }
     Ok(v)
 }
-fn profile(data: &[u8], keys: &str) -> io::Result<V> {
+fn plaintext<'a>(data: &'a [u8], keys: &str) -> io::Result<std::borrow::Cow<'a, [u8]>> {
     if crate::subscription::encrypted(data) {
-        yaml(&crate::subscription::decrypt(data, keys)?)
+        Ok(crate::subscription::decrypt(data, keys)?.into())
     } else {
-        yaml(data)
+        Ok(data.into())
     }
 }
 fn read(path: &Path, keys: &str) -> io::Result<V> {
     if fs::metadata(path)?.len() > 4 << 20 {
         return Err(invalid("configuration exceeds 4 MiB"));
     }
-    profile(&fs::read(path)?, keys)
+    yaml(&plaintext(&fs::read(path)?, keys)?)
 }
 pub fn compile(raw: &V, selections: &V) -> io::Result<Config> {
     let catalog = Catalog::new(raw, &crate::geodata::home())?;
@@ -936,13 +929,15 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             read(&p, string(&arg, "age-secret-key"))?
         }
         "validateConfig" => {
-            let mut raw = profile(
+            let data = plaintext(
                 string(&arg, "data").as_bytes(),
                 string(&arg, "age-secret-key"),
             )?;
+            let mut raw = yaml(&data)?;
             // The client validates the original subscription before converting this
             // top-level node marker to dialer-proxy (or removing the node) at runtime.
             if arg["with-warnings"] == true {
+                crate::profile_fields::remove_templates(&mut raw, &data);
                 if let Some(nodes) = raw.get_mut("proxies").and_then(V::as_array_mut) {
                     for fields in nodes.iter_mut().filter_map(V::as_object_mut) {
                         fields.remove("_mmwx-mesh");
@@ -1210,6 +1205,10 @@ pub unsafe extern "C" fn meow_free(p: *mut c_char) {
 #[cfg(test)]
 #[path = "dns/proxy_tests.rs"]
 mod dns_proxy_tests;
+
+#[cfg(test)]
+#[path = "yaml_tests.rs"]
+mod yaml_tests;
 
 #[cfg(test)]
 mod tests {

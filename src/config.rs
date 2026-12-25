@@ -995,7 +995,8 @@ impl Config {
         if bytes.len() > 4 * 1024 * 1024 {
             return Err(invalid("configuration too large"));
         }
-        let raw = crate::control::yaml(bytes)?;
+        let mut raw = crate::control::yaml(bytes)?;
+        crate::profile_fields::remove_templates(&mut raw, bytes);
         let catalog = Catalog::new(&raw, &crate::geodata::home())?;
         catalog.load(Load::Cached);
         let (mut expanded, proxies) = catalog.expand(&raw)?;
