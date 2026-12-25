@@ -15,6 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUTPUT = os.path.join(ROOT, "THIRD_PARTY_LICENSES.txt")
 TARGETS = [
     "aarch64-linux-android",
+    "armv7-linux-androideabi",
     "x86_64-pc-windows-msvc",
     "x86_64-unknown-linux-gnu",
     "aarch64-unknown-linux-gnu",
@@ -72,6 +73,7 @@ FALLBACK = {
     "bech32": "Copyright (c) 2017 Clark Moody\n\n" + MIT,
     "boringtun": "Copyright (c) 2019 Cloudflare, Inc. All rights reserved.\n\n" + BSD3,
     "cookie-factory": "Copyright (c) Geoffroy Couprie, Pierre Chifflier\n\n" + MIT,
+    "qrcodegen": "Copyright (c) Project Nayuki.\nhttps://www.nayuki.io/page/qr-code-generator-library\n\n" + MIT,
 }
 
 
