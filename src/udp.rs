@@ -275,6 +275,7 @@ enum Relay {
     Shadowsocks,
     Socks5,
     Hysteria2,
+    Xwan,
     Mesh,
     Direct,
 }
@@ -286,6 +287,7 @@ impl Relay {
             }
             Kind::Wireguard | Kind::Tailscale if node.udp => Relay::Mesh,
             Kind::Hysteria2 => Relay::Hysteria2,
+            Kind::Xwan => Relay::Xwan,
             Kind::Socks5 if node.udp && node.xhttp.is_none() => Relay::Socks5,
             Kind::Ss if node.udp && node.shadow_tls.is_none() => {
                 Relay::Shadowsocks
@@ -867,6 +869,10 @@ impl Hub {
                             rx,
                         )
                         .await
+                    }
+                    Relay::Xwan => {
+                        let node = &cfg.proxies[index.unwrap()];
+                        crate::xwan::datagrams(&cfg, node, net.as_ref(), &assoc, rx).await
                     }
                     Relay::Shadowsocks => {
                         let p = &cfg.proxies[index.unwrap()];

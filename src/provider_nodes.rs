@@ -64,6 +64,26 @@ fn share_transport(
         _ => {}
     }
 }
+/// hysteria2 / xwan 链接的端口可以写成「443,20000-30000」（端口跳跃），标准的 URL 不行：取出整个列表，链接里只留第一个
+fn take_ports(link: &mut String) -> Option<String> {
+    let (scheme, rest) = link.split_once("://")?;
+    if !matches!(scheme, "hy2" | "hysteria2" | "xwan") {
+        return None;
+    }
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let (host, ports) = authority.rsplit_once(':')?;
+    if !ports
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b',' | b'-'))
+    {
+        return None;
+    }
+    let first = ports.find([',', '-']).filter(|n| *n > 0)?;
+    let start = scheme.len() + 3 + host.len() + 1;
+    let ports = ports.to_owned();
+    link.replace_range(start + first..start + ports.len(), "");
+    Some(ports)
+}
 fn share_link(line: &str) -> Option<V> {
     if let Some(text) = line.strip_prefix("vmess://") {
         let v: V = serde_json::from_str(&base64_text(text)?).ok()?;
@@ -127,6 +147,7 @@ fn share_link(line: &str) -> Option<V> {
             input = format!("ss://{enc}@{host}#{name}")
         }
     }
+    let ports = take_ports(&mut input);
     let u = url::Url::parse(&input).ok()?;
     let kind = match u.scheme() {
         "hy2" => "hysteria2",
@@ -134,8 +155,10 @@ fn share_link(line: &str) -> Option<V> {
         "socks" => "socks5",
         k => k,
     };
+    // 这两种的选项一样
+    let quic = matches!(kind, "hysteria2" | "xwan");
     let port = u.port_or_known_default().or(match kind {
-        "trojan" | "anytls" | "vless" | "hysteria2" => Some(443),
+        "trojan" | "anytls" | "vless" | "hysteria2" | "xwan" => Some(443),
         "socks5" => Some(1080),
         _ => None,
     })?;
@@ -155,7 +178,7 @@ fn share_link(line: &str) -> Option<V> {
             n["password"] = json!(p)
         }
         "vless" => n["uuid"] = json!(user),
-        "hysteria2" | "trojan" | "anytls" => {
+        "hysteria2" | "xwan" | "trojan" | "anytls" => {
             n["password"] = json!(if let Some(p) = password {
                 format!("{user}:{p}")
             } else {
@@ -172,6 +195,9 @@ fn share_link(line: &str) -> Option<V> {
             }
         }
         _ => return None,
+    }
+    if let Some(ports) = ports {
+        n["ports"] = json!(ports);
     }
     for (key, value) in u.query_pairs() {
         match key.to_ascii_lowercase().as_str() {
@@ -204,24 +230,19 @@ fn share_link(line: &str) -> Option<V> {
             "pinsha256" | "fingerprint" | "tls-fingerprint" if !value.is_empty() => {
                 n["fingerprint"] = json!(value)
             }
-            "obfs"
-                if kind == "hysteria2"
-                    && !value.eq_ignore_ascii_case("none")
-                    && !value.is_empty() =>
-            {
+            "obfs" if quic && !value.eq_ignore_ascii_case("none") && !value.is_empty() => {
                 n["obfs"] = json!(value)
             }
-            "mport" if kind == "hysteria2" => {
+            "obfs-password" if quic && !value.is_empty() => n["obfs-password"] = json!(value),
+            "mport" if quic => {
                 if let Ok(port) = value.parse::<u16>() {
                     n["port"] = json!(port);
                 } else {
                     n["ports"] = json!(value);
                 }
             }
-            "up" | "upmbps" if kind == "hysteria2" && !value.is_empty() => n["up"] = json!(value),
-            "down" | "downmbps" if kind == "hysteria2" && !value.is_empty() => {
-                n["down"] = json!(value)
-            }
+            "up" | "upmbps" if quic && !value.is_empty() => n["up"] = json!(value),
+            "down" | "downmbps" if quic && !value.is_empty() => n["down"] = json!(value),
             "support-x25519mlkem768"
                 if u.query_pairs()
                     .any(|(key, value)| key == "pbk" && !value.is_empty()) =>

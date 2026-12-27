@@ -1,11 +1,14 @@
 use super::brutal::Rate;
-use crate::{config::invalid, http_carrier::random_index, relay::Network};
-use blake2::{digest::consts::U32, Blake2b, Digest};
+use crate::{
+    config::invalid,
+    http_carrier::random_index,
+    relay::Network,
+    xwan::obfs::{Disguise, Obfs},
+};
 use quinn::{
     udp::{RecvMeta, Transmit},
     AsyncUdpSocket, UdpPoller,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::Value;
 use std::{
     fmt,
@@ -14,24 +17,26 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::io::ReadBuf;
 
 #[derive(Default, Clone)]
 pub struct Options {
-    salt_key: Option<Arc<[u8]>>,
+    obfs: Option<Obfs>,
     ports: Vec<(u16, u16)>,
     interval: (u64, u64),
     pub up: u64,
     pub down: u64,
+    /// 网络断一会儿时不放弃连接（xwan）
+    patient: bool,
 }
 fn text(v: Option<Value>) -> io::Result<String> {
     match v {
         None | Some(Value::Null) => Ok(String::new()),
         Some(Value::String(s)) => Ok(s.trim().to_owned()),
         Some(Value::Number(n)) => Ok(n.to_string()),
-        _ => Err(invalid("invalid Hysteria2 scalar")),
+        _ => Err(invalid("invalid QUIC node option")),
     }
 }
 pub(crate) fn bandwidth(s: &str) -> u64 {
@@ -70,26 +75,22 @@ pub(crate) fn bandwidth(s: &str) -> u64 {
 }
 impl Options {
     pub fn take(doc: &mut Value) -> io::Result<Self> {
-        if !matches!(doc["type"].as_str(), Some("hy2" | "hysteria2")) {
+        let patient = doc["type"] == "xwan";
+        if !patient && !matches!(doc["type"].as_str(), Some("hy2" | "hysteria2")) {
             return Ok(Self::default());
         }
-        let fields = doc
-            .as_object_mut()
-            .ok_or(invalid("invalid Hysteria2 node"))?;
+        let fields = doc.as_object_mut().ok_or(invalid("invalid QUIC node"))?;
         let mode = text(fields.remove("obfs"))?;
         let ps = fields.remove("obfs-password");
-        let salt_key = if mode.is_empty() {
+        let obfs = if mode.is_empty() {
             None
         } else {
-            if !mode.eq_ignore_ascii_case("salamander") {
-                return Err(invalid("unknown Hysteria2 obfuscation"));
-            }
-            let key = ps
+            let password = ps
                 .as_ref()
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
-                .ok_or(invalid("missing Salamander password"))?;
-            Some(Arc::from(key.as_bytes()))
+                .ok_or(invalid("missing obfuscation password"))?;
+            Some(Obfs::new(&mode, password, patient)?)
         };
         let up = bandwidth(&text(fields.remove("up"))?);
         let down = bandwidth(&text(fields.remove("down"))?);
@@ -104,7 +105,7 @@ impl Options {
                         .parse::<u16>()
                         .ok()
                         .filter(|p| *p > 0)
-                        .ok_or(invalid("invalid Hysteria2 port range"))
+                        .ok_or(invalid("invalid port range"))
                 };
                 let (a, b) = (port(a)?, port(b)?);
                 ranges.push((a.min(b), a.max(b)));
@@ -131,17 +132,18 @@ impl Options {
                     .trim_end_matches('s')
                     .parse::<u32>()
                     .map(|n| u64::from(n.max(5)))
-                    .map_err(|_| invalid("invalid Hysteria2 hop interval"))
+                    .map_err(|_| invalid("invalid hop interval"))
             };
             let (a, b) = (seconds(a)?, seconds(b)?);
             (a.min(b), a.max(b))
         };
         Ok(Self {
-            salt_key,
+            obfs,
             ports,
             interval,
             up,
             down,
+            patient,
         })
     }
     pub fn first_port(&self) -> Option<u16> {
@@ -159,7 +161,7 @@ impl Options {
             }
             index -= len;
         }
-        Err(invalid("empty Hysteria2 port list"))
+        Err(invalid("empty port list"))
     }
     pub(super) async fn socket(
         &self,
@@ -170,6 +172,7 @@ impl Options {
         actual: u16,
         rate: Arc<Rate>,
         runtime: &super::io_worker::IoWorker,
+        worked: bool,
     ) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         let destination = SocketAddr::new(logical.ip(), actual);
         let (s, actual, bridge) = if matches!(parent, crate::config::Target::Direct) {
@@ -186,7 +189,7 @@ impl Options {
             }
             s.set_nonblocking(true)?;
             net.protect_to(crate::socket::handle(&s), logical.ip())?;
-            if self.ports.is_empty() && self.salt_key.is_none() && self.up == 0 {
+            if self.ports.is_empty() && self.obfs.is_none() && self.up == 0 {
                 #[cfg(target_os="macos")]
                 return super::macos::wrap(runtime,s);
                 #[cfg(not(target_os="macos"))]
@@ -198,6 +201,16 @@ impl Options {
             let (s, addr, task) = crate::quic_path::bridge(outer).await?;
             (s, addr, Some(task))
         };
+        if let Some(obfs) = &self.obfs {
+            // 一个 socket 只往一个地址发，换端口也是换 socket。发不出去就算了
+            for greeting in obfs.greetings()? {
+                let _ = if bridge.is_some() {
+                    s.send(&greeting)
+                } else {
+                    s.send_to(&greeting, actual)
+                };
+            }
+        }
         let udp = {
             let _entered = runtime.handle.enter();
             tokio::net::UdpSocket::from_std(s)?
@@ -207,9 +220,17 @@ impl Options {
             logical,
             actual,
             bridge: bridge,
-            key: self.salt_key.clone(),
+            obfs: self.obfs.clone().map(Disguise::new).transpose()?,
             rate,
             scratch: std::sync::Mutex::new(vec![0; 65535]),
+            sealed: Default::default(),
+            outage: self.patient.then(|| {
+                Outage {
+                    worked,
+                    since: None,
+                }
+                .into()
+            }),
         }))
     }
     pub(super) fn hop(
@@ -234,16 +255,28 @@ impl Options {
                 };
                 tokio::time::sleep(Duration::from_secs(lo + jitter as u64)).await;
                 let Some(cfg) = cfg.upgrade() else { break };
+                if ep.open_connections() == 0 {
+                    break;
+                }
                 let next = async {
                     let port = this.choose(logical.port())?;
                     let socket = this
-                        .socket(&net, &cfg, parent, logical, port, rate.clone(), &*runtime)
+                        .socket(
+                            &net,
+                            &cfg,
+                            parent,
+                            logical,
+                            port,
+                            rate.clone(),
+                            &*runtime,
+                            true,
+                        )
                         .await?;
                     ep.rebind_abstract(socket)
                 }
                 .await;
                 if let Err(e) = next {
-                    crate::observe::log("warning", &format!("Hysteria2 port hop: {e}"));
+                    crate::observe::log("warning", &format!("QUIC port hop: {e}"));
                 }
             }
         }))
@@ -255,22 +288,28 @@ struct Path {
     bridge: Option<Arc<crate::quic_path::Bridge>>,
     logical: SocketAddr,
     actual: SocketAddr,
-    key: Option<Arc<[u8]>>,
+    obfs: Option<Disguise>,
     rate: Arc<Rate>,
     scratch: std::sync::Mutex<Vec<u8>>,
+    /// 混淆过、正要发出去的包
+    sealed: std::sync::Mutex<Vec<u8>>,
+    outage: Option<std::sync::Mutex<Outage>>,
+}
+/// quinn 遇到一次发送错误就放弃连接。用过的线路断一下不必这样：两秒以内只当是丢了包
+struct Outage {
+    /// 收到过包（端口跳跃换上的新 socket 算收到过）
+    worked: bool,
+    since: Option<Instant>,
+}
+impl Outage {
+    fn ignore(&mut self) -> bool {
+        self.worked
+            && self.since.get_or_insert_with(Instant::now).elapsed() < Duration::from_secs(2)
+    }
 }
 impl fmt::Debug for Path {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hysteria2Socket").finish_non_exhaustive()
-    }
-}
-fn mask(key: &[u8], salt: &[u8], payload: &mut [u8]) {
-    let block = Blake2b::<U32>::new()
-        .chain_update(key)
-        .chain_update(salt)
-        .finalize();
-    for (i, b) in payload.iter_mut().enumerate() {
-        *b ^= block[i % 32];
+        f.debug_struct("QuicPath").finish_non_exhaustive()
     }
 }
 struct Poller {
@@ -279,7 +318,7 @@ struct Poller {
 }
 impl fmt::Debug for Poller {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Hysteria2Writable")
+        f.write_str("QuicPathWritable")
     }
 }
 impl UdpPoller for Poller {
@@ -318,25 +357,27 @@ impl AsyncUdpSocket for Path {
         if self.rate.delay_until().is_some() {
             return Err(io::ErrorKind::WouldBlock.into());
         }
-        let mut buf = Vec::new();
-        let data = if let Some(key) = &self.key {
-            let mut salt = [0; 8];
-            SystemRandom::new()
-                .fill(&mut salt)
-                .map_err(|_| invalid("missing random bytes"))?;
-            buf.extend_from_slice(&salt);
-            buf.extend_from_slice(t.contents);
-            mask(key, &salt, &mut buf[8..]);
-            &buf
+        let mut sealed = self.sealed.lock().unwrap();
+        let data = if let Some(obfs) = &self.obfs {
+            obfs.seal(t.contents, &mut sealed)?;
+            &sealed
         } else {
             t.contents
         };
-        let n = if self.bridge.is_some() {
-            self.udp.try_send(data)?
+        let sent = if self.bridge.is_some() {
+            self.udp.try_send(data)
         } else {
-            self.udp.try_send_to(data, self.actual)?
+            self.udp.try_send_to(data, self.actual)
         };
-        self.rate.sent(n);
+        if let Some(outage) = &self.outage {
+            let mut outage = outage.lock().unwrap();
+            match &sent {
+                Ok(_) => outage.since = None,
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock && outage.ignore() => return Ok(()),
+                Err(_) => {}
+            }
+        }
+        self.rate.sent(sent?);
         Ok(())
     }
     fn poll_recv(
@@ -345,7 +386,7 @@ impl AsyncUdpSocket for Path {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [RecvMeta],
     ) -> Poll<io::Result<usize>> {
-        // headroom for the Salamander salt so the final eight bytes of a full datagram survive.
+        // headroom for what the obfuscation adds, so that the end of a full datagram survives.
         let mut wire = self.scratch.lock().unwrap();
         for _ in 0..32 {
             let mut buf = ReadBuf::new(&mut wire);
@@ -354,18 +395,19 @@ impl AsyncUdpSocket for Path {
                 continue;
             }
             let data = buf.filled_mut();
-            let clear = if let Some(key) = &self.key {
-                if data.len() <= 8 {
+            let clear = if let Some(obfs) = &self.obfs {
+                let Some(clear) = obfs.open(data) else {
                     continue;
-                }
-                let (salt, rest) = data.split_at_mut(8);
-                mask(key, salt, rest);
-                rest
+                };
+                clear
             } else {
                 data
             };
             if clear.len() > bufs[0].len() {
                 continue;
+            }
+            if let Some(outage) = &self.outage {
+                outage.lock().unwrap().worked = true;
             }
             bufs[0][..clear.len()].copy_from_slice(clear);
             meta[0] = RecvMeta {

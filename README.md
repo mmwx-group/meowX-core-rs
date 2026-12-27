@@ -17,6 +17,7 @@ Android TUN 转发 IPv4 和 IPv6 的 TCP 与 UDP。IPv6 地址参与分流，支
 | Trojan、Snell | 协议自己的 UDP 帧，经流传输。Snell 支持 v4、v5 和 v6 的 default、unshaped、unsafe-raw |
 | Mieru | SOCKS5 UDP ASSOCIATE，可走 TCP 或带可靠传输的 UDP 底层 |
 | Hysteria2 | QUIC DATAGRAM，支持分片重组、Salamander、端口跳转和带宽参数 |
+| xwan | QUIC DATAGRAM，与 TCP 共用一条连接。选项与 Hysteria2 相同，`obfs` 除 `salamander` 外还可以是 `aes`、`quic`、`stun`、`dtls`、`ascii`。TCP 下载由滑动窗口纠错保护 |
 | Shadowsocks | 独立加密 UDP 数据报，支持 AES-GCM、ChaCha20-Poly1305 及对应的 2022 方法 |
 | SOCKS5 | TCP 或 TLS 控制连接协商 UDP ASSOCIATE，再使用服务端返回的 UDP 中继地址 |
 
@@ -40,7 +41,7 @@ Tailscale 节点通过 TS2021 注册，持续读取控制端网络图，匹配�
 - proxy-providers 支持 inline、http、应用数据目录内的 file。组通过 use、include-all、include-all-proxies、include-all-providers 引入成员。支持名称及协议筛选、重名处理、节点名称覆写。除了 Clash 节点列表，也可解析已接入协议中的常用分享链接及其 Base64 列表。可用协议和传输选项受本内核出站实现约束。
 - 订阅含远端供应器时，节点页的「节点视图」提供相应的「更新节点集」及「更新规则集」。运行中可以从界面发起更新。HTTP 供应器可通过 `proxy:` 指定节点或策略组，启动首次拉取与手动、定时更新均使用所选出站。文件读取范围限定在应用数据目录内。部分分享链接和节点覆写参数尚待逐项对照。终端进程与明文 HTTP 元数据的可见性取决于入站。
 
-Windows 和 Linux 的 TUN 由授权辅助进程管理网卡与路由，代理协议在应用进程内处理。Hysteria2、WireGuard 和 Tailscale 的 `dialer-proxy` 可选具备数据报转发能力的上游。Tailscale 的控制和 DERP 连接也遵循所选上游。WireGuard 和 Tailscale 可用于 TUN 及本地混合端口，可按 IPv6 地址选路，内层 TCP 和 UDP 支持双栈。Windows 使用当前用户的 DPAPI 保护 Tailscale 身份，Linux 使用仅当前用户可读写的状态文件。
+Windows 和 Linux 的 TUN 由授权辅助进程管理网卡与路由，代理协议在应用进程内处理。Hysteria2、xwan、WireGuard 和 Tailscale 的 `dialer-proxy` 可选具备数据报转发能力的上游。Tailscale 的控制和 DERP 连接也遵循所选上游。WireGuard 和 Tailscale 可用于 TUN 及本地混合端口，可按 IPv6 地址选路，内层 TCP 和 UDP 支持双栈。Windows 使用当前用户的 DPAPI 保护 Tailscale 身份，Linux 使用仅当前用户可读写的状态文件。
 
 Android 订阅默认使用 `mihomo/1.19.0 MeowX/<版本> (Android)`。启用统一延迟时，「HTTPS 延迟」复用已建连接，显示第二次 HEAD 的耗时。「真连接延迟」包含冷连接握手。
 

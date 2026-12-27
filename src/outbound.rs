@@ -4,7 +4,7 @@
 //! [`relay`] 是唯一按 [`Kind`] 分派的地方。接一个新的流式协议：实现 `Outbound`，在 `relay` 里加一行，
 //! 再在 config.rs 里解析它的字段。
 //!
-//! 自带传输的协议（Hysteria2 的 QUIC、WireGuard / Tailscale、Mieru 的 UDP 底层、naive 的 Chromium 网络栈）不经这条线路，仍在
+//! 自带传输的协议（Hysteria2 和 xwan 的 QUIC、WireGuard / Tailscale、Mieru 的 UDP 底层、naive 的 Chromium 网络栈）不经这条线路，仍在
 //! `relay::forward` 里各有一条分支；协议的共性判断收在 [`Kind`] 的几个方法上，不再到处写 `matches!`。
 use crate::{
     config::{invalid, Kind, Proxy},
@@ -33,7 +33,7 @@ impl Kind {
     }
     /// 自带传输（QUIC 或 WireGuard），不在 TCP 线路上握手
     pub(crate) fn owns_transport(self) -> bool {
-        matches!(self, Kind::Hysteria2) || self.is_mesh()
+        matches!(self, Kind::Hysteria2 | Kind::Xwan) || self.is_mesh()
     }
 }
 
@@ -90,7 +90,7 @@ where
         Kind::Socks5 => Socks5.relay(s, client, wire).await,
         Kind::Trojan => Trojan.relay(s, client, wire).await,
         Kind::Vless => Vless.relay(s, client, wire).await,
-        Kind::Hysteria2 | Kind::Naive | Kind::Wireguard | Kind::Tailscale => {
+        Kind::Hysteria2 | Kind::Xwan | Kind::Naive | Kind::Wireguard | Kind::Tailscale => {
             Err(invalid("unexpected stream relay path"))
         }
     }

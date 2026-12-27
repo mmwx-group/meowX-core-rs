@@ -1,0 +1,315 @@
+//! 滑动窗口纠错的解码端：GF(256) 上的方程组，边收边消元。
+//!
+//! 校验包第一次管到一个还没到的符号时，这个符号得到一个列号，列号按符号编号的顺序给。每个方程的主元是它最新的那个
+//! 符号，系数是 1，别的方程里没有这个符号；这样最老的符号留作自由变量，报告里马上能说出缺哪些。先算系数、后算数据，
+//! 没有新信息的方程几乎不花时间。
+use super::{gf, wire::*};
+use bytes::Bytes;
+use std::collections::VecDeque;
+
+/// 最多留多少个方程：300 Mbps × 600 ms 丢 40% 时剩下的，还有富余
+const MAX_ROWS: usize = 8192;
+
+/// 序号为 `serial` 的校验包里，离它的终点 `distance` 个符号的那个符号的系数
+pub fn coefficient(serial: u32, distance: u32, sparse: bool) -> u8 {
+    let mut x = serial
+        .wrapping_mul(0x9e37_79b9)
+        .wrapping_add(distance.wrapping_mul(0x85eb_ca6b));
+    x = (x ^ x >> 16).wrapping_mul(0x7feb_352d);
+    x = (x ^ x >> 15).wrapping_mul(0x846c_a68b);
+    x ^= x >> 16;
+    if sparse && x & 768 != 0 || distance >= BLOCK as u32 && x & 256 != 0 {
+        return 0;
+    }
+    (x as u8).max(1)
+}
+
+#[derive(Clone)]
+enum Symbol {
+    /// 还没有校验包管到它
+    Unknown,
+    /// 缺，列号是这个
+    Missing(i64),
+    Here(Bytes),
+}
+
+/// 一个方程：`coef[i]` 乘第 `lo + i` 列的符号，加起来是 `data`。第一个系数不是 0，最后一个是主元的，等于 1
+struct Row {
+    lo: i64,
+    coef: Vec<u8>,
+    data: Vec<u8>,
+}
+
+struct Column {
+    id: i64,
+    /// 主元是这一列的方程
+    row: Option<Box<Row>>,
+}
+
+/// 算一个方程的数据时要加上的一项
+enum Term {
+    Symbol(i64),
+    Row(usize),
+}
+
+/// 刚到的或解出来的符号
+pub type Fresh = Vec<(i64, Bytes)>;
+
+#[derive(Default)]
+pub struct Decoder {
+    /// 从 `kept` 号开始的符号
+    symbols: VecDeque<Symbol>,
+    kept: i64,
+    /// 从第 `first` 列开始
+    columns: VecDeque<Column>,
+    first: i64,
+    /// 这之前的符号要么到了，要么有列号
+    end: i64,
+    rows: usize,
+    // 重复使用的缓冲区
+    coef: Vec<u8>,
+    terms: Vec<(Term, u8)>,
+}
+
+impl Decoder {
+    /// `base` 之前的符号都齐了。它们的列不再需要；数据还要留 768 个，校验包可能往回管这么远
+    pub fn advance(&mut self, base: i64) {
+        while self.columns.front().is_some_and(|c| c.id < base) {
+            self.columns.pop_front();
+            self.first += 1;
+        }
+        let kept = base - MAX_SPAN;
+        if kept > self.kept {
+            self.symbols
+                .drain(..self.symbols.len().min((kept - self.kept) as usize));
+            self.kept = kept;
+        }
+    }
+
+    /// 丢掉所有方程。缺的符号照旧缺着
+    pub fn forget(&mut self) {
+        self.columns.iter_mut().for_each(|c| c.row = None);
+        self.rows = 0;
+    }
+
+    fn symbol(&mut self, id: i64) -> &mut Symbol {
+        let at = (id - self.kept) as usize;
+        if at >= self.symbols.len() {
+            self.symbols.resize(at + 1, Symbol::Unknown);
+        }
+        &mut self.symbols[at]
+    }
+
+    /// 符号 `id` 到了，之前没有过
+    pub fn original(&mut self, id: i64, data: Bytes, fresh: &mut Fresh) {
+        let Symbol::Missing(column) =
+            std::mem::replace(self.symbol(id), Symbol::Here(data.clone()))
+        else {
+            return fresh.push((id, data));
+        };
+        fresh.push((id, data.clone()));
+        let at = (column - self.first) as usize;
+        if let Some(mut row) = self.columns[at].row.take() {
+            // 去掉主元，剩下的说的是更老的符号
+            self.rows -= 1;
+            gf::add(&mut row.data, &data, 1);
+            row.coef.pop();
+            while row.coef.last() == Some(&0) {
+                row.coef.pop();
+            }
+            let factor = gf::inverse(row.coef[row.coef.len() - 1]);
+            gf::scale(&mut row.coef, factor);
+            gf::scale(&mut row.data, factor);
+            self.insert(*row, fresh);
+            return;
+        }
+        for i in at + 1..self.columns.len() {
+            let Some(row) = &mut self.columns[i].row else {
+                continue;
+            };
+            if row.lo > column {
+                continue;
+            }
+            let c = std::mem::take(&mut row.coef[(column - row.lo) as usize]);
+            if c != 0 {
+                gf::add(&mut row.data, &data, c);
+                self.settle(i, fresh);
+            }
+        }
+    }
+
+    /// 一个校验包。`base` 之前的符号都齐了
+    pub fn check(
+        &mut self,
+        serial: u32,
+        (end, span, sparse): (i64, i64, bool),
+        base: i64,
+        data: &[u8],
+        fresh: &mut Fresh,
+    ) {
+        for id in self.end.max(base)..end {
+            let column = self.first + self.columns.len() as i64;
+            let symbol = self.symbol(id);
+            if !matches!(symbol, Symbol::Here(_)) {
+                *symbol = Symbol::Missing(column);
+                self.columns.push_back(Column { id, row: None });
+            }
+        }
+        self.end = self.end.max(end);
+        let mut coef = std::mem::take(&mut self.coef);
+        coef.clear();
+        coef.resize(self.columns.len(), 0);
+        if let Some(row) = self.reduce(serial, (end, span, sparse), data, &mut coef) {
+            self.insert(row, fresh);
+        }
+        self.coef = coef;
+    }
+
+    /// 校验包去掉已知的符号和别的方程的主元后剩下的方程。`coef` 每列一个 0
+    fn reduce(
+        &mut self,
+        serial: u32,
+        (end, span, sparse): (i64, i64, bool),
+        data: &[u8],
+        coef: &mut [u8],
+    ) -> Option<Row> {
+        self.terms.clear();
+        let (mut lo, mut hi) = (usize::MAX, 0);
+        for id in (end - span..end).rev() {
+            let c = coefficient(serial, (end - 1 - id) as u32, sparse);
+            if c == 0 {
+                continue;
+            }
+            match self.symbols.get((id - self.kept) as usize) {
+                Some(Symbol::Here(_)) => self.terms.push((Term::Symbol(id), c)),
+                Some(Symbol::Missing(column)) => {
+                    let at = (column - self.first) as usize;
+                    coef[at] = c;
+                    (lo, hi) = (lo.min(at), hi.max(at));
+                }
+                _ => return None, // 已经不留了
+            }
+        }
+        if lo == usize::MAX {
+            return None;
+        }
+        // 从新到老去掉别的方程的主元，每次可能带进更老的列
+        let mut at = hi;
+        loop {
+            let c = coef[at];
+            if let Some(row) = self.columns[at].row.as_ref().filter(|_| c != 0) {
+                let from = (row.lo - self.first) as usize;
+                gf::add(&mut coef[from..], &row.coef, c);
+                self.terms.push((Term::Row(at), c));
+                lo = lo.min(from);
+            }
+            if at == lo {
+                break;
+            }
+            at -= 1;
+        }
+        let coef = &coef[lo..=hi];
+        let skip = coef.iter().position(|c| *c != 0)?; // 全是 0：没有新信息
+        let coef = &coef[skip..=coef.iter().rposition(|c| *c != 0)?];
+        let factor = gf::inverse(coef[coef.len() - 1]);
+        let mut row = Row {
+            lo: self.first + (lo + skip) as i64,
+            coef: vec![0; coef.len()],
+            data: vec![0; SYMBOL],
+        };
+        gf::add(&mut row.coef, coef, factor);
+        gf::add(&mut row.data, data, factor);
+        for (term, c) in &self.terms {
+            let source: &[u8] = match term {
+                Term::Symbol(id) => match &self.symbols[(id - self.kept) as usize] {
+                    Symbol::Here(data) => data,
+                    _ => unreachable!("上面看过"),
+                },
+                Term::Row(at) => &self.columns[*at].row.as_ref()?.data,
+            };
+            gf::add(
+                &mut row.data,
+                source,
+                gf::MUL[usize::from(factor)][usize::from(*c)],
+            );
+        }
+        Some(row)
+    }
+
+    /// 加进一个方程，里面没有别的方程的主元。把它的主元从更新的方程里去掉
+    fn insert(&mut self, row: Row, fresh: &mut Fresh) {
+        let pivot = row.lo + row.coef.len() as i64 - 1;
+        let at = (pivot - self.first) as usize;
+        for i in at + 1..self.columns.len() {
+            let Some(other) = &mut self.columns[i].row else {
+                continue;
+            };
+            if other.lo > pivot || other.coef[(pivot - other.lo) as usize] == 0 {
+                continue;
+            }
+            let c = other.coef[(pivot - other.lo) as usize];
+            if row.lo < other.lo {
+                other
+                    .coef
+                    .splice(..0, std::iter::repeat_n(0, (other.lo - row.lo) as usize));
+                other.lo = row.lo;
+            }
+            gf::add(
+                &mut other.coef[(row.lo - other.lo) as usize..],
+                &row.coef,
+                c,
+            );
+            gf::add(&mut other.data, &row.data, c);
+            self.settle(i, fresh);
+        }
+        if row.coef.len() == 1 {
+            return self.solved(at, row.data, fresh);
+        }
+        self.columns[at].row = Some(Box::new(row));
+        self.rows += 1;
+        if self.rows > MAX_ROWS {
+            // 丢最新的：老的正挡着交付
+            if let Some(newest) = self.columns.iter_mut().rev().find(|c| c.row.is_some()) {
+                newest.row = None;
+                self.rows -= 1;
+            }
+        }
+    }
+
+    /// 第 `at` 列的方程变短了；只剩主元时，主元就解出来了
+    fn settle(&mut self, at: usize, fresh: &mut Fresh) {
+        let Some(row) = &mut self.columns[at].row else {
+            return;
+        };
+        let zeros = row.coef.iter().take_while(|c| **c == 0).count();
+        if zeros + 1 < row.coef.len() {
+            row.coef.drain(..zeros);
+            row.lo += zeros as i64;
+        } else if let Some(row) = self.columns[at].row.take() {
+            self.rows -= 1;
+            self.solved(at, row.data, fresh);
+        }
+    }
+
+    fn solved(&mut self, at: usize, data: Vec<u8>, fresh: &mut Fresh) {
+        let id = self.columns[at].id;
+        let data = Bytes::from(data);
+        *self.symbol(id) = Symbol::Here(data.clone());
+        fresh.push((id, data));
+    }
+
+    /// `missing` 是第 `block` 块里缺的符号。去掉已经有方程的：再来几个包就能解出来，不必都要
+    pub fn need(&self, block: i64, missing: u64) -> u64 {
+        let mut need = missing;
+        for bit in (0..BLOCK).filter(|bit| missing >> bit & 1 != 0) {
+            if let Some(Symbol::Missing(column)) =
+                self.symbols.get((block * BLOCK + bit - self.kept) as usize)
+            {
+                if self.columns[(column - self.first) as usize].row.is_some() {
+                    need &= !(1 << bit);
+                }
+            }
+        }
+        need
+    }
+}

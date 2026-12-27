@@ -296,6 +296,7 @@ fn proxies(raw: &V, sel: &V) -> V {
             "vless" => "Vless",
             "http" => "Http",
             "socks5" => "Socks5",
+            "xwan" => "Xwan",
             "direct" => "Direct",
             s => s,
         };

@@ -692,6 +692,17 @@ pub(crate) fn forward<'a, N: Network>(
                 )
                 .await;
         }
+        if let Some(p) = proxy.filter(|p| p.kind == Kind::Xwan) {
+            let host = if let Command::Tcp(host) = command {
+                host
+            } else {
+                None
+            };
+            return p
+                .xwan
+                .relay(client, config, p, flow.dst, host, network)
+                .await;
+        }
         if let Some((p, parent)) = proxy.and_then(|p| p.dialer.as_ref().map(|name| (p, name))) {
             let exit=*path.last().ok_or(invalid("missing dialer exit"))?;
             let parent = client.probe.as_ref().and_then(|p|p.parent(exit)).or_else(||config.dialer(parent,exit))
