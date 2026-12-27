@@ -29,6 +29,8 @@ const HEADER: usize = 1 + 32 + 4;
 const LIMIT: usize = 64 * 1024;
 
 struct Request {
+    // 从解开请求到发完应答都占用。wait 取走请求后，收件队列已经空了，不能靠队列容量挡住下一份。
+    _active: tokio::sync::OwnedMutexGuard<()>,
     payload: Value,
     phone: TcpStream,
     key: ring::aead::LessSafeKey,
@@ -38,6 +40,7 @@ struct Server {
     name: String,
     port: u16,
     key: Mutex<StaticSecret>,
+    active: Arc<AsyncMutex<()>>,
     inbox: AsyncMutex<mpsc::Receiver<Request>>,
     waiting: AsyncMutex<Option<Request>>,
     task: Mutex<Option<AbortHandle>>,
@@ -96,10 +99,11 @@ async fn read(mut phone: TcpStream, server: &Server) -> io::Result<Request> {
     }
     let mut body = vec![0; length];
     phone.read_exact(&mut body).await?;
+    let active = server.active.clone().try_lock_owned().map_err(|_| invalid("电视正在处理上一份内容"))?;
     let key = session(&server.key.lock().unwrap(), header[1..33].try_into().unwrap())?;
     let nonce = body[..12].try_into().unwrap();
     let payload = panel_wire::open(&key, nonce, &mut body[12..])?;
-    Ok(Request { payload, phone, key })
+    Ok(Request { _active: active, payload, phone, key })
 }
 
 async fn start(arg: &Value) -> io::Result<Value> {
@@ -110,6 +114,7 @@ async fn start(arg: &Value) -> io::Result<Value> {
         name: arg["name"].as_str().unwrap_or("MeowX TV").into(),
         port: listener.local_addr()?.port(),
         key: Mutex::new(StaticSecret::from(panel_wire::random::<32>()?)),
+        active: Default::default(),
         inbox: AsyncMutex::new(rx),
         waiting: Default::default(),
         task: Default::default(),
@@ -164,9 +169,10 @@ async fn reply(arg: &Value) -> io::Result<Value> {
             request.phone.shutdown().await
         })
         .await;
-    }
-    if ok {
-        *server.key.lock().unwrap() = StaticSecret::from(panel_wire::random::<32>()?);
+        // 成功后先换码再允许下一次提交。失败时同一码可以重试。
+        if ok {
+            *server.key.lock().unwrap() = StaticSecret::from(panel_wire::random::<32>()?);
+        }
     }
     Ok(json!({ "url": server.url() }))
 }
@@ -231,11 +237,26 @@ mod tests {
         });
         let got = action(&json!({"op": "wait", "timeout_ms": 5000})).await.unwrap();
         assert_eq!(got["payload"], payload);
+        // 手机重试或两台手机同时扫码时，正在导入的那一份已经被 wait 取走。
+        // 在 reply 之前必须拒收第二份，不能留在队列里等二维码失效之后再处理。
+        let duplicate = timeout(Duration::from_secs(2), send(&first, &payload)).await;
+        assert!(matches!(duplicate, Ok(Err(_))), "busy TV accepted or queued a second send: {duplicate:?}");
         let second = action(&json!({"op": "reply", "ok": true, "message": "好了"})).await.unwrap()["url"].as_str().unwrap().to_owned();
         assert_eq!(phone.await.unwrap().unwrap(), json!({"ok": true, "message": "好了"}));
         assert_ne!(first, second);
         // 旧二维码解不开，乱发的也不会冒出来
         assert!(send(&first, &payload).await.is_err());
+        // 导入失败保留二维码，再次提交能收到正常应答。
+        for ok in [false, true] {
+            let retry = tokio::spawn({
+                let (url, payload) = (second.clone(), payload.clone());
+                async move { send(&url, &payload).await }
+            });
+            assert_eq!(action(&json!({"op":"wait", "timeout_ms":5000})).await.unwrap()["payload"], payload);
+            let next = action(&json!({"op":"reply", "ok":ok, "message":"重试"})).await.unwrap();
+            assert_eq!(retry.await.unwrap().unwrap()["ok"], ok);
+            assert_eq!(next["url"] == second, !ok);
+        }
         let port = url::Url::parse(&second).unwrap().query_pairs().find(|(k, _)| k == "port").unwrap().1.parse::<u16>().unwrap();
         TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await.unwrap().write_all(&[1; 200]).await.unwrap();
         assert_eq!(action(&json!({"op": "wait", "timeout_ms": 300})).await.unwrap(), json!({}));
