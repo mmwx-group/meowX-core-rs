@@ -17,6 +17,51 @@ fn route(cfg: &Config, host: &str) -> Target {
 }
 
 #[test]
+fn selector_default_survives_import_and_obeys_saved_members() {
+    let mut doc = json!({
+        "proxy-groups":[{"name":"G","type":"select","proxies":["DIRECT","REJECT"],
+                         "default-selected":"REJECT"}],
+        "rules":["MATCH,G"]
+    });
+    let warnings = dispatch(
+        "validateConfig",
+        &json!({"data":doc.to_string(),"with-warnings":true}),
+    )
+    .unwrap();
+    assert_eq!(warnings, "[]");
+    for (saved, default, expected) in [
+        (json!({}), "REJECT", Target::Reject),
+        (json!({"G":"old"}), "REJECT", Target::Reject),
+        (json!({"G":"DIRECT"}), "REJECT", Target::Direct),
+        (json!({"G":"old"}), "gone", Target::Direct),
+    ] {
+        doc["proxy-groups"][0]["default-selected"] = json!(default);
+        let cfg = compile(&doc, &saved).unwrap();
+        let mut raw = doc.clone();
+        raw["selected-map"] = saved;
+        let tun = Config::parse(raw.to_string().as_bytes()).unwrap();
+        for cfg in [&cfg, &tun] {
+            assert!(cfg.target("G") == Some(expected));
+            assert!(route(cfg, "test.invalid") == expected);
+        }
+    }
+}
+
+#[test]
+fn selector_default_is_checked_for_dialer_cycles() {
+    let mut doc = json!({
+        "proxies":[{"name":"exit","type":"socks5","server":"test.invalid",
+                    "port":1080,"dialer-proxy":"G"}],
+        "proxy-groups":[{"name":"G","type":"select","default-selected":"exit",
+                         "proxies":["DIRECT","exit"]}]
+    });
+    let err = compile(&doc, &json!({})).err().expect("cycle was accepted");
+    assert!(err.to_string().contains("cyclic"));
+    doc["proxy-groups"][0]["default-selected"] = json!("DIRECT");
+    assert!(compile(&doc, &json!({})).is_ok());
+}
+
+#[test]
 fn group_merge_and_list_and_scalar_aliases_survive_export() {
     let raw = fixture("groups.yaml");
     let groups = &raw["proxy-groups"];

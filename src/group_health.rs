@@ -42,6 +42,7 @@ pub struct Group {
     members: Vec<String>,
     fixed: Option<String>,
     strategy: String,
+    hash_by_user: bool,
     max_failures: usize,
     priority: Vec<(regex::Regex, f64)>,
     url: String,
@@ -105,9 +106,17 @@ impl Groups {
             // 保存的选择不是组里的成员（订阅更新后节点改了名、被去掉）时按没手选算。pick 本来就只认成员，
             // 但别处看的是「有没有手选」：残留的旧名会让这个组跳过链路探测（probe_spec）、不按路径换节点（dialer），
             // load-balance / smart 也不沿用自己挑好的（selected）
+            // select 的默认值只在手选失效时生效。按展开后的成员校验，不复活被过滤的节点。
+            let default = if g["type"] == "select" {
+                g["default-selected"].as_str()
+            } else {
+                None
+            };
             let fixed = raw["selected-map"][&name]
                 .as_str()
-                .filter(|n| !n.is_empty() && members.iter().any(|m| m == n))
+                .into_iter()
+                .chain(default)
+                .find(|n| !n.is_empty() && members.iter().any(|m| m == n))
                 .map(str::to_string);
             let key = format!(
                 "{}:{}:{}",
@@ -132,9 +141,17 @@ impl Groups {
             if g["type"] == "load-balance" && !matches!(strategy, "round-robin" | "consistent-hashing" | "sticky-sessions") {
                 return Err(invalid("unknown load-balance strategy"));
             }
+            let hash_by_user = g["type"] == "load-balance"
+                && match &g["hash-key"] {
+                    Value::Null => false,
+                    key if key == "" => false,
+                    key if key == "in-user" && strategy != "round-robin" => true,
+                    _ => return Err(invalid("unsupported load-balance hash-key")),
+                };
             let group = Group {
                 name:name.clone(),
                 strategy: strategy.to_owned(),
+                hash_by_user,
                 kind: g["type"].as_str().unwrap_or("select").to_owned(),
                 members,
                 fixed,
@@ -248,6 +265,10 @@ impl Groups {
         }
         self.relays = steps;
         Ok(())
+    }
+    /// 编译中转引用时与运行时使用同一个有效选择，避免校验了另一条链路。
+    pub(crate) fn fixed_member(&self, name: &str) -> Option<&str> {
+        self.groups.get(name)?.fixed.as_deref()
     }
     pub fn active(&self) -> bool {
         self.groups.values().any(Group::dynamic)
@@ -607,6 +628,33 @@ impl Group {
             "url-test" | "fallback" | "load-balance" | "smart"
         )
     }
+    fn balance_key(&self, flow: Option<&crate::ruleset::Flow<'_>>) -> Option<blake3::Hasher> {
+        // 与 IN-USER 规则共用已认证的入站身份。中转拨号可能没有原始目标流。
+        let mut key = blake3::Hasher::new();
+        if self.hash_by_user
+            && crate::flow_context::INBOUND
+                .try_with(|ctx| {
+                    if ctx.user.is_empty() {
+                        return false;
+                    }
+                    key.update(b"in-user\0");
+                    key.update(ctx.user.as_bytes());
+                    true
+                })
+                .unwrap_or(false)
+        {
+            return Some(key);
+        }
+        // TUN 等无认证的流量仍使用原策略，不能把所有匿名请求固定到同一节点。
+        let f = flow?;
+        if self.strategy == "sticky-sessions" {
+            key.update(f.src.ip().to_string().as_bytes());
+        }
+        key.update(&[0]);
+        key.update(site_key(f).as_bytes());
+        Some(key)
+    }
+
     fn pick(&self, mark: bool, flow: Option<&crate::ruleset::Flow<'_>>) -> Option<String> {
         let first = self.members.first()?;
         let fixed = self.fixed.as_ref().filter(|n| self.members.contains(n));
@@ -675,8 +723,8 @@ impl Group {
             return Some(selected);
         }
         if self.kind == "load-balance" {
-            let index = match (self.strategy.as_str(), flow) {
-                ("round-robin", _) => {
+            let index = match self.strategy.as_str() {
+                "round-robin" => {
                     let now = Instant::now();
                     let assoc = flow.filter(|f| f.udp).map(|f| (f.src, f.dst));
                     if let Some(key) = assoc {
@@ -702,15 +750,15 @@ impl Group {
                     }
                     i
                 }
-                (_, Some(f)) => {
+                _ => {
                     // Rendezvous hashing preserves other members' assignments when a member goes away.
-                    let destination = site_key(f);
-                    let mut key = blake3::Hasher::new();
-                    if self.strategy == "sticky-sessions" {
-                        key.update(f.src.ip().to_string().as_bytes());
-                    }
-                    key.update(&[0]);
-                    key.update(destination.as_bytes());
+                    let Some(mut key) = self.balance_key(flow) else {
+                        return Some(if h.picked.is_empty() {
+                            first.clone()
+                        } else {
+                            h.picked.clone()
+                        });
+                    };
                     key.update(&[0]);
                     let rank = |(_, n): &(usize, &String)| *key.clone().update(n.as_bytes()).finalize().as_bytes();
                     self.members
@@ -720,13 +768,6 @@ impl Group {
                         .max_by_key(rank)
                         .or_else(|| self.members.iter().enumerate().max_by_key(rank))
                         .map(|(i, _)| i)?
-                }
-                _ => {
-                    return Some(if h.picked.is_empty() {
-                        first.clone()
-                    } else {
-                        h.picked.clone()
-                    })
                 }
             };
             if mark {
@@ -1021,6 +1062,44 @@ mod balance_tests {
         groups.record_delay("A", "https://other.test/", &[], Some(1));
         groups.record_delay("A", &url, &[(204, 204)], Some(2));
         assert_eq!(ms("RR")["A"], None);
+    }
+
+    #[test]
+    fn hash_key_in_user_pins_authenticated_routes_and_preserves_anonymous_keys() {
+        use crate::flow_context::{Facts, INBOUND};
+        let groups = |strategy: &str, key: &str| {
+            Groups::new(&serde_json::json!({"proxy-groups":[{
+                "name":"LB", "type":"load-balance", "strategy":strategy,
+                "hash-key":key, "proxies":["A","B","C"]
+            }]}))
+        };
+        assert!(groups("round-robin", "in-user").is_err());
+        assert!(groups("consistent-hashing", "other").is_err());
+        for strategy in ["consistent-hashing", "sticky-sessions"] {
+            let with_key = groups(strategy, "in-user").unwrap();
+            let normal = group(strategy);
+            let g = &with_key.groups["LB"];
+            let a = flow("one.example", false);
+            let mut b = flow("two.test", false);
+            b.src = "192.0.2.3:8765".parse().unwrap();
+            let mut facts = Facts::new(a.src, a.dst, false, "HTTP");
+            let key = |group: &Group, f| group.balance_key(f).unwrap().finalize();
+            assert!(g.balance_key(None).is_none());
+            INBOUND.sync_scope(Facts::new(a.src, a.dst, false, "Tun"), || {
+                for f in [&a, &b] {
+                    assert_eq!(key(g, Some(f)), key(&normal.groups["LB"], Some(f)));
+                }
+            });
+            facts.user = "test-a".into();
+            let first = INBOUND.sync_scope(facts, || {
+                assert_eq!(g.pick(true, Some(&a)), g.pick(true, Some(&b)));
+                assert_eq!(key(g, Some(&a)), key(g, None));
+                key(g, Some(&a))
+            });
+            let mut other = Facts::new(a.src, a.dst, false, "HTTP");
+            other.user = "test-b".into();
+            INBOUND.sync_scope(other, || assert_ne!(first, key(g, Some(&a))));
+        }
     }
 
     #[test]
