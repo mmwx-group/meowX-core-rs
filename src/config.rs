@@ -80,6 +80,7 @@ pub enum Kind {
     Tailscale,
     #[serde(alias = "hy2")]
     Hysteria2,
+    Xwan,
     Vless,
     Vmess,
     Ssh,
@@ -101,6 +102,7 @@ impl Kind {
             Kind::Wireguard => "wireguard",
             Kind::Tailscale => "tailscale",
             Kind::Hysteria2 => "hysteria2",
+            Kind::Xwan => "xwan",
             Kind::Vless => "vless",
             Kind::Vmess => "vmess",
             Kind::Ssh => "ssh",
@@ -181,6 +183,8 @@ pub struct Proxy {
     pub sessions: crate::anytls::Pool,
     #[serde(skip)]
     pub quic: crate::hysteria2::Pool,
+    #[serde(skip)]
+    pub xwan: crate::xwan::Pool,
     #[serde(skip)]
     pub hy_options: crate::hysteria2::Options,
     pub cipher: Option<String>,
@@ -460,12 +464,12 @@ impl Proxy {
         let tls = p.reality.is_some()
             || p.tls.unwrap_or(matches!(
                 p.kind,
-                Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
+                Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Xwan | Kind::Miu
             ))
             || p.naive.as_ref().is_some_and(|n| n.tls());
         if matches!(
             p.kind,
-            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Miu
+            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Xwan | Kind::Miu
         ) && !tls
         {
             return Err(invalid("this proxy requires TLS"));
@@ -558,14 +562,15 @@ impl Proxy {
             Kind::Vless | Kind::Vmess => {
                 p.username.is_none() && p.password.is_none() && p.uuid.is_some()
             }
-            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Ss => {
+            Kind::Trojan | Kind::Anytls | Kind::Hysteria2 | Kind::Xwan | Kind::Ss => {
                 p.username.is_none()
                     && p.password.as_ref().is_some_and(|s| !s.is_empty())
                     && p.uuid.is_none()
             }
         };
-        if p.kind == Kind::Hysteria2 && !p.alpn.is_empty() && p.alpn != ["h3"] {
-            return Err(invalid("Hysteria2 requires h3 ALPN"));
+        let http3 = matches!(p.kind, Kind::Hysteria2 | Kind::Xwan);
+        if http3 && !p.alpn.is_empty() && p.alpn != ["h3"] {
+            return Err(invalid("this proxy requires h3 ALPN"));
         }
         let name = p
             .servername
@@ -630,8 +635,8 @@ impl Proxy {
                 transport.reality = Some(options.parse()?);
             } else if let Some(opts) = p.ech_opts.take() {
                 transport.ech = opts.plan(&transport.server_name())?;
-                if transport.ech.is_some() && p.kind == Kind::Hysteria2 {
-                    return Err(invalid("ECH on Hysteria2 QUIC is unsupported"));
+                if transport.ech.is_some() && http3 {
+                    return Err(invalid("ECH on QUIC is unsupported"));
                 }
             }
             // naive 的 TLS 在 chromium-net 里，本来就是 Chrome 的样子，不看 client-fingerprint

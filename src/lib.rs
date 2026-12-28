@@ -92,6 +92,7 @@ mod vless_encryption;
 mod vmess;
 mod wireguard;
 mod xhttp;
+mod xwan;
 mod yaml;
 
 #[cfg(test)]

@@ -265,6 +265,10 @@ pub fn network_changed(config: &Config) {
     config.dns_cache.clear();
     config.groups.network_changed();
     crate::naive::network_changed(config);
+    for node in &config.proxies {
+        node.quic.network_changed();
+        node.xwan.network_changed();
+    }
     crate::fake_ip::clear_real();
     clear_bootstrap();
     clear();

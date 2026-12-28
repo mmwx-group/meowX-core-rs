@@ -22,7 +22,10 @@ impl Rate {
         let Some(server) = server.and_then(|s| s.parse::<u64>().ok()) else {
             return;
         };
-        let target = if server > 0 { server.min(up) } else { up };
+        self.limit(if server > 0 { server.min(up) } else { up });
+    }
+    /// 从现在起按 `target` 字节 / 秒发
+    pub fn limit(&self, target: u64) {
         self.target.store(target, Relaxed);
         self.adjusted.store(target, Relaxed);
     }
@@ -41,8 +44,9 @@ impl Rate {
             return;
         }
         let now = Instant::now();
-        // A small burst absorbs scheduler jitter; sustained writes follow the negotiated byte rate.
-        let capacity = Duration::from_secs_f64(4800.0 / rate as f64).min(Duration::from_millis(5));
+        // 定时器醒得晚，补不回来的话远远到不了协商的速率：Windows 上常常晚一个系统时钟周期（15.6 毫秒），
+        // 别的系统上 tokio 的定时器最细 1 毫秒
+        let capacity = Duration::from_millis(if cfg!(windows) { 16 } else { 5 });
         let mut next = self.next_send.lock().unwrap();
         let start = next.unwrap_or(now).max(now - capacity);
         *next = Some(start + Duration::from_secs_f64(bytes as f64 / rate as f64));
@@ -50,9 +54,20 @@ impl Rate {
 }
 impl ControllerFactory for Rate {
     fn build(self: Arc<Self>, now: Instant, mtu: u16) -> Box<dyn Controller> {
+        self.controller(Arc::new(CubicConfig::default()).build(now, mtu), now, mtu)
+    }
+}
+impl Rate {
+    /// 协商出速率之前照 `fallback` 来
+    pub fn controller(
+        self: Arc<Self>,
+        fallback: Box<dyn Controller>,
+        now: Instant,
+        mtu: u16,
+    ) -> Box<dyn Controller> {
         Box::new(Brutal {
             rate: self,
-            fallback: Arc::new(CubicConfig::default()).build(now, mtu),
+            fallback,
             mtu,
             origin: now,
             rtt: Duration::from_millis(100),
@@ -140,5 +155,27 @@ impl Controller for Brutal {
     }
     fn into_any(self: Box<Self>) -> Box<dyn Any> {
         Box::new(*self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每次都晚 1–2 毫秒醒来，也要跑得到协商的速率
+    #[test]
+    fn late_timers_do_not_cost_speed() {
+        let rate = Rate::default();
+        rate.limit(10_000_000);
+        let (begin, mut sent) = (Instant::now(), 0);
+        while begin.elapsed() < Duration::from_millis(400) {
+            while rate.delay_until().is_none() {
+                rate.sent(1200);
+                sent += 1200;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let got = sent as f64 / begin.elapsed().as_secs_f64();
+        assert!((6e6..11e6).contains(&got), "{got:.0} 字节 / 秒");
     }
 }
