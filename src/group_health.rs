@@ -105,9 +105,17 @@ impl Groups {
             // 保存的选择不是组里的成员（订阅更新后节点改了名、被去掉）时按没手选算。pick 本来就只认成员，
             // 但别处看的是「有没有手选」：残留的旧名会让这个组跳过链路探测（probe_spec）、不按路径换节点（dialer），
             // load-balance / smart 也不沿用自己挑好的（selected）
+            // select 的默认值只在手选失效时生效。按展开后的成员校验，不复活被过滤的节点。
+            let default = if g["type"] == "select" {
+                g["default-selected"].as_str()
+            } else {
+                None
+            };
             let fixed = raw["selected-map"][&name]
                 .as_str()
-                .filter(|n| !n.is_empty() && members.iter().any(|m| m == n))
+                .into_iter()
+                .chain(default)
+                .find(|n| !n.is_empty() && members.iter().any(|m| m == n))
                 .map(str::to_string);
             let key = format!(
                 "{}:{}:{}",
@@ -248,6 +256,10 @@ impl Groups {
         }
         self.relays = steps;
         Ok(())
+    }
+    /// 编译中转引用时与运行时使用同一个有效选择，避免校验了另一条链路。
+    pub(crate) fn fixed_member(&self, name: &str) -> Option<&str> {
+        self.groups.get(name)?.fixed.as_deref()
     }
     pub fn active(&self) -> bool {
         self.groups.values().any(Group::dynamic)
