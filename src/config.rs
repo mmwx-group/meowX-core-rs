@@ -1059,6 +1059,7 @@ impl Config {
                 return Err(invalid("reserved or duplicate proxy name"));
             }
         }
+        let mut groups = crate::group_health::Groups::new(raw)?;
         let mut selected = HashMap::new();
         for group in &doc.groups {
             if !matches!(
@@ -1071,12 +1072,10 @@ impl Config {
             {
                 return Err(invalid("invalid, unsupported or duplicate proxy group"));
             }
-            let member = doc
-                .selected
-                .get(&group.name)
-                .filter(|name| group.proxies.contains(name))
+            let member = groups
+                .fixed_member(&group.name)
                 .unwrap_or(&group.proxies[0]);
-            selected.insert(group.name.as_str(), member.as_str());
+            selected.insert(group.name.as_str(), member);
         }
         for group in &doc.groups {
             if group
@@ -1129,7 +1128,6 @@ impl Config {
             }
         }
         let fingerprints = node_fingerprints(raw, &proxies);
-        let mut groups = crate::group_health::Groups::new(raw)?;
         groups.build_relays(raw, &targets, &mut proxies, &doc.tls.roots)?;
         let mut compiler = Compiler {
             tables: &doc.sub_rules,
