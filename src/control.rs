@@ -450,10 +450,16 @@ fn prepare(home: &Path, raw: &V, selected: &V) -> io::Result<Prepared> {
 }
 fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
     let prepared = prepare(s.home.as_deref().unwrap_or(Path::new("")), &raw, &selected)?;
-    commit(s, raw, selected, prepared)
+    commit(s, raw, selected, prepared, false)
 }
-fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<()> {
-    let Prepared { catalog, cfg, view } = prepared;
+fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared, close_previous: bool) -> io::Result<()> {
+    let Prepared { catalog, mut cfg, view } = prepared;
+    // 在发布配置之前决定归属。关闭策略关着时，下一次明确要求关闭仍要覆盖更早的流。
+    if !close_previous {
+        if let Some(previous) = &s.config {
+            cfg.retired = previous.retired.clone();
+        }
+    }
     crate::socket::configure_keepalive(&raw);
     crate::fake_ip::configure_sets(
         &raw["dns"],
@@ -464,10 +470,9 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     // 换配置后 default-nameserver 可能变了，上游域名的引导解析结果作废
     crate::dns::clear_bootstrap();
     #[cfg(any(target_os="linux",windows))]
-    let cfg = {let mut cfg=cfg;
+    {
         if let Some(home)=&s.home {for p in &mut cfg.proxies {if let Some(mesh)=p.tailscale.as_mut(){mesh.load_identity(home)?;}}}
-        cfg
-    };
+    }
     let cfg = Arc::new(cfg);
     #[cfg(any(target_os = "linux", windows))]
     {
@@ -498,7 +503,13 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared) -> io::Result<
     if let Some(old) = &s.config {
         cfg.groups.inherit(&old.groups, &cfg.renamed_from(old));
     }
-    if let Some(old)=s.config.replace(cfg) {old.dns_cache.clear();}
+    if let Some(old) = s.config.replace(cfg) {
+        old.dns_cache.clear();
+        // 所有可失败的步骤均已成功。新配置已发布，不能再全局关闭连接。
+        if close_previous {
+            observe::retire(&old);
+        }
+    }
     crate::dns_trace::clear();
     s.catalog = catalog;
     if view["disabled-nodes"] != s.view["disabled-nodes"] {
@@ -548,7 +559,7 @@ fn change_proxy(arg: &V) -> io::Result<V> {
         if s.revision != revision {
             continue;
         }
-        commit(&mut s, raw, selected, prepared)?;
+        commit(&mut s, raw, selected, prepared, arg["close-previous"] == true)?;
         crate::event_log::record(if unfix {"代理组恢复自动选择"}else{"已手动选择代理组成员"},g);
         return Ok(json!(""));
     }

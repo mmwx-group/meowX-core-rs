@@ -462,6 +462,9 @@ pub async fn relay_selected(
     let groups = decision.groups.clone();
     let (traffic, mut stop) =
         crate::observe::Traffic::addresses(src.into(), dst, config, decision, inbound, host, "tcp");
+    if config.retired.is_cancelled() {
+        return Ok(());
+    }
     let client = crate::observe::Metered::tracked(client, traffic).prefixed(early);
     let (hop, v6) = hop_target(dst.ip(), dst.port());
     let flow = Flow { src, dst: hop };

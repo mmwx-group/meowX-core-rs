@@ -968,6 +968,8 @@ impl Compiler<'_> {
     }
 }
 pub struct Config {
+    /// 普通热更新沿用同一个信号。要求关闭旧连接的切换只取消之前的信号。
+    pub(crate) retired: tokio_util::sync::CancellationToken,
     pub disable_icmp_forwarding: bool,
     pub sniffer: crate::sniff::Policy,
     pub ipv6: bool,
@@ -1166,6 +1168,7 @@ impl Config {
             _ => return Err(invalid("unsupported routing mode")),
         }
         Ok(Self {
+            retired: Default::default(),
             disable_icmp_forwarding: doc.tun.disable_icmp_forwarding,
             ipv6:doc.ipv6.unwrap_or(true),
             dns_ipv6:doc.ipv6.unwrap_or(true) && doc.dns["ipv6"].as_bool().unwrap_or(true),

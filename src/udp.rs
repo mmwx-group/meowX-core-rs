@@ -889,10 +889,12 @@ impl Hub {
                 }
             };
             tokio::select! {
+                biased;
+                _ = cfg.retired.cancelled() => {},
+                _ = stop => {},
                 result = transfer => if let Err(error) = result {
                     crate::observe::log("warning", &format!("UDP {}: {}",flow.dst,error));
                 },
-                _ = stop => {}
             }
             key
         });

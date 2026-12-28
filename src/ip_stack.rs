@@ -123,17 +123,28 @@ pub async fn run<N: Network>(
             Some(p)=replies.recv()=>if output.send(p).await.is_err(){return Ok(())},
             Some((stream,src,dst))=tcp.next()=> {
                 if workers.len()>=crate::socket::flow_limit() {continue}
-                let (cfg,net)=(cfg.clone(),net.clone());
+                // 配置通知和新流可能同时就绪，直接从 watch 取接收这一刻的快照。
+                let (cfg,net)=(live.borrow().clone(),net.clone());
                 workers.spawn(crate::flow_context::Facts::new(src,dst,false,"Tun").scope(async move {
-                    let result = match (src,dst) {
+                    let relay = async { match (src,dst) {
                         (SocketAddr::V4(s),SocketAddr::V4(d)) => relay::relay(stream,Flow{src:s,dst:d},&cfg,&*net).await,
                         (SocketAddr::V6(s),SocketAddr::V6(d)) => relay::relay6(stream,s,d,&cfg,&*net).await,
                         _=>Ok(()),
+                    }};
+                    // 从第一次轮询就覆盖嗅探、Fake-IP 解析和拨号，不依赖连接表里已有 ID。
+                    let result = tokio::select! {
+                        biased;
+                        _ = cfg.retired.cancelled() => return,
+                        result = relay => result,
                     };
                     if let Err(e)=result {crate::observe::log("warning",&format!("TCP {dst}: {e}"));}
                 }));
             },
-            Some((body,src,dst))=datagrams.next()=>match(src,dst) {
+            Some((body,src,dst))=datagrams.next()=>{
+                if live.has_changed().unwrap_or(false) {
+                    cfg = live.borrow_and_update().clone();
+                }
+                match(src,dst) {
                 (SocketAddr::V6(s),SocketAddr::V6(d))=>if cfg.hijacks_dns(d.port()) {
                     // IPv6 的 53 端口同样就地应答（同 iOS）
                     if workers.len()<crate::socket::flow_limit() {
@@ -160,6 +171,7 @@ pub async fn run<N: Network>(
                         }
                     } else {hub.send(flow,&body,&cfg,net.clone());}
                 },_=>{},
+                }
             },
             _=workers.join_next(),if !workers.is_empty()=>{},
             changed=live.changed(),if watching=>match changed {

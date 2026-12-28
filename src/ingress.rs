@@ -356,7 +356,11 @@ async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> i
     facts.port = local.port();
     facts.user.clone_from(&req.user);
     let cfg = crate::control::config().ok_or(invalid("no active profile"))?;
-    facts.scope(serve_request(client, src, req, cfg, &SystemNet)).await
+    tokio::select! {
+        biased;
+        _ = cfg.retired.cancelled() => Ok(()),
+        result = facts.scope(serve_request(client, src, req, cfg.clone(), &SystemNet)) => result,
+    }
 }
 
 // 两个地址族独立超时，一边没有记录、出错或超时都不丢掉另一边的结果。

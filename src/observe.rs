@@ -42,6 +42,7 @@ struct Connection {
     accounted:Mutex<(u64,u64,bool)>,
     proxied: bool,
     keep_on_handover: bool,
+    retired: tokio_util::sync::CancellationToken,
     stop: Mutex<Option<oneshot::Sender<()>>>,
 }
 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -251,6 +252,25 @@ pub fn connection_counts() -> Value {
     }
     json!({"total":total,"proxied":proxied,"direct":direct})
 }
+impl Connection {
+    fn request_close(&self, reason: &str) {
+        if let Some(tx) = self.stop.lock().unwrap().take() {
+            *self.reason.lock().unwrap() = Some(reason.to_owned());
+            let _ = tx.send(());
+        }
+    }
+}
+
+/// 取消还在嗅探或解析的任务，再通知已登记的旧流。新流持有新的信号。
+pub(crate) fn retire(previous: &Config) {
+    previous.retired.cancel();
+    for entry in ACTIVE.lock().unwrap().values() {
+        if entry.retired.is_cancelled() {
+            entry.request_close("切换节点");
+        }
+    }
+}
+
 pub fn close(id: Option<u64>) -> bool {
     close_matching(id, false)
 }
@@ -264,10 +284,7 @@ fn close_matching(id: Option<u64>, handover: bool) -> bool {
     }
     for (k, v) in list.iter() {
         if id.is_none_or(|i| i == *k) && !(handover && v.keep_on_handover) {
-            if let Some(tx) = v.stop.lock().unwrap().take() {
-                *v.reason.lock().unwrap()=Some(if handover{"底层网络切换"}else{"手动关闭"}.to_owned());
-                let _ = tx.send(());
-            }
+            v.request_close(if handover { "底层网络切换" } else { "手动关闭" });
         }
     }
     true
@@ -370,9 +387,17 @@ impl Traffic {
             keep_on_handover: matches!(inbound, "HTTP" | "Socks5") && network == "tcp"
                 && matches!(target, Target::Proxy(i) if matches!(config.proxies[i].kind,
                     crate::config::Kind::Wireguard | crate::config::Kind::Tailscale) && config.proxies[i].smux.is_none()),
+            retired: config.retired.clone(),
             stop: Mutex::new(Some(stop)),
         });
-        ACTIVE.lock().unwrap().insert(id, entry.clone());
+        {
+            // 与 retire 的扫描共用锁，不能在扫描结束后补登记一条仍可用的旧流。
+            let mut active = ACTIVE.lock().unwrap();
+            if entry.retired.is_cancelled() {
+                entry.request_close("切换节点");
+            }
+            active.insert(id, entry.clone());
+        }
         let mut opened = self::entry(&entry);
         opened["connectionPhase"] = json!("open");
         push("request", opened);
@@ -442,6 +467,9 @@ impl Drop for Traffic {
     fn drop(&mut self) {
         if let Some(activity) = &self.provider { activity.leave(); }
         ACTIVE.lock().unwrap().remove(&self.id);
+        if self.entry.retired.is_cancelled() {
+            self.entry.reason.lock().unwrap().get_or_insert_with(|| "切换节点".to_owned());
+        }
         ledger::closed(&self.entry);
         if log_enabled("debug") {
             let (up, down) = self.bytes();
