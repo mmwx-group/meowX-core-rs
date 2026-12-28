@@ -726,6 +726,9 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             RT.block_on(crate::panel::probe(&arg)).unwrap_or_else(|e| json!({"error":e.to_string()})),
         ));
     }
+    if m == "meowMkcloud" {
+        return Ok(text(RT.block_on(crate::mkcloud::action(&arg))));
+    }
     if m == "meowAkile" {
         return Ok(text(RT.block_on(crate::akile::action(&arg))?));
     }

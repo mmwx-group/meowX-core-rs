@@ -41,7 +41,7 @@ fn public(s: &str) -> Option<Ipv4Addr> {
         Some(ip)
     }
 }
-async fn exit_ip(endpoints: &[&str]) -> Option<Ipv4Addr> {
+pub(crate) async fn exit_ip(endpoints: &[&str]) -> Option<Ipv4Addr> {
     let probes = stream::iter(endpoints.iter().enumerate())
         .map(|(i, raw)| async move {
             let url = Url::parse(raw).ok()?;
