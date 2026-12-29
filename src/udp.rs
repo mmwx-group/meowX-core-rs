@@ -94,7 +94,7 @@ struct SessionKey {
 const ASSOCIATION_BURST: usize = 128;
 const SNELL_V6_BURST: usize = 512;
 static QUEUED_BYTES: std::sync::LazyLock<Arc<tokio::sync::Semaphore>> =
-    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(16 * 1024 * 1024)));
+    std::sync::LazyLock::new(|| Arc::new(tokio::sync::Semaphore::new(if crate::runtime::low_memory() { 4 << 20 } else { 16 << 20 })));
 static QUEUE_DROPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 pub(crate) fn queue_drops() -> u64 {
     QUEUE_DROPS.load(std::sync::atomic::Ordering::Relaxed)

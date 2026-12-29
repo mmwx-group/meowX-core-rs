@@ -117,6 +117,7 @@ impl Resource {
         }
         const LIMIT: u64 = 128 << 20;
         let agent = ureq::AgentBuilder::new()
+            .tls_config(crate::transport::Tls::plain())
             .timeout(std::time::Duration::from_secs(90))
             .build();
         let response = agent.get(url.as_str()).call().map_err(|e| match e {

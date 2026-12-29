@@ -9,7 +9,7 @@ use serde::Deserialize;
 use std::{
     fmt, io,
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use tokio_rustls::{
     rustls::{
@@ -225,7 +225,7 @@ fn seal_id(peer: &Reality, shared: &[u8], hello: &[u8]) -> Result<([u8; 32], hma
         .expand(&[b"REALITY"], &aead::AES_256_GCM)
         .and_then(|k| k.fill(&mut key))
         .map_err(|_| authentication_error())?;
-    let now = SystemTime::now()
+    let now = crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| authentication_error())?
         .as_secs() as u32;
@@ -334,7 +334,7 @@ impl Reality {
         if self.hybrid {
             provider.kx_groups.insert(0, &HybridGroup);
         }
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        let mut cfg = rustls::ClientConfig::builder_with_details(Arc::new(provider), Arc::new(crate::clock::Clock))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .map_err(io::Error::other)?
             .dangerous()

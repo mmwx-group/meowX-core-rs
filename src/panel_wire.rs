@@ -17,7 +17,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     io,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::Mutex,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::time::{timeout, Instant};
 use tokio_tungstenite::{
@@ -27,14 +28,18 @@ use tokio_tungstenite::{
 use url::Url;
 use x25519_dalek::{PublicKey, StaticSecret};
 
-const LICENSE: &str = "/cKXW8AIOPE6ChoZtXjP8N+KkIYvKLvnpLyaLPrpTQM=";
+/// 联调用自己的假主控时，编译时用 `MEOWX_TEST_LICENSE` 换成测试公钥；正式包不设
+const LICENSE: &str = match option_env!("MEOWX_TEST_LICENSE") {
+    Some(key) => key,
+    None => "/cKXW8AIOPE6ChoZtXjP8N+KkIYvKLvnpLyaLPrpTQM=",
+};
 pub fn now() -> i64 {
-    SystemTime::now()
+    crate::clock::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as i64
 }
-fn random<const N: usize>() -> io::Result<[u8; N]> {
+pub(crate) fn random<const N: usize>() -> io::Result<[u8; N]> {
     let mut b = [0; N];
     SystemRandom::new()
         .fill(&mut b)
@@ -75,7 +80,7 @@ struct Keys {
     send: aead::LessSafeKey,
     recv: aead::LessSafeKey,
 }
-fn derive(shared: &[u8], salt: &[u8], label: &[u8]) -> io::Result<aead::LessSafeKey> {
+pub(crate) fn derive(shared: &[u8], salt: &[u8], label: &[u8]) -> io::Result<aead::LessSafeKey> {
     let mut raw = [0; 32];
     hkdf::Salt::new(hkdf::HKDF_SHA256, salt)
         .extract(shared)
@@ -116,7 +121,7 @@ fn counter(n: u64) -> [u8; 12] {
     a[4..].copy_from_slice(&n.to_be_bytes());
     a
 }
-fn seal(k: &aead::LessSafeKey, nonce: [u8; 12], v: &Value) -> io::Result<Vec<u8>> {
+pub(crate) fn seal(k: &aead::LessSafeKey, nonce: [u8; 12], v: &Value) -> io::Result<Vec<u8>> {
     let mut b = serde_json::to_vec(v)?;
     k.seal_in_place_append_tag(
         aead::Nonce::assume_unique_for_key(nonce),
@@ -126,7 +131,7 @@ fn seal(k: &aead::LessSafeKey, nonce: [u8; 12], v: &Value) -> io::Result<Vec<u8>
     .map_err(|_| invalid("cannot seal panel frame"))?;
     Ok(b)
 }
-fn open(k: &aead::LessSafeKey, nonce: [u8; 12], b: &mut [u8]) -> io::Result<Value> {
+pub(crate) fn open(k: &aead::LessSafeKey, nonce: [u8; 12], b: &mut [u8]) -> io::Result<Value> {
     let v = k
         .open_in_place(
             aead::Nonce::assume_unique_for_key(nonce),
@@ -190,6 +195,96 @@ async fn master(url: &Url, license: &[u8]) -> io::Result<PublicKey> {
         license,
     )
 }
+/// 证书按主控地址记在内存里，过期前不再拉
+static CERTS: Mutex<Vec<(String, i64, PublicKey)>> = Mutex::new(Vec::new());
+
+/// 主控拿不到证书时回的 `{error, code, cause, retry_after}` 说成人话，口径同手机版的 certErrorReason
+fn cert_error(v: &Value) -> String {
+    let raw = v["error"].as_str().unwrap_or_default().trim();
+    let retry = v["retry_after"].as_u64().unwrap_or(0);
+    match v["code"].as_str().unwrap_or_default() {
+        "no_domain" => "主控还没填对外域名，请管理员在面板「系统设置 → 主控地址」填好后重试".into(),
+        "no_license" => "主控尚未激活许可证，无法登录客户端".into(),
+        "domain_claimed" => "主控地址的域名已绑定在另一份许可证名下".into(),
+        "backoff" if retry == 0 || raw.contains("签发中") => "主控正在签发证书，请稍后重试".into(),
+        "backoff" => format!("上次签发证书失败，约 {retry} 秒后自动重试；原因：{raw}"),
+        "issuer_error" => format!("主控向许可证服务申请证书失败：{raw}"),
+        _ => raw.into(),
+    }
+}
+
+async fn rpc_master(base: &str, agent: &str, license: &[u8], refresh: bool) -> io::Result<PublicKey> {
+    let mut certs = CERTS.lock().unwrap().clone();
+    certs.retain(|(b, expire, _)| *expire > now() / 1000 && !(refresh && b == base));
+    if let Some((_, _, key)) = certs.iter().find(|(b, _, _)| b == base) {
+        return Ok(*key);
+    }
+    let url = Url::parse(&format!("{base}/api/secure/cert")).map_err(|_| invalid("主控地址不对"))?;
+    let (status, _, body) = crate::firewall::request_full(
+        &url, http::Method::GET, &[("user-agent", agent)], vec![], false, 65536, Duration::from_secs(15)).await?;
+    let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+    if status != 200 || !v.is_object() {
+        let reason = if v.is_object() { cert_error(&v) } else { "应答不是来自主控（多半是主控前面的 CDN / 反向代理），请确认主控地址与反代设置".into() };
+        return Err(io::Error::other(format!("无法获取主控证书（HTTP {status}）：{reason}")));
+    }
+    let cert: Cert = serde_json::from_value(v)?;
+    let host = url.host_str().unwrap_or("").trim_matches(['[', ']']);
+    let key = cert.verify(host, license).map_err(|_| invalid("主控证书没有通过验证，请核对主控地址与电视时间"))?;
+    certs.push((base.to_owned(), cert.expire_unix, key));
+    *CERTS.lock().unwrap() = certs;
+    Ok(key)
+}
+
+/// 动作 `meowPanelRpc`：`{base, path, method, payload, token, agent}` → `{status, body}`。内层 JSON = payload 平铺 +
+/// path / method / token / ts / nonce；成败看解密后的 JSON，HTTP 状态码只是带回去。
+pub async fn rpc(arg: &Value) -> io::Result<Value> {
+    rpc_with(arg, &license()?).await
+}
+async fn rpc_with(arg: &Value, license: &[u8]) -> io::Result<Value> {
+    let text = |k: &str| arg[k].as_str().unwrap_or_default();
+    let (base, path) = (text("base").trim_end_matches('/'), text("path"));
+    let agent = Some(text("agent")).filter(|s| !s.is_empty()).unwrap_or("MeowX");
+    let url = Url::parse(&format!("{base}/api/secure/rpc")).map_err(|_| invalid("主控地址不对"))?;
+    let mut refresh = false;
+    loop {
+        let master = rpc_master(base, agent, license, refresh).await?;
+        let keys = Keys::new(&master, "rpc")?;
+        let mut inner = arg["payload"].as_object().cloned().unwrap_or_default();
+        inner.insert("path".into(), json!(path));
+        inner.insert("method".into(), json!(Some(text("method")).filter(|s| !s.is_empty()).unwrap_or("POST")));
+        if !text("token").is_empty() {
+            inner.insert("token".into(), json!(text("token")));
+        }
+        inner.insert("ts".into(), json!(now() / 1000));
+        inner.insert("nonce".into(), json!(uuid::Uuid::from_bytes(random()?).to_string()));
+        let nonce = random()?;
+        let envelope = [&keys.hello[..], &nonce, &seal(&keys.send, nonce, &Value::Object(inner))?].concat();
+        let (status, _, body) = crate::firewall::request_full(
+            &url, http::Method::POST,
+            &[("content-type", "application/octet-stream"), ("user-agent", agent)],
+            envelope, false, 8 << 20, Duration::from_secs(20)).await?;
+        if body.len() > 28 {
+            let nonce = body[..12].try_into().unwrap();
+            if let Ok(v) = open(&keys.recv, nonce, &mut body[12..].to_vec()) {
+                return Ok(json!({"status": status, "body": v}));
+            }
+        }
+        // 主控换过密钥：旧证书加密的请求它解不开，没有执行过，重拉证书再发一次
+        let v: Value = serde_json::from_slice(&body).unwrap_or_default();
+        if status == 400 && v["error"] == "bad envelope" && !refresh {
+            refresh = true;
+            continue;
+        }
+        let detail = match v["error"].as_str() {
+            Some("bad envelope") => "主控拒绝了加密请求，请检查主控地址是否连到同一台主控",
+            Some(other) => other,
+            None if v.is_object() => "",
+            None => "应答不是来自主控，请检查主控地址的反向代理",
+        };
+        return Err(io::Error::other(format!("主控应答异常（HTTP {status}）{detail}")));
+    }
+}
+
 pub fn license() -> io::Result<Vec<u8>> {
     STANDARD.decode(LICENSE).map_err(io::Error::other)
 }

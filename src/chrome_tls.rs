@@ -25,7 +25,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio_rustls::rustls::{
     client::danger::ServerCertVerifier,
     internal::msgs::codec::Codec,
-    pki_types::{CertificateDer, ServerName, UnixTime},
+    pki_types::{CertificateDer, ServerName},
     DigitallySignedStruct,
 };
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -1002,7 +1002,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
             let name = ServerName::try_from(certificate_name).map_err(io::Error::other)?;
             let intermediates: Vec<_> = certificates[1..].iter().map(|c| CertificateDer::from(c.clone())).collect();
             verifier
-                .verify_server_cert(&leaf, &intermediates, &name, &[], UnixTime::now())
+                .verify_server_cert(&leaf, &intermediates, &name, &[], crate::clock::unix())
                 .map_err(io::Error::other)?;
             verifier.verify_tls13_signature(&signed, &leaf, &signature).map_err(io::Error::other)?;
         }

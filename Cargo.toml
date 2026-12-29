@@ -53,6 +53,8 @@ argon2 = "0.5"
 aes = "0.8"
 md-5 = "0.10"
 sha2 = "0.10"
+# 电视上画的二维码（MIT，单文件无依赖）
+qrcodegen = "1.8"
 uuid = { version = "1", features = ["serde"] }
 base64 = "0.22"
 ipnet = {version="2",features=["serde"]}

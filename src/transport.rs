@@ -74,7 +74,7 @@ impl Tls {
         let roots = Arc::new(roots);
         let verify_override =
             (pin.is_some() || insecure).then(|| Arc::new(crate::cert::Verify(pin)));
-        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+        let mut cfg = rustls::ClientConfig::builder_with_details(provider, Arc::new(crate::clock::Clock))
             .with_safe_default_protocol_versions()
             .map_err(io::Error::other)?
             .with_root_certificates(roots.clone())
@@ -130,9 +130,10 @@ impl Tls {
         Ok(())
     }
     pub(crate) fn encrypted(&self, mode: crate::ech::Selected) -> io::Result<Self> {
-        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
+        let mut cfg = rustls::ClientConfig::builder_with_details(
+            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(crate::clock::Clock),
+        )
         .with_ech(mode.mode.into())
         .map_err(io::Error::other)?
         .with_root_certificates(self.roots.clone())
@@ -156,6 +157,23 @@ impl Tls {
             config: Arc::new(cfg),
             name: self.name.clone(),
         })
+    }
+    /// 阻塞式下载（ureq）用的配置：与 ureq 自带的相同，只是证书有效期按内核的时钟判断
+    pub(crate) fn plain() -> Arc<rustls::ClientConfig> {
+        static CONFIG: std::sync::LazyLock<Arc<rustls::ClientConfig>> = std::sync::LazyLock::new(|| {
+            let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(
+                rustls::ClientConfig::builder_with_details(
+                    Arc::new(rustls::crypto::ring::default_provider()),
+                    Arc::new(crate::clock::Clock),
+                )
+                .with_protocol_versions(&[&rustls::version::TLS12, &rustls::version::TLS13])
+                .expect("TLS versions")
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+            )
+        });
+        CONFIG.clone()
     }
     pub fn config(&self) -> &rustls::ClientConfig {
         &self.config

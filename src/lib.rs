@@ -6,8 +6,10 @@ mod anytls;
 mod bounded_map;
 mod carrier;
 mod cert;
+mod clock;
 mod config;
 mod control;
+mod crypto_bench;
 mod datagram;
 mod delay_batch;
 #[cfg(any(target_os = "linux", windows))]
@@ -20,6 +22,7 @@ mod desktop_windows_route;
 mod desktop_helper;
 mod direct_fetch;
 mod dns;
+mod download;
 mod browser_tls;
 mod chrome_hello;
 mod chrome_tls;
@@ -100,6 +103,7 @@ mod yaml;
 mod tests;
 mod tls_stream;
 mod transport;
+mod tv_pair;
 
 #[cfg(test)]
 mod interop;

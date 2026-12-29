@@ -11,7 +11,7 @@ use serde_json::Value;
 use std::{
     io,
     sync::{Arc, OnceLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::UNIX_EPOCH,
 };
 use tokio::io::{self as aio, AsyncReadExt, AsyncWriteExt};
 
@@ -277,7 +277,7 @@ fn hello(host: &str, ticket: &[u8]) -> io::Result<Vec<u8>> {
     let mut nonce = [0; 32];
     random(&mut nonce)?;
     nonce[..4].copy_from_slice(
-        &(SystemTime::now()
+        &(crate::clock::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as u32)

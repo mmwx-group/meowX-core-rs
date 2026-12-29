@@ -61,7 +61,7 @@ impl Pipe {
             libc::fcntl(
                 self.output.as_raw_fd(),
                 libc::F_SETPIPE_SZ,
-                BULK_PIPE as libc::c_int,
+                if crate::runtime::low_memory() { BULK_PIPE / 4 } else { BULK_PIPE } as libc::c_int,
             )
         };
         if size > 0 {
