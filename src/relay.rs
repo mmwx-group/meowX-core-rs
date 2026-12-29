@@ -991,7 +991,18 @@ async fn stream_relay(
     let chained = !matches!(source, WireSource::Direct);
     let record_switch = proxy
         .filter(|p| p.flow.is_some() || p.kind == Kind::Miu)
-        .map(|_| std::sync::Arc::<crate::record_tls::Switch>::default());
+        .map(|p| {
+            let direct_miu = p.kind == Kind::Miu
+                && matches!(p.carrier, crate::carrier::Carrier::Tcp)
+                && p.shadow_tls.is_none()
+                && p.obfs.is_none()
+                && p.xhttp.is_none();
+            std::sync::Arc::new(if direct_miu {
+                crate::record_tls::Switch::for_miu()
+            } else {
+                crate::record_tls::Switch::default()
+            })
+        });
     let plain_tcp_trojan = udp.is_none() && proxy.is_some_and(|p| {
         p.kind == Kind::Trojan && matches!(p.carrier, crate::carrier::Carrier::Tcp) && p.transport.is_some()
     });

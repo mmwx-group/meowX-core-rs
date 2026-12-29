@@ -44,4 +44,8 @@ impl Browser {
     pub async fn connect(&self, raw: BoxStream, switch: Option<Arc<Switch>>) -> io::Result<BoxStream> {
         Ok(Box::new(chrome_tls::connect(&self.config, raw, switch).await?))
     }
+
+    pub(crate) async fn connect_miu(&self, raw: BoxStream) -> io::Result<chrome_tls::MiuTlsParts> {
+        chrome_tls::connect_miu(&self.config, raw).await
+    }
 }

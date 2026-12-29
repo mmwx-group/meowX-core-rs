@@ -182,6 +182,8 @@ pub struct Proxy {
     #[serde(skip)]
     pub sessions: crate::anytls::Pool,
     #[serde(skip)]
+    pub miu_pool: crate::miu::Pool,
+    #[serde(skip)]
     pub quic: crate::hysteria2::Pool,
     #[serde(skip)]
     pub xwan: crate::xwan::Pool,

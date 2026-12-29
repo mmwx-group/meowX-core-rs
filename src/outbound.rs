@@ -102,18 +102,23 @@ impl Outbound for Miu {
     where
         W: Future<Output = io::Result<BoxStream>>,
     {
-        // RAW 段要在外层 TLS 和 TCP 之间来回切：rustls（record_tls）与自己的 TLS（chrome_tls，浏览器指纹）都按记录边界切
-        let raw = true;
-        crate::miu::relay(
+        // A dynamic dialer can select a different front hop (including DIRECT) for each flow.
+        // A path probe must also exercise the wire actually chosen by the caller.
+        let isolated;
+        let pool = if s.chained || s.node.dialer.is_some() || client.probe.is_some() {
+            isolated = crate::miu::Pool::isolated();
+            &isolated
+        } else {
+            &s.node.miu_pool
+        };
+        Box::pin(pool.relay(
             client,
-            timeout(HANDSHAKE, wire).await??,
+            Box::pin(wire),
             crate::datagram::stream_address(s.dst, s.host, s.udp)?,
             s.node.psk.as_deref().ok_or(invalid("missing Miu PSK"))?,
-            s.switch
-                .map(|switch| &**switch)
-                .ok_or(invalid("missing Miu record transport"))?,
-            raw,
-        )
+            s.switch.map(AsRef::as_ref),
+            s.udp.is_some(),
+        ))
         .await
     }
 }

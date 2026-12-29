@@ -1,21 +1,39 @@
-use crate::transport::{BoxStream, Tls};
+use crate::{
+    chrome_tls::MiuTlsParts,
+    transport::{BoxStream, Tls},
+};
 
 use std::{
     io,
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering::Relaxed},
-        Arc,
+        Arc, Mutex,
     },
     task::{ready, Context, Poll},
 };
-use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 #[derive(Default)]
 pub struct Switch {
     pub(crate) inner_tls13: AtomicBool,
     pub(crate) read: AtomicBool,
     pub(crate) write: AtomicBool,
+    pub(crate) miu_mode: bool,
+    pub(crate) miu_parts: Mutex<Option<MiuTlsParts>>,
+}
+
+impl Switch {
+    pub(crate) fn for_miu() -> Self {
+        Self {
+            miu_mode: true,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn take_miu(&self) -> Option<MiuTlsParts> {
+        self.miu_parts.lock().ok().and_then(|mut g| g.take())
+    }
 }
 
 // Limit each rustls read to a single outer record. When the last padded record and
@@ -133,7 +151,158 @@ impl AsyncWrite for Layer {
         }
     }
 }
+struct OneRecordGuard {
+    raw: BoxStream,
+    header: [u8; 5],
+    used: usize,
+    left: usize,
+}
+impl OneRecordGuard {
+    fn new(raw: BoxStream) -> Self {
+        Self {
+            raw,
+            header: [0; 5],
+            used: 0,
+            left: 0,
+        }
+    }
+}
+impl AsyncRead for OneRecordGuard {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        out: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if out.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let header = self.left == 0;
+        let limit = if header { 5 - self.used } else { self.left };
+        let dest = out.initialize_unfilled_to(out.remaining().min(limit));
+        let mut view = ReadBuf::new(dest);
+        ready!(Pin::new(&mut self.raw).poll_read(cx, &mut view))?;
+        let n = view.filled().len();
+        if header {
+            let start = self.used;
+            self.header[start..start + n].copy_from_slice(view.filled());
+            self.used += n;
+            if self.used == 5 {
+                self.left = usize::from(u16::from_be_bytes([self.header[3], self.header[4]]));
+                self.used = 0;
+            }
+        } else {
+            self.left -= n;
+        }
+        out.advance(n);
+        Poll::Ready(Ok(()))
+    }
+}
+impl AsyncWrite for OneRecordGuard {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        b: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.raw).poll_write(cx, b)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.raw).poll_shutdown(cx)
+    }
+}
+
+fn cipher_from_rustls(
+    (seq, secrets): (u64, tokio_rustls::rustls::ConnectionTrafficSecrets),
+) -> io::Result<crate::miu_wire::Tls13Cipher> {
+    use ring::aead;
+    use tokio_rustls::rustls::ConnectionTrafficSecrets;
+    match secrets {
+        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+            let iv: [u8; 12] = iv
+                .as_ref()
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad AES-128 IV"))?;
+            crate::miu_wire::Tls13Cipher::from_raw(&aead::AES_128_GCM, key.as_ref(), iv, seq)
+        }
+        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+            let iv: [u8; 12] = iv
+                .as_ref()
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad AES-256 IV"))?;
+            crate::miu_wire::Tls13Cipher::from_raw(&aead::AES_256_GCM, key.as_ref(), iv, seq)
+        }
+        ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
+            let iv: [u8; 12] = iv
+                .as_ref()
+                .try_into()
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad ChaCha20 IV"))?;
+            crate::miu_wire::Tls13Cipher::from_raw(&aead::CHACHA20_POLY1305, key.as_ref(), iv, seq)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported TLS 1.3 cipher suite for Miu v3",
+        )),
+    }
+}
+
+pub(crate) async fn connect_miu(tls: &Tls, raw: BoxStream) -> io::Result<MiuTlsParts> {
+    if let Some(browser) = &tls.browser {
+        return browser.connect_miu(raw).await;
+    }
+    let mut stream = tls.handshake(Box::new(OneRecordGuard::new(raw))).await?;
+    if stream.get_ref().1.protocol_version() != Some(tokio_rustls::rustls::ProtocolVersion::TLSv1_3)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Miu v3 requires outer TLS 1.3",
+        ));
+    }
+    stream.flush().await?;
+    let ekm = stream
+        .get_ref()
+        .1
+        .export_keying_material([0u8; 32], crate::miu_wire::EXPORTER_LABEL, None)
+        .map_err(io::Error::other)?;
+    let alpn_h2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
+    let mut initial_plain = Vec::new();
+    {
+        use std::io::BufRead;
+        let conn = stream.get_mut().1;
+        while let Ok(chunk) = conn.reader().into_first_chunk() {
+            if chunk.is_empty() {
+                break;
+            }
+            let n = chunk.len();
+            initial_plain.extend_from_slice(chunk);
+            conn.reader().consume(n);
+        }
+    }
+    let (boxed_guard, conn) = stream.into_inner();
+    let secrets = conn.dangerous_extract_secrets().map_err(io::Error::other)?;
+    let tx = cipher_from_rustls(secrets.tx)?;
+    let rx = cipher_from_rustls(secrets.rx)?;
+    let bare = (boxed_guard as Box<dyn std::any::Any>)
+        .downcast::<OneRecordGuard>()
+        .map(|g| g.raw)
+        .map_err(|_| io::Error::other("unexpected Miu record guard"))?;
+    Ok(MiuTlsParts {
+        io: bare,
+        tx,
+        rx,
+        ekm,
+        alpn_h2,
+        initial_plain,
+    })
+}
+
 pub async fn connect(tls: &Tls, raw: BoxStream, switch: Arc<Switch>) -> io::Result<BoxStream> {
+    if switch.miu_mode {
+        let parts = connect_miu(tls, raw).await?;
+        *switch.miu_parts.lock().unwrap() = Some(parts);
+        return Ok(Box::new(tokio::io::empty()));
+    }
     // 自己的 TLS 本来就按记录边界读、自己看直通开关，不用再套 RecordIo
     if let Some(browser) = &tls.browser {
         return browser.connect(raw, Some(switch)).await;

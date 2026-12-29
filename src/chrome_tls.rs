@@ -699,8 +699,96 @@ impl AsyncWrite for Stream {
     }
 }
 
+/// 握手完成后的连接（Miu v3 专用：把底层流、双向 TLS 1.3 记录密钥、RFC 8446 §7.5 Exporter 与 ALPN 交给 Miu 记录层）
+pub(crate) struct MiuTlsParts {
+    pub io: BoxStream,
+    pub tx: crate::miu_wire::Tls13Cipher,
+    pub rx: crate::miu_wire::Tls13Cipher,
+    pub ekm: [u8; 32],
+    pub alpn_h2: bool,
+    pub initial_plain: Vec<u8>,
+}
+
+enum HandshakeDone {
+    Tls12(Stream),
+    Tls13 {
+        io: BoxStream,
+        suite_id: u16,
+        suite: Suite,
+        client_ap: Vec<u8>,
+        server_ap: Vec<u8>,
+        exporter_secret: Vec<u8>,
+        alpn: Option<Vec<u8>>,
+    },
+}
+
 /// 握手。`switch` 是 Vision / Miu 的直通开关（只在握手完成后起作用）
-pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Switch>>) -> io::Result<Stream> {
+pub async fn connect(
+    config: &Config,
+    io: BoxStream,
+    switch: Option<Arc<Switch>>,
+) -> io::Result<Stream> {
+    match handshake_inner(config, io, switch.clone()).await? {
+        HandshakeDone::Tls12(stream) => Ok(stream),
+        HandshakeDone::Tls13 {
+            io,
+            suite,
+            client_ap,
+            server_ap,
+            ..
+        } => Ok(Stream::new(
+            io,
+            Direction::new(suite, server_ap),
+            Direction::new(suite, client_ap),
+            switch,
+        )),
+    }
+}
+
+/// Miu v3 专用握手：要求外层必须是 TLS 1.3（标准 TLS 1.3 或 REALITY），返回通道绑定 EKM 与双向 AEAD 记录密钥。
+pub(crate) async fn connect_miu(config: &Config, io: BoxStream) -> io::Result<MiuTlsParts> {
+    match handshake_inner(config, io, None).await? {
+        HandshakeDone::Tls12(_) => Err(bad("Miu v3 requires outer TLS 1.3")),
+        HandshakeDone::Tls13 {
+            io,
+            suite_id,
+            client_ap,
+            server_ap,
+            exporter_secret,
+            alpn,
+            ..
+        } => {
+            let wire_suite = crate::miu_wire::Tls13Suite::from_id(suite_id)
+                .ok_or_else(|| bad("unsupported TLS 1.3 suite"))?;
+            let ekm_vec = wire_suite.export_keying_material(
+                &exporter_secret,
+                crate::miu_wire::EXPORTER_LABEL,
+                &[],
+                32,
+            );
+            let ekm: [u8; 32] = ekm_vec
+                .try_into()
+                .map_err(|_| bad("bad exporter length"))?;
+            let tx = crate::miu_wire::Tls13Cipher::from_secret(wire_suite, client_ap);
+            let rx = crate::miu_wire::Tls13Cipher::from_secret(wire_suite, server_ap);
+            let alpn_h2 = alpn.as_deref() == Some(b"h2");
+            Ok(MiuTlsParts {
+                io,
+                tx,
+                rx,
+                ekm,
+                alpn_h2,
+                initial_plain: Vec::new(),
+            })
+        }
+    }
+}
+
+async fn handshake_inner(
+    config: &Config,
+    mut io: BoxStream,
+    switch: Option<Arc<Switch>>,
+) -> io::Result<HandshakeDone> {
     let mut shares = Shares::new()?;
     let random = hello::random_bytes::<32>();
     let hybrid_public = shares.hybrid.as_ref().map(|h| h.2.clone()).unwrap_or_default();
@@ -829,8 +917,19 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
             Peer::Standard(_) => return Err(bad("server chose TLS 1.2; ECH needs TLS 1.3")),
             Peer::Reality(_) => return Err(bad("REALITY server chose TLS 1.2")),
         };
-        return tls12::handshake(config, verifier, io, switch, &client_hello, &server_hello, plain, &random, &offered_alpn)
-            .await;
+        return tls12::handshake(
+            config,
+            verifier,
+            io,
+            switch,
+            &client_hello,
+            &server_hello,
+            plain,
+            &random,
+            &offered_alpn,
+        )
+        .await
+        .map(HandshakeDone::Tls12);
     }
     if find(&sh.extensions, hello::SUPPORTED_VERSIONS) != Some(&[3, 4]) {
         return Err(bad("unsupported TLS version"));
@@ -923,6 +1022,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     let mut through_certificate = None;
     let mut signature: Option<Vec<u8>> = None;
     let mut alps = false;
+    let mut negotiated_alpn: Option<Vec<u8>> = None;
     let mut certificate_request: Option<Vec<u8>> = None;
     'handshake: loop {
         let (header, body) = read_record(&mut io).await?;
@@ -949,6 +1049,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
                         if !offered_alpn.contains(&selected) {
                             return Err(bad("server selected an ALPN protocol we did not offer"));
                         }
+                        negotiated_alpn = Some(selected);
                     }
                     alps = find(&extensions, hello::ALPS).is_some();
                     // ECH 被拒：服务端可能在这里给新的配置（retry_configs，就是一份 ECHConfigList）
@@ -1040,6 +1141,7 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     let master = suite.extract(&derived, &zeros);
     let client_ap = suite.derive(&master, b"c ap traffic", &server_finished_hash);
     let server_ap = suite.derive(&master, b"s ap traffic", &server_finished_hash);
+    let exporter_secret = suite.derive(&master, b"exp master", &server_finished_hash);
 
     // 客户端这一轮：[CCS] → [EncryptedExtensions(ALPS)] → [空 Certificate] → Finished，用客户端握手密钥加密
     let mut flight = vec![];
@@ -1069,7 +1171,15 @@ pub async fn connect(config: &Config, mut io: BoxStream, switch: Option<Arc<Swit
     io.write_all(&out).await?;
     io.flush().await?;
 
-    Ok(Stream::new(io, Direction::new(suite, server_ap), Direction::new(suite, client_ap), switch))
+    Ok(HandshakeDone::Tls13 {
+        io,
+        suite_id,
+        suite,
+        client_ap,
+        server_ap,
+        exporter_secret,
+        alpn: negotiated_alpn,
+    })
 }
 
 /// TLS 1.3 Certificate 消息里的证书（DER），叶证书在前

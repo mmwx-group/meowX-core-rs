@@ -340,6 +340,7 @@ impl Reality {
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Verify(proof.clone())))
             .with_no_client_auth();
+        cfg.enable_secret_extraction = true;
         cfg.alpn_protocols = alpn.to_vec();
         let cfg = Arc::new(cfg);
         let hooks = Hooks {

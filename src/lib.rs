@@ -57,6 +57,7 @@ mod mesh_socket;
 mod mieru;
 mod naive;
 mod miu;
+mod miu_wire;
 mod mrs;
 mod nat;
 mod obfs;

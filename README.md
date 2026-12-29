@@ -12,7 +12,7 @@ Android TUN 转发 IPv4 和 IPv6 的 TCP 与 UDP。IPv6 地址参与分流，支
 
 | 出站 | UDP 承载 |
 |---|---|
-| AnyTLS、Miu v2 | UoT v2，经已认证的流传输 |
+| AnyTLS、Miu v3 | UoT v2，经已认证的流传输 |
 | VLESS、VMess | 长度前缀数据报或 XUDP。Vision 按 iOS 的行为拒绝 UDP/443 |
 | Trojan、Snell | 协议自己的 UDP 帧，经流传输。Snell 支持 v4、v5 和 v6 的 default、unshaped、unsafe-raw |
 | Mieru | SOCKS5 UDP ASSOCIATE，可走 TCP 或带可靠传输的 UDP 底层 |
@@ -23,7 +23,13 @@ Android TUN 转发 IPv4 和 IPv6 的 TCP 与 UDP。IPv6 地址参与分流，支
 
 TCP 还支持 HTTP CONNECT。Shadowsocks 和 Snell v4/v5 可以使用 simple-obfs HTTP/TLS 或 ShadowTLS v3。与 iOS 一致，Shadowsocks 的 ShadowTLS 插件只承载流，Snell 的 UDP 帧可以随流穿过 ShadowTLS。启用 sing-mux 可按配置复用 TCP 和 UDP，支持 smux、yamux、h2mux 和 padding。VLESS 支持 ECH、证书固定、内层加密和 Vision。传输选项包括 WebSocket、HTTPUpgrade、gRPC、H2、HTTP 和 XHTTP（HTTP/3 支持 stream-one、stream-up、packet-up），各组合的实际互通覆盖见验收记录。
 
-VLESS 在 TCP 上支持明文、TLS 和 REALITY。`flow: xtls-rprx-vision` 可与 TLS 或 REALITY 搭配。内层协商为 TLS 1.3 时，客户端在完整记录边界切换上行直通，下行按服务端的 Vision 命令切换。Miu v2 可使用 TLS 或 REALITY，每条 TCP 流新建一条通道。双方协商 `raw=1` 后，成批的内层 TLS 1.3 密文记录可走 RAW，普通 TCP、内层 TLS 1.2 和关闭 RAW 的对端继续走加密 DATA 帧。
+VLESS 在 TCP 上支持明文、TLS 和 REALITY。`flow: xtls-rprx-vision` 可与 TLS 或 REALITY 搭配。内层协商为 TLS 1.3 时，客户端在完整记录边界切换上行直通，下行按服务端的 Vision 命令切换。
+
+Miu v3 使用 TLS 1.3 或 REALITY。认证绑定当前握手。普通 TCP 和 UoT v2 走 DATA 帧。双方协商 Ghost RAW 并确认内层 TLS 1.3 握手后，可在完整记录边界切换，上行还需累计发送至少 16 KiB。
+
+同一通道可顺序传输多条流，每条流双向结束后才可复用。前置代理链和路径探测单独拨号。旧通道在首包写入前断开时可以重拨，首包已经写入任何字节就不会自动重发。
+
+Miu v2 和 v3 的认证及帧格式不兼容。迁移时先在新端口部署 v3 服务端，再切换客户端，最后下线旧端口。
 
 ### Android VPN 和 Tailscale
 
