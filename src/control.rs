@@ -1318,12 +1318,8 @@ mod tests {
         let dst = origin.local_addr().unwrap();
         let spare = TcpListener::bind("127.0.0.1:0").unwrap();
         let proxy = spare.local_addr().unwrap();
-        let tmp = std::env::temp_dir().join(format!(
-            "meow-rust-control-{}-{}",
-            std::process::id(),
-            proxy.port()
-        ));
-        fs::create_dir(&tmp).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
         let group = "Acceptance";
         let raw = json!({"mode":"rule","mixed-port":proxy.port(),"proxy-groups":[{"name":group,"type":"select","proxies":["DIRECT","REJECT"]}],"rules":["MATCH,Acceptance"]});
         fs::write(tmp.join("config.yaml"), serde_json::to_vec(&raw).unwrap()).unwrap();
@@ -1428,7 +1424,11 @@ mod tests {
         write!(http, "CONNECT {dst} HTTP/1.1\r\nHost: {dst}\r\n\r\n").unwrap();
         assert!(response(http).0.contains(" 403 "));
         dispatch("shutdown", &V::Null).unwrap();
-        fs::remove_dir_all(tmp).unwrap();
+        // A proxy change queues an event on a separate writer. Shutdown alone
+        // leaves that queue and the shared traffic ledger attached to this home.
+        crate::event_log::detach_test_home(tmp);
+        observe::ledger::detach_test_home(tmp);
+        dir.close().unwrap();
     }
 }
 

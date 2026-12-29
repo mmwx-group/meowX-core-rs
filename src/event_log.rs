@@ -54,6 +54,14 @@ fn settle() {
         let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
     }
 }
+/// Detach the test sink and drain jobs that captured its path before removing it.
+#[cfg(test)]
+pub(crate) fn detach_test_home(dir: &Path) {
+    let home = HOME.write().unwrap().take();
+    assert_eq!(home.as_deref(), Some(dir));
+    settle();
+}
+
 /// 内核在跑的时候留着的标记文件。正常停止会删掉；进程被杀或崩溃时它留下来，下次启动据此记一条事件
 const RUNNING: &str = "core-running";
 pub fn home(path: &Path) {

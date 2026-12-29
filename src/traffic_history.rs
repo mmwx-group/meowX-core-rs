@@ -219,6 +219,14 @@ pub fn history() -> io::Result<Vec<Row>> {
     l.file(true)
 }
 
+/// Stop the periodic flush from reopening a directory owned by a finished test.
+#[cfg(test)]
+pub(crate) fn detach_test_home(dir: &Path) {
+    let mut ledger = LEDGER.lock().unwrap();
+    assert_eq!(ledger.home.as_deref(), Some(dir));
+    *ledger = Ledger::default();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
