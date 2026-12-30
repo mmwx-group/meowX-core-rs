@@ -932,6 +932,21 @@ async fn xwan_long_and_lossy() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires MEOW_TEST_XWAN"]
+async fn xwan_eight_lossy_streams() {
+    let server = Server::start(&["-loss", "0.02", "-delay", "10ms"]);
+    let cfg = server.config(json!({}));
+    let mut all = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let cfg = cfg.clone();
+        all.spawn(async move { download(&cfg, 1_000_000 + 7919 * i).await });
+    }
+    while let Some(done) = all.join_next().await {
+        done.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires MEOW_TEST_XWAN"]
 async fn xwan_many_at_once_and_closed_early() {
     let server = Server::start(&["-delay", "10ms"]);
     let cfg = server.config(json!({}));

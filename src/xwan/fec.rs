@@ -104,8 +104,25 @@ impl Decoder {
 
     /// 丢掉所有方程。缺的符号照旧缺着
     pub fn forget(&mut self) {
-        self.columns.iter_mut().for_each(|c| c.row = None);
-        self.rows = 0;
+        for i in 0..self.columns.len() {
+            self.discard(i);
+        }
+    }
+
+    fn discard(&mut self, at: usize) {
+        let Some(row) = self.columns[at].row.take() else {
+            return;
+        };
+        self.rows -= 1;
+        // 未解出的方程仍独占本地块，可以直接复用，不会引用收包缓冲。
+        if self.spare.len() < SPARE_SYMBOLS {
+            self.spare.push(row.data);
+        }
+        if row.coef.capacity() <= MAX_SPAN as usize
+            && row.coef.capacity() > self.spare_coef.capacity()
+        {
+            self.spare_coef = row.coef;
+        }
     }
 
     fn symbol(&mut self, id: i64) -> &mut Symbol {
@@ -311,9 +328,8 @@ impl Decoder {
         self.rows += 1;
         if self.rows > MAX_ROWS {
             // 丢最新的：老的正挡着交付
-            if let Some(newest) = self.columns.iter_mut().rev().find(|c| c.row.is_some()) {
-                newest.row = None;
-                self.rows -= 1;
+            if let Some(at) = self.columns.iter().rposition(|c| c.row.is_some()) {
+                self.discard(at);
             }
         }
     }
@@ -413,6 +429,35 @@ mod tests {
         assert_eq!(&held[..], &[7; 9]);
         decoder.advance(id + 1);
         assert!(decoder.spare.is_empty()); // third symbol was an unmodified datagram
+    }
+
+    #[test]
+    fn discarded_equations_reuse_only_bounded_local_buffers() {
+        let mut decoder = Decoder::default();
+        let mut fresh = Fresh::new();
+        for serial in 0..SPARE_SYMBOLS + 8 {
+            let end = 2 * (serial as i64 + 1);
+            decoder.check(serial as u32, (end, 2, false), 0, &[7; SYMBOL], &mut fresh);
+        }
+        assert_eq!(decoder.rows, SPARE_SYMBOLS + 8);
+        assert!(fresh.is_empty());
+        decoder.forget();
+        assert_eq!(decoder.rows, 0);
+        assert_eq!(decoder.spare.len(), SPARE_SYMBOLS);
+        assert!(!decoder.spare_coef.is_empty());
+        let block = decoder.spare.last().unwrap().as_ptr();
+        decoder.check(
+            11,
+            (1, 1, false),
+            0,
+            &[coefficient(11, 0, false)],
+            &mut fresh,
+        );
+        let (id, data) = fresh.pop().unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(data.as_ptr(), block);
+        assert_eq!(data[0], 1);
+        assert!(data[1..].iter().all(|b| *b == 0));
     }
 
     #[test]

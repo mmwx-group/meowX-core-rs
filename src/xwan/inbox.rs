@@ -2,7 +2,7 @@
 use super::wire::{self, malformed, Record};
 use bytes::{Bytes, BytesMut};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     io,
     sync::{Arc, Mutex, MutexGuard},
 };
@@ -29,7 +29,7 @@ struct State {
     /// 还没告诉服务端的新上限：流编号 + 1，0 是整条连接
     grants: BTreeMap<u64, u64>,
     /// 有了新内容、还没叫醒读取方的流
-    fresh: BTreeSet<u64>,
+    fresh: Vec<u64>,
     failed: Option<String>,
 }
 
@@ -39,16 +39,87 @@ struct Stream {
     ready: VecDeque<Bytes>,
     /// 已经要复制的顺序记录共享这一块，分段与唤醒时机保持不变。
     copies: BytesMut,
-    /// 前面还缺的，按流内偏移
-    ahead: HashMap<u64, Bytes>,
+    /// 第一次有缺口时才分配乱序队列。
+    ahead: Option<Box<Ahead>>,
     /// `ready` 到这个偏移为止
     next: u64,
     read: u64,
     limit: u64,
+    /// 同一批次只排一次唤醒，跨批次复用编号数组。
+    queued: bool,
     /// 流的总长度，知道了才有
     end: Option<u64>,
     error: Option<String>,
     more: Arc<Notify>,
+}
+
+/// 丢包后的顺序数据按连续段登记。只移动 Bytes 句柄，保留与纠错窗口共享的原始切片。
+#[derive(Default)]
+struct Ahead {
+    runs: VecDeque<Run>,
+    data: VecDeque<Bytes>,
+    /// 晚到的、落在两段之间的记录，仍按偏移查找。
+    late: HashMap<u64, Bytes>,
+}
+
+struct Run {
+    start: u64,
+    end: u64,
+    count: usize,
+}
+
+impl Ahead {
+    fn insert(&mut self, offset: u64, data: Bytes) {
+        if let Some(last) = self.runs.back_mut() {
+            if offset < last.end {
+                self.late.insert(offset, data);
+                return;
+            }
+            if offset == last.end {
+                last.end += data.len() as u64;
+                last.count += 1;
+                self.data.push_back(data);
+                return;
+            }
+        }
+        self.runs.push_back(Run {
+            start: offset,
+            end: offset + data.len() as u64,
+            count: 1,
+        });
+        self.data.push_back(data);
+    }
+
+    fn join(&mut self, first: Bytes, next: &mut u64, ready: &mut VecDeque<Bytes>) {
+        // 只有一段在等时，把较短的未读前缀和补包移到它前面，避免在锁内搬运整个长段。
+        if self.runs.len() == 1 && self.runs[0].start == *next && ready.len() < self.data.len() {
+            *next = self.runs.pop_front().unwrap().end;
+            self.data.reserve(ready.len() + 1);
+            self.data.push_front(first);
+            while let Some(data) = ready.pop_back() {
+                self.data.push_front(data);
+            }
+            std::mem::swap(ready, &mut self.data);
+        } else {
+            ready.push_back(first);
+        }
+        loop {
+            if let Some(run) = self.runs.pop_front_if(|r| r.start == *next) {
+                *next = run.end;
+                ready.extend(self.data.drain(..run.count));
+            } else if let Some(data) = self.late.remove(next) {
+                *next += data.len() as u64;
+                ready.push_back(data);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn bytes(&self) -> u64 {
+        self.runs.iter().map(|r| r.end - r.start).sum::<u64>()
+            + self.late.values().map(|d| d.len() as u64).sum::<u64>()
+    }
 }
 
 impl State {
@@ -74,8 +145,11 @@ impl Stream {
         if last {
             self.end = Some(end);
         }
+        if data.is_empty() {
+            return Ok(());
+        }
         let stalled = self.next - self.read > STALLED;
-        if !data.is_empty() && (data.len() < wire::SYMBOL / 4 || stalled) {
+        if data.len() < wire::SYMBOL / 4 || stalled {
             // 单条小消息不预留空间，乱序数据也不和队首共享，避免缺口一直卡着整块。
             data = if offset != self.next || self.ready.is_empty() {
                 Bytes::copy_from_slice(&data)
@@ -93,13 +167,21 @@ impl Stream {
             };
         }
         if offset != self.next {
-            self.ahead.insert(offset, data);
+            let ahead = self.ahead.get_or_insert_default();
+            // 已读空时将上一次接管的存储交还，避免下一次丢包又要扩容。
+            if self.ready.is_empty()
+                && ahead.data.is_empty()
+                && self.ready.capacity() > ahead.data.capacity()
+            {
+                std::mem::swap(&mut self.ready, &mut ahead.data);
+            }
+            ahead.insert(offset, data);
         } else {
-            let mut next = Some(data).filter(|d| !d.is_empty());
-            while let Some(data) = next {
-                self.next += data.len() as u64;
+            self.next = end;
+            if let Some(ahead) = &mut self.ahead {
+                ahead.join(data, &mut self.next, &mut self.ready);
+            } else {
                 self.ready.push_back(data);
-                next = self.ahead.remove(&self.next).filter(|d| !d.is_empty());
             }
         }
         Ok(())
@@ -117,7 +199,7 @@ impl Inbox {
                 read: 0,
                 limit: window,
                 grants: BTreeMap::new(),
-                fresh: BTreeSet::new(),
+                fresh: Vec::new(),
                 failed: None,
             }),
             granted: Notify::new(),
@@ -131,8 +213,10 @@ impl Inbox {
     /// 叫醒有新内容的流。攒一批符号再叫一次，每个符号都叫的话，写给 App 的全是一小段一小段
     pub fn wake(&self) {
         let mut state = self.state();
-        while let Some(id) = state.fresh.pop_first() {
-            if let Some(s) = state.streams.get(&id) {
+        let State { fresh, streams, .. } = &mut *state;
+        for id in fresh.drain(..) {
+            if let Some(s) = streams.get_mut(&id) {
+                s.queued = false;
                 s.more.notify_one();
             }
         }
@@ -148,7 +232,10 @@ impl Inbox {
                         s.error.get_or_insert_with(|| {
                             format!("xwan: stream reset by the server ({code})")
                         });
-                        state.fresh.insert(stream);
+                        if !s.queued {
+                            s.queued = true;
+                            state.fresh.push(stream);
+                        }
                     }
                 }
                 Record::Data {
@@ -164,8 +251,13 @@ impl Inbox {
                     }
                     match state.streams.get_mut(&stream) {
                         Some(s) => {
+                            // 尚有缺口的记录不会让 read 返回，等待补齐后再唤醒。
+                            let readable = offset == s.next && (len > 0 || last);
                             s.take(offset, data, last)?;
-                            state.fresh.insert(stream);
+                            if readable && !s.queued {
+                                s.queued = true;
+                                state.fresh.push(stream);
+                            }
                         }
                         // 已经关了
                         None => {
@@ -209,14 +301,13 @@ impl Inbox {
     }
 
     pub fn open(self: &Arc<Self>, id: u64) -> Incoming {
-        let more = Arc::<Notify>::default();
         let mut state = self.state();
         let stream = Stream {
             limit: state.stream_window,
             error: state.failed.clone(),
-            more: more.clone(),
             ..Default::default()
         };
+        let more = stream.more.clone();
         state.streams.insert(id, stream);
         drop(state);
         Incoming {
@@ -243,7 +334,7 @@ impl Incoming {
     /// 是不是还什么都没收到，也没出错
     pub fn silent(&self) -> bool {
         self.inbox.state().streams.get(&self.id).is_some_and(|s| {
-            s.error.is_none() && s.next == 0 && s.ahead.is_empty() && s.end.is_none()
+            s.error.is_none() && s.next == 0 && s.ahead.is_none() && s.end.is_none()
         })
     }
 
@@ -300,7 +391,7 @@ impl Drop for Incoming {
         };
         state.grants.remove(&(self.id + 1));
         // 收到了没读的也算读走了，不然整条连接的额度越来越少
-        let left = s.next - s.read + s.ahead.values().map(|d| d.len() as u64).sum::<u64>();
+        let left = s.next - s.read + s.ahead.as_deref().map_or(0, Ahead::bytes);
         if state.consume(left) {
             self.inbox.granted.notify_one();
         }
@@ -370,6 +461,139 @@ mod tests {
         let (waiting, _) = tokio::join!(all(&b), async { inbox.fail("gone") });
         assert!(waiting.is_err());
         assert_eq!(all(&inbox.open(5)).await.unwrap_err().to_string(), "gone");
+    }
+
+    #[test]
+    fn gaps_keep_shared_slices_in_order_until_the_prefix_arrives() {
+        let inbox = Inbox::new(1 << 20, 1 << 20);
+        let stream = inbox.open(2);
+        let mut chunks: [Bytes; 8] = Default::default();
+        let records: Vec<_> = (0..8)
+            .map(|i| symbol(&[(2, 0, i * 1120, &[i as u8; 1120])]))
+            .collect();
+        for i in [1, 2, 5, 6, 7, 4] {
+            inbox.symbol(records[i].clone()).unwrap();
+        }
+        assert!(!stream.silent());
+        inbox.symbol(symbol(&[(2, 1, 8 * 1120, b"")])).unwrap();
+        assert_eq!(stream.poll(&mut chunks).unwrap(), None);
+        inbox.symbol(records[0].clone()).unwrap();
+        assert_eq!(stream.poll(&mut chunks).unwrap(), Some(3));
+        assert_eq!(stream.poll(&mut chunks).unwrap(), None);
+        inbox.symbol(records[3].clone()).unwrap();
+        assert_eq!(stream.poll(&mut chunks[3..]).unwrap(), Some(5));
+        assert_eq!(stream.poll(&mut chunks).unwrap(), Some(0));
+        for (i, chunk) in chunks.iter().enumerate() {
+            let data = &records[i][records[i].len() - 1120..];
+            assert_eq!(chunk.as_ptr(), data.as_ptr());
+            assert_eq!(chunk, data);
+        }
+    }
+
+    #[test]
+    fn single_gap_reuses_the_drained_queue_without_moving_the_tail() {
+        let mut s = Stream {
+            limit: u64::MAX,
+            ..Default::default()
+        };
+        s.ready.reserve(256);
+        for round in 0..8 {
+            let offset = s.next;
+            for i in 1..256 {
+                let block = Bytes::from(vec![i as u8; 1024]);
+                s.take(offset + i * 1024, block, round == 7 && i == 255)
+                    .unwrap();
+            }
+            let ahead = s.ahead.as_ref().unwrap();
+            let first = ahead.data.front().unwrap() as *const Bytes;
+            assert!(s.ready.is_empty());
+            assert_eq!(s.ready.capacity(), 0);
+            s.take(offset, Bytes::from(vec![0; 1024]), false).unwrap();
+            assert_eq!(s.next, offset + 256 * 1024);
+            assert_eq!(&s.ready[1] as *const Bytes, first);
+            assert_eq!(s.ahead.as_ref().unwrap().data.capacity(), 0);
+            for (i, record) in s.ready.drain(..).enumerate() {
+                assert!(record.iter().all(|&b| b == i as u8));
+            }
+            s.read = s.next;
+        }
+        assert_eq!(s.end, Some(s.read));
+    }
+
+    #[test]
+    fn burst_joins_an_unread_prefix_and_closing_returns_only_remaining_credit() {
+        let inbox = Inbox::new(1 << 20, 1 << 20);
+        let reader = inbox.open(0);
+        let mut chunks: [Bytes; 32] = Default::default();
+        for i in (0..40).chain(43..100).chain(40..43) {
+            if i == 43 {
+                assert_eq!(reader.poll(&mut chunks).unwrap(), Some(32));
+                for (k, piece) in chunks.iter().enumerate() {
+                    assert_eq!(&piece[..], &[k as u8; 1024]);
+                }
+            }
+            let last = u64::from(i == 99);
+            inbox
+                .symbol(symbol(&[(0, last, i * 1024, &[i as u8; 1024])]))
+                .unwrap();
+        }
+        // 先读了 32 条，随后接入 3 条补发和 57 条已排队的数据，最后 4 条未读就关闭。
+        for start in [32, 64] {
+            assert_eq!(reader.poll(&mut chunks).unwrap(), Some(32));
+            for (k, piece) in chunks.iter().enumerate() {
+                assert_eq!(&piece[..], &[(start + k) as u8; 1024]);
+            }
+        }
+        assert_eq!(inbox.state().read, 96 * 1024);
+        drop(reader);
+        assert_eq!(inbox.state().read, 100 * 1024);
+    }
+
+    #[tokio::test]
+    async fn queue_only_readable_streams_and_preserve_eof_and_reset() {
+        let inbox = Inbox::new(1 << 20, 1 << 20);
+        let (a, b, c) = (inbox.open(0), inbox.open(1), inbox.open(2));
+        inbox.symbol(symbol(&[(0, 1, 2, b"c")])).unwrap();
+        assert!(inbox.state().fresh.is_empty());
+        inbox.wake();
+        inbox
+            .symbol(symbol(&[
+                (0, 0, 0, b"a"),
+                (0, 0, 1, b"b"),
+                (1, 1, 0, b""),
+                (2, 2, 7, b""),
+            ]))
+            .unwrap();
+        assert_eq!(inbox.state().fresh, [0, 1, 2]);
+        inbox.wake();
+        assert!(inbox.state().fresh.is_empty());
+        assert_eq!(all(&a).await.unwrap(), b"abc");
+        assert_eq!(all(&b).await.unwrap(), b"");
+        assert!(all(&c).await.is_err());
+        // 再次排入已唤醒的流，补齐前不能因为队首还有数据就空唤醒。
+        let d = inbox.open(3);
+        inbox.symbol(symbol(&[(3, 0, 0, b"a")])).unwrap();
+        inbox.wake();
+        inbox.symbol(symbol(&[(3, 1, 2, b"c")])).unwrap();
+        assert!(inbox.state().fresh.is_empty());
+        inbox.symbol(symbol(&[(3, 0, 1, b"b")])).unwrap();
+        assert_eq!(inbox.state().fresh, [3]);
+        inbox.wake();
+        assert_eq!(all(&d).await.unwrap(), b"abc");
+    }
+
+    #[test]
+    fn closing_with_runs_and_late_records_returns_all_credit() {
+        let inbox = Inbox::new(1 << 20, 1 << 20);
+        let stream = inbox.open(0);
+        for i in [0, 2, 3, 6, 5, 9] {
+            inbox
+                .symbol(symbol(&[(0, 0, i * 1000, &[7; 1000])]))
+                .unwrap();
+        }
+        drop(stream);
+        let state = inbox.state();
+        assert_eq!((state.came, state.read), (6000, 6000));
     }
 
     #[tokio::test]
