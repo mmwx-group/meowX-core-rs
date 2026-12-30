@@ -32,18 +32,6 @@ fn slot(block: i64) -> usize {
     block as usize % BLOCKS
 }
 
-/// 补上线上省掉的 0
-fn padded(mut b: Bytes) -> Bytes {
-    if b.len() >= SYMBOL {
-        b.truncate(SYMBOL);
-        return b;
-    }
-    let mut full = Vec::with_capacity(SYMBOL);
-    full.extend_from_slice(&b);
-    full.resize(SYMBOL, 0);
-    full.into()
-}
-
 impl Receiver {
     pub fn new(now: Instant, deliver: Deliver) -> Self {
         Self {
@@ -84,7 +72,7 @@ impl Receiver {
                     return Err(malformed());
                 }
                 if !self.has(id) {
-                    self.decoder.original(id, padded(b), &mut self.fresh);
+                    self.decoder.original(id, b, &mut self.fresh);
                 }
             }
             Packet::Check {
