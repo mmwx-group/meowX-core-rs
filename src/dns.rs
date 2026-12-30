@@ -258,8 +258,15 @@ impl Cache {
 }
 static NETWORK_EPOCH: LazyLock<tokio::sync::watch::Sender<u64>> =
     LazyLock::new(|| tokio::sync::watch::channel(0).0);
+/// 只取快照，不能跨异步拨号持有 watch 的读锁。
+pub(crate) fn network_epoch() -> u64 {
+    *NETWORK_EPOCH.borrow()
+}
+
 pub fn network_changed(config: &Config) {
     NETWORK_EPOCH.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+    crate::xhttp::invalidate();
+    crate::carrier::invalidate_grpc();
     crate::flow_context::clear();
     crate::dns_trace::clear();
     config.dns_cache.clear();

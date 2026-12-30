@@ -1833,7 +1833,12 @@ mod miu_regressions {
         let reserved = pool.reserve_idle().unwrap();
         pool.put_idle(established(Box::new(c)));
 
-        crate::dns::network_changed(&cfg);
+        {
+            let _guard = crate::CONNECTION_TEST
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            crate::dns::network_changed(&cfg);
+        }
         assert!(pool.reserve_idle().is_none(), "idle lane survived handover");
         assert!(
             pool.take_idle(reserved).await.is_none(),

@@ -552,7 +552,12 @@ async fn network_change_redials_before_the_old_session_times_out() {
     let before = first.link.quic.stable_id();
     let same = node.xwan.session(&cfg, node, &Loopback).await.unwrap();
     assert_eq!(same.link.quic.stable_id(), before);
-    crate::dns::network_changed(&cfg);
+    {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::dns::network_changed(&cfg);
+    }
     let next = node.xwan.session(&cfg, node, &Loopback).await.unwrap();
     assert_ne!(next.link.quic.stable_id(), before);
     assert!(first.link.quic.close_reason().is_none());

@@ -94,8 +94,6 @@ pub fn started() {
 pub fn stopped() {
     observe::ledger::flush();
     crate::fake_ip::flush();
-    crate::xhttp::invalidate();
-    crate::carrier::invalidate_grpc();
     crate::panel::running(false);
     crate::event_log::running(false);
     if START.swap(0, Ordering::Relaxed) != 0 {
@@ -355,6 +353,10 @@ fn stop_listeners(s: &mut State) {
     }
     observe::close(None);
     observe::clear_history();
+    // 电源键重连会直接复用这份配置。关闭活动流不足以丢弃空闲会话和旧网络的解析结果。
+    if let Some(cfg) = &s.config {
+        crate::dns::network_changed(cfg);
+    }
     #[cfg(not(target_os = "android"))]
     stopped();
 }
@@ -929,15 +931,12 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
         "shutdown" => {
             crate::speedtest::stop();
             crate::delay_batch::cancel();
-            if let Some(l) = s.listener.take() {
-                l.task.abort();
-            }
             if let Some(task) = s.refresh.take() {
                 task.abort()
             }
+            stop_listeners(&mut s);
             *s = State::default();
-            observe::close(None);
-            observe::clear_history();
+            #[cfg(target_os = "android")]
             stopped();
             json!(true)
         }
@@ -1269,6 +1268,69 @@ mod tests {
         io::{BufRead, BufReader, Read, Write},
         net::{TcpListener, TcpStream},
     };
+
+    #[test]
+    fn damaged_panel_cache_does_not_prevent_cold_start() {
+        let _guard = crate::CONNECTION_TEST.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let file = home.join("meowx-panel-state.json");
+        // 有新格式文件时不能复活旧版曾经排队的请求或登录。
+        let legacy = json!({"items":[{"key":"stale","at":i64::MAX}]});
+        fs::write(home.join("realtime-pending.json"), legacy.to_string()).unwrap();
+        for damaged in ["", r#"{"channels":["#, r#"{"entries":false}"#] {
+            fs::write(&file, damaged).unwrap();
+            dispatch("initClash", &json!({"home-dir":home})).unwrap();
+            assert_eq!(dispatch("getIsInit", &V::Null).unwrap(), true);
+            assert_eq!(fs::read_to_string(&file).unwrap(), damaged);
+            let pending = crate::panel::action(&json!({"op":"pending"}), None).unwrap();
+            assert_eq!(pending["items"], json!([]));
+            crate::panel::action(&json!({"op":"configure","channels":[]}), None).unwrap();
+            let _: V = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+            dispatch("shutdown", &V::Null).unwrap();
+            // 模拟全新进程，不能命中同一路径的内存缓存。
+            let other = tempfile::tempdir().unwrap();
+            crate::panel::home(other.path()).unwrap();
+        }
+        crate::event_log::detach_test_home(home);
+        observe::ledger::detach_test_home(home);
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        assert!(dispatch("initClash", &json!({"home-dir":home})).is_err());
+        assert_eq!(dispatch("getIsInit", &V::Null).unwrap(), false);
+    }
+
+    #[test]
+    fn reconnect_preserves_fake_addresses_but_forgets_old_destinations() {
+        use crate::fake_ip;
+        let _guard = crate::CONNECTION_TEST.lock().unwrap();
+        let raw = json!({
+            "dns": {"enhanced-mode":"fake-ip","fake-ip-range6":"fd00:1::/96"},
+            "rules": ["MATCH,DIRECT"]
+        });
+        apply(&mut state(), raw, V::Null).unwrap();
+        dispatch("startListener", &V::Null).unwrap();
+        let name = "reconnect.example.test";
+        let v4 = fake_ip::allocate(name).unwrap();
+        let v6 = fake_ip::allocate6(name).unwrap();
+        let ip4 = "192.0.2.21".parse().unwrap();
+        let ip6 = "2001:db8::21".parse().unwrap();
+        let epoch = crate::dns::network_epoch();
+        fake_ip::set_real(v4, name, ip4, epoch);
+        fake_ip::remember6(v6, name, ip6, epoch);
+        dispatch("closeConnections", &V::Null).unwrap();
+        assert_eq!(fake_ip::resolve(v4).unwrap().unwrap().1, Some(ip4));
+        assert_eq!(fake_ip::resolve6(v6).unwrap().unwrap().1, Some(ip6));
+        dispatch("stopListener", &V::Null).unwrap();
+        dispatch("startListener", &V::Null).unwrap();
+        fake_ip::set_real(v4, name, ip4, epoch);
+        fake_ip::remember6(v6, name, ip6, epoch);
+        let after = (fake_ip::resolve(v4).unwrap(), fake_ip::resolve6(v6).unwrap());
+        dispatch("shutdown", &V::Null).unwrap();
+        fake_ip::configure(&V::Null).unwrap();
+        assert_eq!(after.0, Some((name.to_owned(), None)));
+        assert_eq!(after.1, Some((name.to_owned(), None)));
+    }
 
     #[test]
     fn subscription_validation_recognizes_only_the_client_mesh_marker() {

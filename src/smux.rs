@@ -99,6 +99,7 @@ impl Drop for Driver {
     }
 }
 struct Session {
+    network: u64,
     link: wire::Link,
     _driver: Driver,
     active: AtomicUsize,
@@ -160,7 +161,8 @@ impl Plan {
         path: &[usize],
     ) -> io::Result<Lease> {
         let mut pool = self.sessions.lock().await;
-        pool.retain(|s| !s._driver.0.is_finished());
+        let network = crate::dns::network_epoch();
+        pool.retain(|s| s.network == network && !s._driver.0.is_finished());
         let best = pool.iter().min_by_key(|s| s.active.load(Ordering::Acquire));
         let brutal = self
             .brutal
@@ -201,11 +203,14 @@ impl Plan {
                 let _peer_rate = ctrl.read_u64().await?;
             }
             let session = Arc::new(Session {
+                network,
                 link,
                 _driver: driver,
                 active: AtomicUsize::new(0),
             });
-            pool.push(session.clone());
+            if network == crate::dns::network_epoch() {
+                pool.push(session.clone());
+            }
             session
         };
         session.active.fetch_add(1, Ordering::AcqRel);
@@ -277,5 +282,43 @@ impl Plan {
         };
         tokio::try_join!(upload, download)?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_live_driver_on_the_previous_network_is_not_reused() {
+        let plan = Options {
+            enabled: true,
+            protocol: "smux".into(),
+            ..Default::default()
+        }
+        .build(true)
+        .unwrap()
+        .unwrap();
+        let (wire, _peer) = aio::duplex(128);
+        let old = Arc::new(Session {
+            network: crate::dns::network_epoch().wrapping_sub(1),
+            link: wire::Link::new(Box::new(wire), Protocol::Smux)
+                .await
+                .unwrap(),
+            _driver: Driver(tokio::spawn(std::future::pending())),
+            active: AtomicUsize::new(0),
+        });
+        plan.sessions.lock().await.push(old.clone());
+        let cfg = Arc::new(Config::parse(b"rules: ['MATCH,DIRECT']").unwrap());
+        let flow = Flow {
+            src: "127.0.0.1:1234".parse().unwrap(),
+            dst: "127.0.0.1:4321".parse().unwrap(),
+        };
+        let lease = plan
+            .lease(&cfg, &crate::ingress::SystemNet, flow, Target::Reject, &[])
+            .await
+            .unwrap();
+        assert!(!Arc::ptr_eq(&lease.session, &old));
+        assert!(!old._driver.0.is_finished());
     }
 }

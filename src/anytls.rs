@@ -40,6 +40,7 @@ impl State {
     }
 }
 struct Session {
+    network: u64,
     state: Arc<Mutex<State>>,
     send: mpsc::Sender<Vec<u8>>,
     driver: tokio::task::AbortHandle,
@@ -68,7 +69,7 @@ async fn send(tx: &mpsc::Sender<Vec<u8>>, raw: Vec<u8>) -> io::Result<()> {
         .map_err(|_| invalid("AnyTLS session closed"))
 }
 impl Session {
-    async fn start(mut stream: BoxStream, password: &str) -> io::Result<Self> {
+    async fn start(mut stream: BoxStream, password: &str, network: u64) -> io::Result<Self> {
         let mut auth = Sha256::digest(password.as_bytes()).to_vec();
         auth.extend_from_slice(&[0, 0]);
         auth.extend(frame(
@@ -150,6 +151,7 @@ impl Session {
             state.active = None;
         });
         Ok(Self {
+            network,
             state,
             send: tx,
             driver: driver.abort_handle(),
@@ -181,6 +183,9 @@ impl Pool {
     fn take_idle(&self) -> Option<Channel> {
         let mut idle = self.idle.lock().unwrap();
         while let Some(session) = idle.pop() {
+            if session.network != crate::dns::network_epoch() {
+                continue;
+            }
             if let Some(channel) = session.reserve() {
                 return Some(channel);
             }
@@ -197,7 +202,7 @@ impl Pool {
             return;
         }
         let mut idle = self.idle.lock().unwrap();
-        if idle.len() < MAX_IDLE_SESSIONS {
+        if session.network == crate::dns::network_epoch() && idle.len() < MAX_IDLE_SESSIONS {
             idle.push(session);
         }
     }
@@ -211,10 +216,13 @@ impl Pool {
             // that session can backpressure only that stream.
             let channel = match self.take_idle() {
                 Some(c) => c,
-                None => Session::start(connect.await?, password)
-                    .await?
-                    .reserve()
-                    .ok_or(invalid("AnyTLS session closed"))?,
+                None => {
+                    let network = crate::dns::network_epoch();
+                    Session::start(connect.await?, password, network)
+                        .await?
+                        .reserve()
+                        .ok_or(invalid("AnyTLS session closed"))?
+                }
             };
             let mut opening = frame(1, channel.id, &[]);
             opening.extend(frame(2, channel.id, &address));
@@ -354,8 +362,15 @@ mod tests {
         .unwrap();
     }
 
-    #[tokio::test]
-    async fn idle_session_reuses_wire_after_peer_fin() {
+    #[test]
+    fn idle_session_reuses_wire_after_peer_fin() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::control::RT.block_on(idle_roundtrip());
+    }
+
+    async fn idle_roundtrip() {
         timeout(Duration::from_secs(2), async {
             let pool = Pool::default();
             let (core, mut peer) = duplex(4096);
@@ -383,6 +398,23 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn old_network_sessions_are_neither_reused_nor_returned() {
+        let pool = Pool::default();
+        let old = crate::dns::network_epoch().wrapping_sub(1);
+        let (wire, _peer) = duplex(4096);
+        let idle = Session::start(Box::new(wire), "pw", old).await.unwrap();
+        pool.idle.lock().unwrap().push(idle);
+        assert!(pool.take_idle().is_none());
+
+        let (wire, _peer) = duplex(4096);
+        let late = Session::start(Box::new(wire), "pw", old).await.unwrap();
+        let channel = late.reserve().unwrap();
+        channel.session.state.lock().unwrap().remove(channel.id);
+        pool.return_idle(channel);
+        assert!(pool.idle.lock().unwrap().is_empty());
     }
 
     /// The app sends its request and shuts down its write side at once (`nc`, some HTTP/1.0 clients).

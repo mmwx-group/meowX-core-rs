@@ -268,6 +268,24 @@ async fn password_flows_share_one_connection() -> io::Result<()> {
     Ok(())
 }
 
+#[test]
+fn a_live_ssh_session_is_not_reused_across_networks() -> io::Result<()> {
+    let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    rt.block_on(async {
+        let server = Server::start(Vec::new()).await?;
+        let target = echo_target().await?;
+        let cfg = config(&server, "password: p")?;
+        assert_eq!(flow(&cfg, target, b"old").await?, b"echo:old");
+        let pool = ssh_pool(&cfg);
+        pool.slot.lock().await.as_mut().unwrap().0 = crate::dns::network_epoch().wrapping_sub(1);
+        assert!(pool.cached().await.is_none());
+        assert_eq!(flow(&cfg, target, b"new").await?, b"echo:new");
+        assert_eq!(server.connections(), 2);
+        Ok(())
+    })
+}
+
 #[tokio::test]
 async fn private_keys_inline_file_and_passphrase() -> io::Result<()> {
     let _isolation = crate::CONNECTION_TEST.lock().unwrap();

@@ -571,6 +571,7 @@ impl Hub {
                     self.dispatch(flow, flow.dst, host, true, target, self.inbound, data, cfg, net);
                 } else {
                     let (cfg, fake) = (cfg.clone(), *flow.dst.ip());
+                    let epoch = crate::dns::network_epoch();
                     tokio::spawn(async move {
                         if let Ok(Ok(ips)) = tokio::time::timeout(
                             std::time::Duration::from_secs(8),
@@ -579,7 +580,7 @@ impl Hub {
                         .await
                         {
                             if let Some(ip) = ips.first() {
-                                crate::fake_ip::set_real(fake, *ip);
+                                crate::fake_ip::set_real(fake, &host, *ip, epoch);
                             }
                         }
                     });
@@ -633,15 +634,18 @@ impl Hub {
                 let cfg = cfg.clone();
                 let returned = self.returned.clone();
                 let socks = matches!(self.inbound, Inbound::Socks);
+                let epoch = crate::dns::network_epoch();
                 let task = async move {
                     let real = match real {
                         Some(v) => v,
                         None => match crate::dns::direct6(&cfg, &host, &*net).await {
-                            Ok(v) => v,
+                            Ok(v) => {
+                                crate::fake_ip::remember6(*dst.ip(), &host, v, epoch);
+                                v
+                            }
                             Err(_) => return (src, dst),
                         },
                     };
-                    crate::fake_ip::remember6(*dst.ip(), &host, real);
                     let remote = SocketAddrV6::new(real, dst.port(), 0, 0);
                     let Some(decision) = cfg.decide_named6(src, remote, true, &host, true) else {
                         return (src, dst);

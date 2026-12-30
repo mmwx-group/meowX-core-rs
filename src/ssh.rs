@@ -287,9 +287,11 @@ async fn reaper(session: Weak<Session>) {
     }
 }
 
+type CachedSession = (u64, Arc<Session>);
+
 #[derive(Default)]
 pub struct Pool {
-    slot: tokio::sync::Mutex<Option<Arc<Session>>>,
+    slot: tokio::sync::Mutex<Option<CachedSession>>,
     #[cfg(test)]
     pub(crate) handshakes: AtomicUsize,
 }
@@ -336,14 +338,20 @@ impl Pool {
         Ok(session)
     }
 
+    fn usable(slot: &Option<CachedSession>, network: u64) -> Option<Arc<Session>> {
+        let (epoch, session) = slot.as_ref()?;
+        (*epoch == network && !session.handle.is_closed() && session.active.load(Ordering::Acquire) != CLOSED)
+            .then(|| session.clone())
+    }
+
     async fn cached(&self) -> Option<Arc<Session>> {
         let slot = self.slot.lock().await;
-        slot.as_ref().filter(|s| !s.handle.is_closed() && s.active.load(Ordering::Acquire) != CLOSED).cloned()
+        Self::usable(&slot, crate::dns::network_epoch())
     }
 
     async fn forget(&self, dead: &Arc<Session>) {
         let mut slot = self.slot.lock().await;
-        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, dead)) {
+        if slot.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, dead)) {
             *slot = None;
         }
     }
@@ -389,19 +397,19 @@ async fn start<F: Future<Output = io::Result<BoxStream>>>(
     connect: F,
 ) -> io::Result<Arc<Session>> {
     let mut slot = pool.slot.lock().await;
-    if let Some(s) = slot
-        .as_ref()
-        .filter(|s| !s.handle.is_closed() && s.active.load(Ordering::Acquire) != CLOSED)
-    {
+    let network = crate::dns::network_epoch();
+    if let Some(s) = Pool::usable(&slot, network) {
         // Another flow finished the handshake while this one waited for the lock.
-        return Ok(s.clone());
+        return Ok(s);
     }
     let s = timeout(HANDSHAKE_TIMEOUT, async {
         pool.fresh(plan, user, password, connect.await?).await
     })
     .await
     .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "SSH handshake timed out"))??;
-    *slot = Some(s.clone());
+    if network == crate::dns::network_epoch() {
+        *slot = Some((network, s.clone()));
+    }
     Ok(s)
 }
 

@@ -297,6 +297,46 @@ async fn a_new_network_gets_a_new_session() {
     echo(&mut old).await.unwrap();
 }
 
+/// 和电源键相同，用原配置停、启。旧线路只丢包不报错，新连接也要立即重拨。
+#[test]
+fn reconnect_replaces_a_silent_session_without_reloading_the_profile() {
+    use crate::control::dispatch;
+    let _guard = crate::CONNECTION_TEST.lock().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let (server, sessions) = rt.block_on(async { server(Duration::from_secs(30)) });
+    let line = rt.block_on(Line::to(server.local_addr().unwrap()));
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    let raw = json!({
+        "proxies": [{"name":"hy2","type":"hysteria2","server":"127.0.0.1","port":line.port,
+                     "password":"p","sni":"hy2.test","skip-cert-verify":true}],
+        "rules": ["MATCH,hy2"]
+    });
+    std::fs::write(home.join("config.yaml"), raw.to_string()).unwrap();
+    dispatch("initClash", &json!({"home-dir":home})).unwrap();
+    dispatch("setupConfig", &json!({})).unwrap();
+    let call = |method| dispatch(method, &json!(null)).unwrap();
+    call("startListener");
+    let cfg = crate::control::config().unwrap();
+    let ping = || rt.block_on(async {
+        timeout(Duration::from_secs(3), echo(&mut open(&cfg, ECHO))).await
+    });
+    ping().unwrap().unwrap();
+    call("startListener");
+    ping().unwrap().unwrap();
+    assert_eq!(sessions.all.load(Relaxed), 1, "重复启动不应丢弃健康会话");
+    line.cut(true);
+    call("stopListener");
+    call("startListener");
+    assert!(Arc::ptr_eq(&cfg, &crate::control::config().unwrap()));
+    let result = ping();
+    call("shutdown");
+    crate::event_log::detach_test_home(home);
+    crate::observe::ledger::detach_test_home(home);
+    result.expect("重连仍在使用断线前的会话").unwrap();
+    assert_eq!(sessions.all.load(Relaxed), 2);
+}
+
 /// 没有连接了，过 30 秒由客户端关掉会话，不再保活
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "takes a minute"]

@@ -168,6 +168,7 @@ impl Records {
 // An idle connection owns both directional nonces and the shaping window.
 // The waiting reader evicts FIN/RST and unexpected records before checkout.
 struct Session {
+    network: u64,
     wire: BoxStream,
     enc: Records,
     dec: Records,
@@ -176,16 +177,26 @@ struct Session {
     last_write: Instant,
 }
 type Checkout = oneshot::Sender<Session>;
+struct Idle {
+    network: u64,
+    request: oneshot::Sender<Checkout>,
+}
 #[derive(Default)]
-pub(crate) struct Pool(Mutex<Vec<oneshot::Sender<Checkout>>>);
+pub(crate) struct Pool(Mutex<Vec<Idle>>);
 impl Pool {
     async fn take(&self) -> Option<Session> {
         loop {
             let idle = self.0.lock().unwrap().pop()?;
+            // Do not wait for a reader on a retired tunnel's runtime.
+            if idle.network != crate::dns::network_epoch() {
+                continue;
+            }
             let (get, result) = oneshot::channel();
-            if idle.send(get).is_ok() {
+            if idle.request.send(get).is_ok() {
                 if let Ok(session) = result.await {
-                    return Some(session);
+                    if session.network == crate::dns::network_epoch() {
+                        return Some(session);
+                    }
                 }
             }
         }
@@ -194,11 +205,17 @@ impl Pool {
         let (request, checkout) = oneshot::channel::<Checkout>();
         {
             let mut idle = self.0.lock().unwrap();
-            idle.retain(|entry| !entry.is_closed());
+            if session.network != crate::dns::network_epoch() {
+                return;
+            }
+            idle.retain(|entry| entry.network == session.network && !entry.request.is_closed());
             if idle.len() >= 10 {
                 idle.remove(0);
             }
-            idle.push(request);
+            idle.push(Idle {
+                network: session.network,
+                request,
+            });
         }
         tokio::spawn(async move {
             let mut unexpected = [0];
@@ -275,6 +292,10 @@ pub async fn relay(
         None
     };
     let fresh = idle.is_none();
+    // Keep the original network even if a handover happens during checkout or dialing.
+    let network = idle
+        .as_ref()
+        .map_or_else(crate::dns::network_epoch, |s| s.network);
     let (mut remote, mut enc, decoder, mut opening, mut window, mut limit, mut last) =
         if let Some(s) = idle {
             (
@@ -445,6 +466,7 @@ pub async fn relay(
     if reuse {
         if let Some(dec) = decoder {
             node.snell_pool.put(Session {
+                network,
                 wire: rr.unsplit(wr),
                 enc,
                 dec,
@@ -460,6 +482,47 @@ pub async fn relay(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_network_session_is_discarded_even_during_checkout() {
+        let _guard = crate::CONNECTION_TEST
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::control::RT.block_on(check_stale_sessions());
+    }
+
+    async fn check_stale_sessions() {
+        let pool = Pool::default();
+        let stale = || Session {
+            network: crate::dns::network_epoch().wrapping_sub(1),
+            wire: Box::new(tokio::io::duplex(64).0),
+            enc: Records::new("", &[], None, true).unwrap(),
+            dec: Records::new("", &[], None, true).unwrap(),
+            window: 0,
+            limit: 0,
+            last_write: Instant::now(),
+        };
+        pool.put(stale());
+        assert!(pool.0.lock().unwrap().is_empty());
+
+        let (request, checkout) = oneshot::channel::<Checkout>();
+        pool.0.lock().unwrap().push(Idle {
+            network: crate::dns::network_epoch().wrapping_sub(1),
+            request,
+        });
+        let stale_reader = async { assert!(checkout.await.is_err()) };
+        let (_, session) = tokio::join!(stale_reader, pool.take());
+        assert!(session.is_none());
+
+        let (request, checkout) = oneshot::channel::<Checkout>();
+        pool.0.lock().unwrap().push(Idle {
+            network: crate::dns::network_epoch(),
+            request,
+        });
+        let late = async { assert!(checkout.await.unwrap().send(stale()).is_ok()) };
+        let (_, session) = tokio::join!(late, pool.take());
+        assert!(session.is_none());
+    }
 
     #[tokio::test]
     async fn snell_v6_udp_batches_preserve_each_datagram() {
