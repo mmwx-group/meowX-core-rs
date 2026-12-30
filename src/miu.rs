@@ -161,6 +161,7 @@ impl ClientReader {
                                 "truncated TLS record header",
                             ));
                         }
+                        rx.check_handshake_boundary()?;
                         *eof = true;
                         return Ok(0);
                     }
@@ -179,6 +180,7 @@ impl ClientReader {
                     let body_end = body_start + rec_len;
                     *raw_off = body_end;
                     if hdr[0] == 20 {
+                        rx.check_handshake_boundary()?;
                         continue;
                     }
                     if hdr[0] != 0x17 {
@@ -197,11 +199,7 @@ impl ClientReader {
                             *plain_off = 0;
                             *plain_end = n;
                         }
-                        0x16 => {
-                            if plain_buf.first() == Some(&24) {
-                                rx.update_traffic_secret()?;
-                            }
-                        }
+                        0x16 => rx.handle_post_handshake(&plain_buf[..n])?,
                         0x15 => {
                             if n >= 2 && plain_buf[0] == 1 && plain_buf[1] == 0 {
                                 *eof = true;
@@ -250,84 +248,89 @@ impl ClientReader {
         else {
             return Err(invalid("ghost read on plain transport"));
         };
-        if !Self::ensure_raw(io, raw_buf, raw_off, raw_end, 5).await? {
-            if *raw_end > *raw_off {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated ghost header",
-                ));
-            }
-            *eof = true;
-            return Ok(GhostStep::Eof);
-        }
-        let hdr: [u8; 5] = raw_buf[*raw_off..*raw_off + 5].try_into().unwrap();
-        let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
-        if hdr[0] != 0x17
-            || hdr[1] != 3
-            || hdr[2] != 3
-            || !(RECORD_OVERHEAD..=MAX_INNER_RECORD).contains(&rec_len)
-        {
-            return Err(invalid("invalid TLS record header in Ghost RAW"));
-        }
-        if rec_len <= MAX_GHOST_OUTER_RECORD {
-            if !Self::ensure_raw(io, raw_buf, raw_off, raw_end, 5 + rec_len).await? {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated small ghost record",
-                ));
-            }
-            let body = &raw_buf[*raw_off + 5..*raw_off + 5 + rec_len];
-            if let Some((kind, plain_len)) = rx.trial_open_small(hdr, body, trial_scratch) {
-                *raw_off += 5 + rec_len;
-                *in_ghost = false;
-                match kind {
-                    0x17 => {
-                        if plain_buf.len() < plain_len {
-                            plain_buf.resize(plain_len, 0);
-                        }
-                        plain_buf[..plain_len].copy_from_slice(&trial_scratch[..plain_len]);
-                        *plain_off = 0;
-                        *plain_end = plain_len;
-                        return Ok(GhostStep::ExitedToOuter);
-                    }
-                    0x15 => {
-                        if plain_len >= 2 && trial_scratch[0] == 1 && trial_scratch[1] == 0 {
-                            *eof = true;
-                            return Ok(GhostStep::Eof);
-                        }
-                        return Err(io::Error::new(
-                            io::ErrorKind::ConnectionAborted,
-                            "TLS server alert",
-                        ));
-                    }
-                    0x16 => {
-                        if trial_scratch.first() == Some(&24) {
-                            rx.update_traffic_secret()?;
-                        }
-                        return Ok(GhostStep::ExitedToOuter);
-                    }
-                    _ => return Err(invalid("unexpected outer record in Ghost RAW")),
+        loop {
+            if !Self::ensure_raw(io, raw_buf, raw_off, raw_end, 5).await? {
+                if *raw_end > *raw_off {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated ghost header",
+                    ));
                 }
+                rx.check_handshake_boundary()?;
+                *eof = true;
+                return Ok(GhostStep::Eof);
             }
-            return Ok(GhostStep::InnerSpan(5 + rec_len));
+            let hdr: [u8; 5] = raw_buf[*raw_off..*raw_off + 5].try_into().unwrap();
+            let rec_len = usize::from(u16::from_be_bytes([hdr[3], hdr[4]]));
+            if hdr[0] != 0x17
+                || hdr[1] != 3
+                || hdr[2] != 3
+                || !(RECORD_OVERHEAD..=MAX_INNER_RECORD).contains(&rec_len)
+            {
+                return Err(invalid("invalid TLS record header in Ghost RAW"));
+            }
+            if rec_len <= MAX_GHOST_OUTER_RECORD {
+                if !Self::ensure_raw(io, raw_buf, raw_off, raw_end, 5 + rec_len).await? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated small ghost record",
+                    ));
+                }
+                let body = &raw_buf[*raw_off + 5..*raw_off + 5 + rec_len];
+                if let Some((kind, plain_len)) = rx.trial_open_small(hdr, body, trial_scratch) {
+                    *raw_off += 5 + rec_len;
+                    if kind == 0x16 {
+                        rx.handle_post_handshake(&trial_scratch[..plain_len])?;
+                        continue;
+                    }
+                    rx.check_handshake_boundary()?;
+                    *in_ghost = false;
+                    match kind {
+                        0x17 => {
+                            if plain_buf.len() < plain_len {
+                                plain_buf.resize(plain_len, 0);
+                            }
+                            plain_buf[..plain_len].copy_from_slice(&trial_scratch[..plain_len]);
+                            *plain_off = 0;
+                            *plain_end = plain_len;
+                            return Ok(GhostStep::ExitedToOuter);
+                        }
+                        0x15 => {
+                            if plain_len >= 2 && trial_scratch[0] == 1 && trial_scratch[1] == 0 {
+                                *eof = true;
+                                return Ok(GhostStep::Eof);
+                            }
+                            return Err(io::Error::new(
+                                io::ErrorKind::ConnectionAborted,
+                                "TLS server alert",
+                            ));
+                        }
+                        _ => return Err(invalid("unexpected outer record in Ghost RAW")),
+                    }
+                }
+                rx.check_handshake_boundary()?;
+                return Ok(GhostStep::InnerSpan(5 + rec_len));
+            }
+            rx.check_handshake_boundary()?;
+            let mut total = 5 + rec_len;
+            let mut pos = *raw_off + total;
+            while pos + 5 <= *raw_end {
+                if raw_buf[pos] != 0x17 || raw_buf[pos + 1] != 3 || raw_buf[pos + 2] != 3 {
+                    break;
+                }
+                let next_len =
+                    usize::from(u16::from_be_bytes([raw_buf[pos + 3], raw_buf[pos + 4]]));
+                if next_len <= MAX_GHOST_OUTER_RECORD || next_len > MAX_INNER_RECORD {
+                    break;
+                }
+                if total + 5 + next_len > MAX_SEG {
+                    break;
+                }
+                total += 5 + next_len;
+                pos += 5 + next_len;
+            }
+            return Ok(GhostStep::InnerSpan(total));
         }
-        let mut total = 5 + rec_len;
-        let mut pos = *raw_off + total;
-        while pos + 5 <= *raw_end {
-            if raw_buf[pos] != 0x17 || raw_buf[pos + 1] != 3 || raw_buf[pos + 2] != 3 {
-                break;
-            }
-            let next_len = usize::from(u16::from_be_bytes([raw_buf[pos + 3], raw_buf[pos + 4]]));
-            if next_len <= MAX_GHOST_OUTER_RECORD || next_len > MAX_INNER_RECORD {
-                break;
-            }
-            if total + 5 + next_len > MAX_SEG {
-                break;
-            }
-            total += 5 + next_len;
-            pos += 5 + next_len;
-        }
-        Ok(GhostStep::InnerSpan(total))
     }
 
     async fn forward_ghost_span<W>(
@@ -892,7 +895,8 @@ struct Lane {
 }
 
 impl Lane {
-    fn from_tls(parts: MiuTlsParts, psk: &str) -> io::Result<Self> {
+    fn from_tls(mut parts: MiuTlsParts, psk: &str) -> io::Result<Self> {
+        Tls13Cipher::link_key_updates(&mut parts.tx, &mut parts.rx);
         let cred = UserCred::derive(psk).ok_or_else(|| invalid("invalid Miu PSK"))?;
         let flags = CAP_GHOST_RAW | if parts.alpn_h2 { CAP_ALPN_H2 } else { 0 };
         let auth_prefix = build_client_hello(&cred, &parts.ekm, flags)?;
@@ -1665,6 +1669,96 @@ mod miu_regressions {
 
     const PSK: &str = "miu-v3-client-unit-test-psk";
     const ADDRESS: [u8; 7] = [1, 127, 0, 0, 1, 0, 80];
+
+    #[tokio::test]
+    async fn miu_key_update_roundtrip_after_handshake() {
+        // Exercise the actual rustls and browser handoffs, including old/new
+        // write-key sequencing. An unanswered request fails the peer's read.
+        for profile in ["none", "chrome"] {
+            let (pem, _, config) = crate::chrome_tls::tests::server(|_| {});
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+            let mut tls =
+                crate::transport::Tls::with_trust("localhost".into(), &[pem], &[], None, false)
+                    .unwrap();
+            tls.set_profile(Some(profile)).unwrap();
+            let (c, s) = duplex(65536);
+            let (parts, server) = tokio::join!(
+                crate::record_tls::connect_miu(&tls, Box::new(c)),
+                acceptor.accept(s)
+            );
+            let mut server = server.unwrap();
+            let mut lane = Lane::from_tls(parts.unwrap(), PSK).unwrap();
+            for round in 1..=2 {
+                server.get_mut().1.refresh_traffic_keys().unwrap();
+                server.write_all(&[round]).await.unwrap();
+                server.flush().await.unwrap();
+                let mut byte = [0];
+                lane.reader.read_outer_exact(&mut byte).await.unwrap();
+                assert_eq!(byte, [round]);
+                lane.writer.send_outer_records(&byte).await.unwrap();
+                assert_eq!(server.read_u8().await.unwrap(), round, "{profile}");
+                // The response resets the write sequence before the application record.
+                let ClientWriterInner::Tls13 { tx, .. } = &lane.writer.inner else {
+                    panic!("expected TLS writer");
+                };
+                assert_eq!(tx.seq(), 1, "{profile} round {round}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn miu_key_update_after_ticket_in_outer_and_ghost_records() {
+        // A ticket followed by KeyUpdate(0). Split at every byte, including
+        // inside the second header, and also send both in one record.
+        let messages = [
+            4, 0, 0, 14, 0, 0, 0, 60, 0, 0, 0, 7, 0, 0, 1, 42, 0, 0, 24, 0, 0, 1, 0,
+        ];
+        let cipher = |i| Tls13Cipher::from_secret(Tls13Suite::Aes128GcmSha256, vec![i; 32]);
+        for ghost in [false, true] {
+            for split in 0..messages.len() {
+                let (io, mut peer) = duplex(1024);
+                let parts = MiuTlsParts {
+                    io: Box::new(io),
+                    tx: cipher(1),
+                    rx: cipher(2),
+                    ekm: [0; 32],
+                    alpn_h2: false,
+                    initial_plain: Vec::new(),
+                };
+                let mut lane = Lane::from_tls(parts, PSK).unwrap();
+                let mut tx = cipher(2);
+                let mut wire = Vec::new();
+                for chunk in [&messages[..split], &messages[split..]] {
+                    if !chunk.is_empty() {
+                        tx.seal_into(0x16, chunk, &mut wire).unwrap();
+                    }
+                }
+                tx.update_traffic_secret().unwrap();
+                tx.seal_into(0x17, b"ok", &mut wire).unwrap();
+                peer.write_all(&wire).await.unwrap();
+                if ghost {
+                    lane.reader.enter_ghost().unwrap();
+                    assert!(matches!(
+                        lane.reader.next_ghost_step().await.unwrap(),
+                        GhostStep::ExitedToOuter
+                    ));
+                }
+                let mut reply = [0; 2];
+                lane.reader.read_outer_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"ok");
+                lane.writer.send_outer_records(b"ok").await.unwrap();
+                let mut response = [0; 5 + RECORD_OVERHEAD + 2];
+                peer.read_exact(&mut response).await.unwrap();
+                let (header, body) = response.split_at_mut(5);
+                let mut rx = cipher(1);
+                assert_eq!(
+                    rx.open_in_place(header.try_into().unwrap(), body).unwrap(),
+                    (0x17, 2)
+                );
+                assert_eq!(&body[..2], b"ok");
+            }
+        }
+    }
 
     fn established(io: BoxStream) -> Box<Lane> {
         let mut lane = Lane::from_plain(io, PSK).unwrap();

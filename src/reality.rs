@@ -325,6 +325,7 @@ impl Reality {
         raw: BoxStream,
         name: ServerName<'static>,
         alpn: &[Vec<u8>],
+        traffic: Option<Arc<dyn rustls::KeyLog>>,
     ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
         let proof = Arc::new(Mutex::new(None));
         let mut provider = rustls::crypto::ring::default_provider();
@@ -341,6 +342,9 @@ impl Reality {
             .with_custom_certificate_verifier(Arc::new(Verify(proof.clone())))
             .with_no_client_auth();
         cfg.enable_secret_extraction = true;
+        if let Some(traffic) = traffic {
+            cfg.key_log = traffic;
+        }
         cfg.alpn_protocols = alpn.to_vec();
         let cfg = Arc::new(cfg);
         let hooks = Hooks {

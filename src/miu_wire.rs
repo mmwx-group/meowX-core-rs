@@ -1006,13 +1006,17 @@ impl Tls13Suite {
     }
 }
 
+mod post_handshake;
+pub use post_handshake::MiuTrafficSecrets;
+
 /// One direction of a TLS 1.3 record cipher, supporting in-place sealing/opening and
 /// zero-allocation stateless trial-decrypt for Miu v3 Ghost RAW exit detection.
 pub struct Tls13Cipher {
     key: aead::LessSafeKey,
     iv: [u8; 12],
     seq: u64,
-    upd: Option<(Tls13Suite, Vec<u8>)>,
+    upd: Option<(Tls13Suite, zeroize::Zeroizing<Vec<u8>>)>,
+    post: post_handshake::PostHandshake,
 }
 
 impl Tls13Cipher {
@@ -1029,6 +1033,7 @@ impl Tls13Cipher {
             iv,
             seq,
             upd: None,
+            post: Default::default(),
         })
     }
 
@@ -1040,7 +1045,8 @@ impl Tls13Cipher {
             key: aead::LessSafeKey::new(unbound),
             iv: iv_bytes.try_into().unwrap(),
             seq: 0,
-            upd: Some((suite, secret)),
+            upd: Some((suite, zeroize::Zeroizing::new(secret))),
+            post: Default::default(),
         }
     }
 
@@ -1057,7 +1063,9 @@ impl Tls13Cipher {
             ));
         };
         let next = suite.expand_label(secret, b"traffic upd", &[], suite.hash_len());
-        *self = Self::from_secret(*suite, next);
+        let mut updated = Self::from_secret(*suite, next);
+        updated.post = std::mem::take(&mut self.post);
+        *self = updated;
         Ok(())
     }
 
@@ -1070,8 +1078,20 @@ impl Tls13Cipher {
         aead::Nonce::assume_unique_for_key(nonce)
     }
 
-    /// Seals one TLS 1.3 record (`5B header + ciphertext + 16B tag`) directly onto `out`.
+    /// Append a TLS 1.3 record, replying to any pending KeyUpdate before application data.
     pub fn seal_into(
+        &mut self,
+        inner_type: u8,
+        plaintext: &[u8],
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        if inner_type == 0x17 {
+            self.answer_key_update(out)?;
+        }
+        self.seal_record(inner_type, plaintext, out)
+    }
+
+    fn seal_record(
         &mut self,
         inner_type: u8,
         plaintext: &[u8],
@@ -1127,6 +1147,9 @@ impl Tls13Cipher {
             ));
         }
         let kind = plain[end - 1];
+        if kind != 0x16 {
+            self.check_handshake_boundary()?;
+        }
         Ok((kind, end - 1))
     }
 

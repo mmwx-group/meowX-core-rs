@@ -213,45 +213,14 @@ impl AsyncWrite for OneRecordGuard {
     }
 }
 
-fn cipher_from_rustls(
-    (seq, secrets): (u64, tokio_rustls::rustls::ConnectionTrafficSecrets),
-) -> io::Result<crate::miu_wire::Tls13Cipher> {
-    use ring::aead;
-    use tokio_rustls::rustls::ConnectionTrafficSecrets;
-    match secrets {
-        ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
-            let iv: [u8; 12] = iv
-                .as_ref()
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad AES-128 IV"))?;
-            crate::miu_wire::Tls13Cipher::from_raw(&aead::AES_128_GCM, key.as_ref(), iv, seq)
-        }
-        ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
-            let iv: [u8; 12] = iv
-                .as_ref()
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad AES-256 IV"))?;
-            crate::miu_wire::Tls13Cipher::from_raw(&aead::AES_256_GCM, key.as_ref(), iv, seq)
-        }
-        ConnectionTrafficSecrets::Chacha20Poly1305 { key, iv } => {
-            let iv: [u8; 12] = iv
-                .as_ref()
-                .try_into()
-                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "bad ChaCha20 IV"))?;
-            crate::miu_wire::Tls13Cipher::from_raw(&aead::CHACHA20_POLY1305, key.as_ref(), iv, seq)
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported TLS 1.3 cipher suite for Miu v3",
-        )),
-    }
-}
-
 pub(crate) async fn connect_miu(tls: &Tls, raw: BoxStream) -> io::Result<MiuTlsParts> {
     if let Some(browser) = &tls.browser {
         return browser.connect_miu(raw).await;
     }
-    let mut stream = tls.handshake(Box::new(OneRecordGuard::new(raw))).await?;
+    let traffic = Arc::new(crate::miu_wire::MiuTrafficSecrets::default());
+    let mut stream = tls
+        .record_handshake(Box::new(OneRecordGuard::new(raw)), Some(traffic.clone()))
+        .await?;
     if stream.get_ref().1.protocol_version() != Some(tokio_rustls::rustls::ProtocolVersion::TLSv1_3)
     {
         return Err(io::Error::new(
@@ -281,8 +250,7 @@ pub(crate) async fn connect_miu(tls: &Tls, raw: BoxStream) -> io::Result<MiuTlsP
     }
     let (boxed_guard, conn) = stream.into_inner();
     let secrets = conn.dangerous_extract_secrets().map_err(io::Error::other)?;
-    let tx = cipher_from_rustls(secrets.tx)?;
-    let rx = cipher_from_rustls(secrets.rx)?;
+    let (tx, rx) = traffic.client_ciphers(secrets)?;
     let bare = (boxed_guard as Box<dyn std::any::Any>)
         .downcast::<OneRecordGuard>()
         .map(|g| g.raw)

@@ -1220,7 +1220,7 @@ fn decompress(message: &[u8]) -> io::Result<Vec<u8>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::transport::Tls;
     use tokio::io::duplex;
@@ -1230,7 +1230,9 @@ mod tests {
     };
 
     /// 本机 rustls 服务端：自签 localhost 证书；`tweak` 改套件 / 组 / 客户端证书等
-    fn server(tweak: impl FnOnce(&mut rustls::crypto::CryptoProvider)) -> (String, Vec<u8>, rustls::ServerConfig) {
+    pub(crate) fn server(
+        tweak: impl FnOnce(&mut rustls::crypto::CryptoProvider),
+    ) -> (String, Vec<u8>, rustls::ServerConfig) {
         server_with(&rustls::version::TLS13, tweak)
     }
 

@@ -197,9 +197,17 @@ impl Tls {
         &self,
         raw: BoxStream,
     ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
+        self.record_handshake(raw, None).await
+    }
+
+    pub(crate) async fn record_handshake(
+        &self,
+        raw: BoxStream,
+        traffic: Option<Arc<dyn rustls::KeyLog>>,
+    ) -> io::Result<tokio_rustls::client::TlsStream<BoxStream>> {
         if let Some(reality) = &self.reality {
             return reality
-                .connect(raw, self.name.clone(), &self.config().alpn_protocols)
+                .connect(raw, self.name.clone(), &self.config().alpn_protocols, traffic)
                 .await;
         }
         if self.ech.is_some() {
@@ -207,7 +215,11 @@ impl Tls {
                 "ECH was not configured for this handshake",
             ));
         }
-        TlsConnector::from(self.config.clone())
+        let mut config = self.config.clone();
+        if let Some(traffic) = traffic {
+            Arc::make_mut(&mut config).key_log = traffic;
+        }
+        TlsConnector::from(config)
             .connect(self.name.clone(), raw)
             .await
     }
