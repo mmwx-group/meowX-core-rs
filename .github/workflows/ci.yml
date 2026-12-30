@@ -1,5 +1,8 @@
 name: ci
 
+permissions:
+  contents: read
+
 on:
   push:
   pull_request:
@@ -8,9 +11,6 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
-# 这里用 GitHub 托管机。写法迁就我们自己那台小打包机（开发时用它）：
-# - 编译都在容器里，工具链与 target 也放容器里，跑完随容器删掉；不往主机装东西，也不用 rust-cache（它会在主机上堆缓存）
-# - 任务用 needs 串成一个接一个，免得几个编译同时跑把内存占满；前一个失败，后面的照样跑
 env:
   DEBIAN_FRONTEND: noninteractive
   CARGO_BUILD_JOBS: '4'
@@ -23,6 +23,13 @@ jobs:
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
+      - name: 核对客户端源码和锁文件
+        run: |
+          if git ls-files | grep -E '^(apps/|moorlink/|crates/meow-wire/|src/(agent_|xhttp_agent)|\.github/workflows/agent-)|(^|/)(ANTI-PIRACY|PROTOCOL-DESIGN)\.md$' ||
+             grep -E '^name = "(mmw-core|mmw-agent|meow-probe|meow-wire|moorlink)"$' Cargo.lock fuzz/Cargo.lock; then
+            echo "::error::客户端仓库中出现服务端文件或依赖"
+            exit 1
+          fi
       - uses: EmbarkStudios/cargo-deny-action@v2
 
   test:
@@ -78,7 +85,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-linux-android
+          targets: aarch64-linux-android,armv7-linux-androideabi
       # 和界面仓库的打包用同一版 NDK（28.2.13676358，即 r28c）。不能用更新的：NDK 30 的头文件拒绝不带 API 级别的目标三元组，
       # boring-sys 用 bindgen 生成绑定时按 aarch64-linux-android 解析头文件，直接报错
       - name: Setup NDK
@@ -89,7 +96,7 @@ jobs:
           echo "ANDROID_NDK_PINNED=/opt/android-ndk-r28c" >> "$GITHUB_ENV"
       - name: Android 目标编译检查
         run: |
-          nd=$(ls -d "$ANDROID_NDK_PINNED"/toolchains/llvm/prebuilt/* | head -1)
+          nd=$(find "$ANDROID_NDK_PINNED/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d -print -quit)
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$nd/bin/aarch64-linux-android28-clang"
           export CC_aarch64_linux_android="$nd/bin/clang" CXX_aarch64_linux_android="$nd/bin/clang++"
           export AR_aarch64_linux_android="$nd/bin/llvm-ar"
@@ -97,6 +104,14 @@ jobs:
           export CXXFLAGS_aarch64_linux_android="--target=aarch64-linux-android28"
           export ANDROID_NDK_HOME="$ANDROID_NDK_PINNED"
           cargo check --locked --target aarch64-linux-android
+          # Android TV 仍支持 32 位设备和 API 23。
+          export CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER="$nd/bin/armv7a-linux-androideabi23-clang"
+          export CC_armv7_linux_androideabi="$nd/bin/clang" CXX_armv7_linux_androideabi="$nd/bin/clang++"
+          export AR_armv7_linux_androideabi="$nd/bin/llvm-ar"
+          export CFLAGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi23"
+          export CXXFLAGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi23"
+          export ANDROID_PLATFORM=android-23
+          cargo check --locked --target armv7-linux-androideabi
       - *give-back
 
   fuzz-smoke:
@@ -110,11 +125,13 @@ jobs:
       - *install-deps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@nightly
+        with:
+          toolchain: nightly-2026-12-27
       - run: cargo install cargo-fuzz --locked
       - name: 每个目标跑 60 秒
         working-directory: fuzz
         run: |
           for target in rule_line share_links config; do
-            cargo +nightly fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
+            cargo fuzz run "$target" -- -max_total_time=60 -rss_limit_mb=2048
           done
       - *give-back

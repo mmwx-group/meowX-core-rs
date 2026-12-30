@@ -1,6 +1,6 @@
 # NOTICE
 
-meowX-rust-core（MeowX 的跨平台 Rust 代理内核）以 GNU General Public License v3.0 发布，完整许可证见 `LICENSE`。界面在另一个仓库 meowX-android，以子模块方式引用本仓库。
+meowX-core-rs（MeowX 的跨平台 Rust 代理内核）以 GNU General Public License v3.0 发布，完整许可证见 `LICENSE`。meowX-android 和 meowX-tv 通过子模块引用本仓库。
 
 Rust 内核使用 hickory-proto 0.26.3 处理 DNS 报文（Copyright © 2015 The Hickory DNS Developers，© 2017 Google LLC），使用 chrono 0.4.45 记录本地日期（Copyright © 2014–2026 Kang Seonghoon and contributors）。两者均以 MIT 或 Apache-2.0 发布。这两个库和其余随二进制分发的 Rust 依赖，清单与许可证正文见 `THIRD_PARTY_LICENSES.txt`。
 

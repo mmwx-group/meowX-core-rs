@@ -1,10 +1,11 @@
-# meowX-rust-core
+# meowX-core-rs
 
-> MeowX 的 Rust 代理内核，[安卓电视版](https://github.com/mmwx-group/meowX-tv) 用的就是它（分支 `feat/android-tv`）。
-> 代码在内部仓库开发，带提交历史导出到这里。问题和建议请提 Issue；PR 我们会看，合并在内部仓库进行。
+MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux 共用 `main`，各客户端通过 `core/` 子模块固定构建所用的提交。
 
-MeowX 的跨平台 Rust 代理内核（Android / Windows / Linux）。界面在 meowX-android，以子模块方式把本仓库放在它的 `core/` 目录下：Android 打包先跑本仓库的 `build.sh` 出 aar，桌面由界面仓库的 CMake 编译本仓库的动态库、TUN 组件（`meowx-tun`）与 Windows 辅助服务（`meowx-helper`）。以 GPL-3.0 发布，见文末「许可证」。
+- [meowX-android](https://github.com/mmwx-group/meowX-android) 提供 Android 手机、Windows 和 Linux 的 Flutter 界面。Android 使用 `build.sh` 生成的 AAR，桌面端通过 CMake 编译动态库、TUN 组件（`meowx-tun`）和 Windows 辅助服务（`meowx-helper`）。
+- [meowX-tv](https://github.com/mmwx-group/meowX-tv) 提供 Android TV 的 Kotlin 界面，使用同一份内核构建支持 Android 6 的双架构 AAR。
 
+新改动请提交到本仓库。旧版本引用的 [meowX-rust-core](https://github.com/mmwx-group/meowX-rust-core) 仍可用于检出对应源码。许可证为 GPL-3.0，详见文末。
 
 Android 通过系统 TCP 栈处理 IPv4 和 IPv6 的 TCP（把包改写到本机监听端口，两族共用一张 NAT 表实现），IPv6 的 UDP、ICMP 及带扩展首部的包走用户态 IP 栈；TUN 没有 IPv6 地址时 IPv6 TCP 也退回用户态栈。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
 
