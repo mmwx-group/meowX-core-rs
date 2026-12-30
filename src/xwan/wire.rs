@@ -1,6 +1,6 @@
 //! 线上格式。数字都是大端，varint 是 QUIC 的变长整数。
 use crate::config::invalid;
-use bytes::{Buf, Bytes};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use std::{io, time::Duration};
 
 /// 一个符号的长度：装得进 1200 字节的 QUIC 包，那是一条线路至少要能过的大小
@@ -163,10 +163,16 @@ pub struct Report {
 }
 
 impl Report {
-    pub fn encode(&self, padding: usize) -> Vec<u8> {
-        let mut out = Vec::with_capacity(REPORT + 10 * self.holes.len() + padding);
-        out.extend([REPORT_KIND, self.holes.len() as u8]);
-        out.extend((self.quiet.as_millis().min(65535) as u16).to_be_bytes());
+    pub fn encode(&self, padding: usize, out: &mut BytesMut) -> Bytes {
+        let len = (REPORT + 10 * self.holes.len() + padding).min(MAX_DATAGRAM);
+        // 同一个报告可能还在 QUIC 队列里，只能使用未交出去的尾部或独占的存储。
+        debug_assert!(out.is_empty());
+        if !out.try_reclaim(len) {
+            *out = BytesMut::with_capacity(len.max(256));
+        }
+        out.put_u8(REPORT_KIND);
+        out.put_u8(self.holes.len() as u8);
+        out.put_u16(self.quiet.as_millis().min(65535) as u16);
         for v in [
             self.base as u32,
             self.high as u32,
@@ -174,16 +180,17 @@ impl Report {
             self.arrival,
             self.total,
         ] {
-            out.extend(v.to_be_bytes());
+            out.put_u32(v);
         }
-        out.extend(((self.loss + 1) as u16).to_be_bytes());
-        out.extend([self.run.min(64) as u8, self.reorder.min(255) as u8]);
+        out.put_u16((self.loss + 1) as u16);
+        out.put_u8(self.run.min(64) as u8);
+        out.put_u8(self.reorder.min(255) as u8);
         for (block, mask) in &self.holes {
-            out.extend(((block - self.base / BLOCK) as u16).to_be_bytes());
-            out.extend(mask.to_be_bytes());
+            out.put_u16((block - self.base / BLOCK) as u16);
+            out.put_u64(*mask);
         }
-        out.resize((out.len() + padding).min(MAX_DATAGRAM), 0);
-        out
+        out.resize(len, 0);
+        out.split().freeze()
     }
 }
 
