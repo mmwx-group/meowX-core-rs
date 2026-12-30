@@ -143,7 +143,12 @@ pub fn home(path: &Path) -> io::Result<()> {
         return Ok(());
     }
     let d = match std::fs::read(path.join("meowx-panel-state.json")) {
-        Ok(b) => serde_json::from_slice(&b)?,
+        // 这份缓存可由应用重新同步。损坏时不回退到旧登录，也不在启动时改写原文件。
+        // 下一次 configure 正常提交后再原子替换，日志不包含原文或解析错误里的凭据。
+        Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|_| {
+            crate::observe::log("warning", "主控同步缓存损坏，等待应用重新同步");
+            Disk::default()
+        }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let read = |file: &str| {
                 std::fs::read(path.join(file))

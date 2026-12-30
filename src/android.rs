@@ -335,9 +335,8 @@ async fn run(
         }
         // TCP proxies, DNS requests and ordinary UDP sockets bound to the old
         // transport have their original reset semantics. Mesh peers outlive them.
-        crate::dns::network_changed(&config.borrow().clone());
-        crate::xhttp::invalidate();
-        crate::carrier::invalidate_grpc();
+        let cfg = config.borrow().clone();
+        crate::dns::network_changed(&cfg);
         let listener = TcpListener::bind((local, 0)).await?;
         let nat = Nat::new(local, listener.local_addr()?.port());
         bindings = (listener, nat);
@@ -811,6 +810,9 @@ pub extern "system" fn Java_com_meowx_rustcore_RustTunnel_stop(
             let _ = s.stop.send(());
             let _ = s.worker.join();
             CURRENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+            // 换网重建和休眠只关 TUN，不一定经过 stopListener。隧道也可能持有独立配置。
+            let cfg = s.config.borrow().clone();
+            crate::dns::network_changed(&cfg);
             crate::control::stopped();
         }));
     }

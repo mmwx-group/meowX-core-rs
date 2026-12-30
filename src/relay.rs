@@ -298,9 +298,13 @@ pub async fn relay6(
         } else {
             let real = match real {
                 Some(v) => v,
-                None => crate::dns::direct6(cfg, &original, net).await?,
+                None => {
+                    let epoch = crate::dns::network_epoch();
+                    let addr = crate::dns::direct6(cfg, &original, net).await?;
+                    crate::fake_ip::remember6(*d.ip(), &original, addr, epoch);
+                    addr
+                }
             };
-            crate::fake_ip::remember6(*d.ip(), &original, real);
             let endpoint = std::net::SocketAddrV6::new(real, d.port(), 0, 0);
             (
                 first
@@ -417,6 +421,7 @@ pub(crate) async fn fake_ip_target(
         flow.dst = unresolved;
         return Ok(t);
     }
+    let epoch = crate::dns::network_epoch();
     match timeout(
         Duration::from_secs(8),
         crate::dns::resolve_rule(config, host, network),
@@ -424,7 +429,7 @@ pub(crate) async fn fake_ip_target(
     .await
     {
         Ok(Ok(ips)) if !ips.is_empty() => {
-            crate::fake_ip::set_real(fake, ips[0]);
+            crate::fake_ip::set_real(fake, host, ips[0], epoch);
             flow.dst.set_ip(ips[0]);
             if config.tcp_concurrent && ips.len() > 1 {
                 candidates.extend(ips.into_iter().map(|ip| SocketAddr::from((ip, flow.dst.port()))));

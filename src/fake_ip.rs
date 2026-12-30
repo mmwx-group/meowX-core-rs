@@ -292,8 +292,11 @@ pub fn resolve(ip: Ipv4Addr) -> io::Result<Option<(String, Option<Ipv4Addr>)>> {
 }
 
 /// 记下按需解析到的真实地址（同一个假地址之后的连接直接用）
-pub fn set_real(fake: Ipv4Addr, real: Ipv4Addr) {
-    if let Some(r) = CACHE.lock().unwrap().entries.get_mut(&fake) {
+pub fn set_real(fake: Ipv4Addr, host: &str, real: Ipv4Addr, network: u64) {
+    let mut c = CACHE.lock().unwrap();
+    // 解析过程中可能已切网或覆盖了这个槽。不能把迟到的结果写入刚清空的新缓存。
+    if network != crate::dns::network_epoch() { return; }
+    if let Some(r) = c.entries.get_mut(&fake).filter(|r| r.host == host) {
         r.real = Some(real);
     }
 }
@@ -403,8 +406,9 @@ pub fn resolve6(
         .ok_or(invalid("unknown IPv6 fake IP"))?;
     Ok(Some((record.host.clone(), record.real6)))
 }
-pub fn remember6(fake: std::net::Ipv6Addr, host: &str, real: std::net::Ipv6Addr) {
+pub fn remember6(fake: std::net::Ipv6Addr, host: &str, real: std::net::Ipv6Addr, network: u64) {
     let mut c = CACHE.lock().unwrap();
+    if network != crate::dns::network_epoch() { return; }
     if let Ok(Some(slot)) = slot6(&c, fake) {
         if let Some(r) = c.entries.get_mut(&slot).filter(|r| r.host == host) {
             r.real6 = Some(real);
@@ -443,7 +447,7 @@ mod tests {
         assert_eq!(allocate("printer.lan"), None);
         assert!(!wants("printer.lan"));
         // 按需解析到真实地址后记下
-        set_real(ip, Ipv4Addr::new(192, 0, 2, 1));
+        set_real(ip, "www.example.com", Ipv4Addr::new(192, 0, 2, 1), crate::dns::network_epoch());
         assert_eq!(
             resolve(ip).unwrap(),
             Some((
@@ -487,7 +491,7 @@ mod tests {
         configure_sets(&dns, &Default::default(), Some(dir.path()), Some(true)).unwrap();
         let first = allocate("first.test").unwrap();
         let v6 = allocate6("first.test").unwrap();
-        set_real(first, "192.0.2.1".parse().unwrap());
+        set_real(first, "first.test", "192.0.2.1".parse().unwrap(), crate::dns::network_epoch());
         let second = allocate("second.test").unwrap();
         configure(&Value::Null).unwrap();
         configure_sets(&dns, &Default::default(), Some(dir.path()), Some(true)).unwrap();

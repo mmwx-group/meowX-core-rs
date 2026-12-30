@@ -196,6 +196,8 @@ mod tests {
             }
         }
         dispatch("shutdown", &V::Null).unwrap();
+        crate::event_log::detach_test_home(home.path());
+        crate::observe::ledger::detach_test_home(home.path());
     }
 
     #[test]
@@ -214,5 +216,7 @@ mod tests {
         }
         // 没有配置时不开始，界面当场就知道
         assert!(dispatch("meowDelayBatch", &json!({"batch":"none","nodes":[]})).is_err());
+        crate::event_log::detach_test_home(home.path());
+        crate::observe::ledger::detach_test_home(home.path());
     }
 }
