@@ -289,7 +289,7 @@ impl Test {
                 let owner=ctx.owner(); let value=if *path {&owner.path} else {&owner.name};
                 !value.is_empty() && pattern.is_match(value)
             }).unwrap_or(false),
-            Self::Uid(ranges)=>crate::flow_context::INBOUND.try_with(|ctx|ctx.owner().uid.is_some_and(|id|ranges.iter().any(|(lo,hi)|*lo<=id&&id<=*hi))).unwrap_or(false),
+            Self::Uid(ranges)=>crate::flow_context::INBOUND.try_with(|ctx|ctx.uid().is_some_and(|id|ranges.iter().any(|(lo,hi)|*lo<=id&&id<=*hi))).unwrap_or(false),
             Self::Dscp(value)=>crate::flow_context::INBOUND.try_with(|ctx|crate::flow_context::dscp(ctx.key)==Some(*value)).unwrap_or(false),
             Self::InPort(port)=>crate::flow_context::INBOUND.try_with(|ctx|ctx.port==*port && *port!=0).unwrap_or(false),
             Self::Inbound(field,value)=>crate::flow_context::INBOUND.try_with(|ctx|match field.as_str() {

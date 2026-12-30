@@ -372,7 +372,7 @@ impl Traffic {
         }
         let (stop, rx) = oneshot::channel();
         let owner = crate::flow_context::INBOUND
-            .try_with(|ctx| ctx.owner().clone())
+            .try_with(|ctx| ctx.history_owner(config))
             .unwrap_or_default();
         let entry = Arc::new(Connection {
             note: Mutex::new(None),

@@ -725,6 +725,9 @@ struct Document {
     unified_delay: bool,
     #[serde(default, rename = "tcp-concurrent")]
     tcp_concurrent: bool,
+    #[cfg(windows)]
+    #[serde(default, rename = "find-process-mode")]
+    find_process_mode: Value,
     #[serde(rename = "global-client-fingerprint")]
     _global_client_fingerprint: Option<String>,
     mode: Option<String>,
@@ -979,6 +982,8 @@ pub struct Config {
     pub unified_delay: bool,
     /// tcp-concurrent：域名解析出多个地址时同时连接，用最先连上的
     pub tcp_concurrent: bool,
+    #[cfg(windows)]
+    pub(crate) record_process: bool,
     pub groups: crate::group_health::Groups,
     pub global_member: Option<String>,
     pub hosts: crate::dns::Hosts,
@@ -1174,6 +1179,11 @@ impl Config {
             dns_ipv6:doc.ipv6.unwrap_or(true) && doc.dns["ipv6"].as_bool().unwrap_or(true),
             unified_delay: doc.unified_delay,
             tcp_concurrent: doc.tcp_concurrent,
+            // Keep the legacy behavior for callers that omit the desktop setting.
+            #[cfg(windows)]
+            record_process: !doc.find_process_mode.as_str().is_some_and(|mode| {
+                mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("strict")
+            }),
             rule_mode: doc
                 .mode
                 .as_deref()

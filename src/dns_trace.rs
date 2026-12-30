@@ -36,7 +36,7 @@ pub(crate) fn start(origin: &str) -> String {
 }
 pub(crate) fn record(id: &str, host: &str, ips: impl Iterator<Item = (IpAddr, u32)>) {
     let _ = INBOUND.try_with(|ctx| {
-        let Some(uid) = ctx.owner().uid else { return };
+        let Some(uid) = ctx.uid() else { return };
         let mut recent = RECENT.lock().unwrap();
         for (ip, ttl) in ips.take(32) {
             recent.insert(
@@ -52,7 +52,7 @@ pub(crate) fn record(id: &str, host: &str, ips: impl Iterator<Item = (IpAddr, u3
 pub(crate) fn connection(host: &str) -> Trace {
     INBOUND
         .try_with(|ctx| {
-            if let Some(uid) = ctx.owner().uid.filter(|_| !host.is_empty()) {
+            if let Some(uid) = ctx.uid().filter(|_| !host.is_empty()) {
                 let key = (
                     ctx.key.src.ip(),
                     uid,

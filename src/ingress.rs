@@ -359,7 +359,13 @@ async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> i
     tokio::select! {
         biased;
         _ = cfg.retired.cancelled() => Ok(()),
-        result = facts.scope(serve_request(client, src, req, cfg.clone(), &SystemNet)) => result,
+        result = async {
+            #[cfg(windows)]
+            if cfg.record_process && (!req.socks || req.connect) {
+                facts.prepare_tcp_owner().await;
+            }
+            facts.scope(serve_request(client, src, req, cfg.clone(), &SystemNet)).await
+        } => result,
     }
 }
 

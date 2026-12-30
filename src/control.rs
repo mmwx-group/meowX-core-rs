@@ -110,6 +110,8 @@ const COMPILED_KEYS: &[&str] = &[
     "mode", "proxies", "proxy-groups", "rules", "priority-rules", "sub-rules", "rule-providers",
     "proxy-providers", "dns", "hosts", "ipv6", "unified-delay", "tcp-concurrent", "global-ua",
     "sniffer", "global-client-fingerprint",
+    #[cfg(windows)]
+    "find-process-mode",
 ];
 /// Android 上隧道（rust-tun.yaml）和控制面（config.yaml）以前各编译、各持有一份 Config：节点的 TLS 上下文、
 /// 规则表、代理组都是两份，切节点时还要编译两次。两份配置由 App 从同一份数据写出，内容通常一致——
@@ -234,6 +236,8 @@ fn compiled(raw: &V, selections: &V, catalog: &Catalog) -> io::Result<(Config, V
         "ipv6",
         "unified-delay",
         "tcp-concurrent",
+        #[cfg(windows)]
+        "find-process-mode",
         "priority-rules",
         "sub-rules",
         "tls",

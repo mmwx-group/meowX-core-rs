@@ -22,6 +22,16 @@ pub struct Owner {
     pub name: String,
     pub path: String,
 }
+#[cfg(windows)]
+impl From<std::path::PathBuf> for Owner {
+    fn from(path: std::path::PathBuf) -> Self {
+        Self {
+            uid: None,
+            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            path: path.to_string_lossy().into_owned(),
+        }
+    }
+}
 pub struct Facts {
     pub key: Key,
     pub inbound: &'static str,
@@ -47,6 +57,30 @@ impl Facts {
     }
     pub fn owner(&self) -> &Owner {
         self.owner.get_or_init(|| owner(self.key))
+    }
+    #[cfg(windows)]
+    pub(crate) async fn prepare_tcp_owner(&self) {
+        let owner = windows::tcp_executable(self.key.src, self.key.dst).await;
+        if let Ok(path) = owner {
+            let _ = self.owner.set(path.into());
+        }
+    }
+    pub(crate) fn history_owner(&self, _config: &crate::config::Config) -> Owner {
+        // Windows enumerates the system socket table on a cache miss. Process
+        // rules can still request an owner, but history alone need not do so.
+        #[cfg(windows)]
+        if !_config.record_process {
+            return self.owner.get().cloned().unwrap_or_default();
+        }
+        self.owner().clone()
+    }
+    pub(crate) fn uid(&self) -> Option<u32> {
+        // The Windows owner lookup only returns an executable, never a UID.
+        if cfg!(windows) {
+            None
+        } else {
+            self.owner().uid
+        }
     }
     pub fn name(&self) -> &'static str {
         if self.inbound == "Tun" {
@@ -89,11 +123,7 @@ fn owner(key: Key) -> Owner {
     let found = linux::lookup(key);
     #[cfg(windows)]
     let found = windows::executable(key.src, (!key.udp).then_some(key.dst))
-        .map(|path| Owner {
-            uid: None,
-            name: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            path: path.to_string_lossy().into_owned(),
-        })
+        .map(Owner::from)
         .unwrap_or_default();
     #[cfg(not(any(target_os = "android", target_os = "linux", windows)))]
     let found = Owner::default();
@@ -140,6 +170,34 @@ pub fn observe_packet(p: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn windows_history_only_looks_up_processes_when_requested() {
+        use crate::{config::Target, observe::Traffic};
+        use serde_json::json;
+        let _guard = crate::CONNECTION_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let src = "127.0.0.1:40123".parse().unwrap();
+        let dst = "127.0.0.1:7897".parse().unwrap();
+        for (mode, lookup) in [("off", false), ("strict", false), ("always", true)] {
+            let raw = json!({"rules": ["MATCH,DIRECT"], "find-process-mode": mode});
+            let cfg = crate::control::compile(&raw, &json!({})).unwrap();
+            INBOUND.sync_scope(Facts::new(src, dst, false, "HTTP"), || {
+                crate::dns_trace::record("test", "cdn.test", std::iter::empty());
+                let (_flow, _stop) = Traffic::addresses(
+                    src, dst, &cfg, Target::Direct, "HTTP", "cdn.test", "tcp",
+                );
+                INBOUND.with(|facts| assert_eq!(facts.owner.get().is_some(), lookup, "{mode}"));
+            });
+            let facts = Facts::new(src, dst, false, "HTTP");
+            // Reuse a lookup already required by a PROCESS-NAME rule.
+            facts.owner.get_or_init(|| Owner {
+                name: "test.exe".into(),
+                ..Owner::default()
+            });
+            assert_eq!(facts.history_owner(&cfg).name, "test.exe");
+        }
+    }
+
     #[test]
     fn dscp_and_authenticated_inbound_match_only_the_original_tuple() {
         let src: SocketAddr = "192.0.2.9:2333".parse().unwrap();

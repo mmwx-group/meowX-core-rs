@@ -6,6 +6,8 @@ use std::{
     os::windows::ffi::OsStringExt,
     path::PathBuf,
     ptr,
+    sync::{Arc, LazyLock},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::{CloseHandle, ERROR_INSUFFICIENT_BUFFER},
@@ -89,9 +91,47 @@ pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Resul
     let v = src.is_ipv6();
     let udp = peer.is_none();
     let data = table(udp, u32::from(if v { AF_INET6 } else { AF_INET }));
-    let pid = match (v, udp) {
+    executable_from_table(src, peer, &data)
+}
+
+// Only callers already waiting when an enumeration starts can use its result.
+// Keep the lock asynchronous so short HTTP downloads don't stall both I/O workers.
+#[derive(Default)]
+struct TcpTable(tokio::sync::Mutex<Option<(Instant, Arc<Vec<u8>>)>>);
+
+impl TcpTable {
+    async fn snapshot(&self, requested: Instant, v6: bool) -> io::Result<Arc<Vec<u8>>> {
+        let mut latest = self.0.lock().await;
+        if let Some((started, data)) = &*latest {
+            if *started > requested {
+                return Ok(Arc::clone(data));
+            }
+        }
+        let (started, data) = tokio::task::spawn_blocking(move || {
+            let family = u32::from(if v6 { AF_INET6 } else { AF_INET });
+            (Instant::now(), Arc::new(table(false, family)))
+        })
+        .await?;
+        *latest = Some((started, Arc::clone(&data)));
+        Ok(data)
+    }
+}
+
+pub(super) async fn tcp_executable(src: SocketAddr, dst: SocketAddr) -> io::Result<PathBuf> {
+    static TABLES: LazyLock<[TcpTable; 2]> = LazyLock::new(Default::default);
+    let v6 = src.is_ipv6();
+    let data = TABLES[usize::from(v6)].snapshot(Instant::now(), v6).await?;
+    executable_from_table(src, Some(dst), &data)
+}
+
+fn executable_from_table(
+    src: SocketAddr,
+    peer: Option<SocketAddr>,
+    data: &[u8],
+) -> io::Result<PathBuf> {
+    let pid = match (src.is_ipv6(), peer.is_none()) {
         (false, false) => rows(
-            &data,
+            data,
             |r: MIB_TCPROW_OWNER_PID| {
                 (
                     endpoint(v4(r.dwLocalAddr), r.dwLocalPort),
@@ -103,7 +143,7 @@ pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Resul
             peer,
         ),
         (true, false) => rows(
-            &data,
+            data,
             |r: MIB_TCP6ROW_OWNER_PID| {
                 (
                     endpoint(v6(r.ucLocalAddr), r.dwLocalPort),
@@ -115,7 +155,7 @@ pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Resul
             peer,
         ),
         (false, true) => rows(
-            &data,
+            data,
             |r: MIB_UDPROW_OWNER_PID| {
                 (
                     endpoint(v4(r.dwLocalAddr), r.dwLocalPort),
@@ -127,7 +167,7 @@ pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Resul
             peer,
         ),
         (true, true) => rows(
-            &data,
+            data,
             |r: MIB_UDP6ROW_OWNER_PID| {
                 (
                     endpoint(v6(r.ucLocalAddr), r.dwLocalPort),
@@ -159,12 +199,25 @@ pub(super) fn executable(src: SocketAddr, peer: Option<SocketAddr>) -> io::Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn identifies_current_executable_from_a_live_socket() {
+    #[tokio::test]
+    async fn tcp_snapshot_only_serves_lookups_queued_before_a_scan() {
+        let table = TcpTable::default();
+        let queued = Instant::now() - std::time::Duration::from_secs(1);
+        let first = table.snapshot(queued, false).await.unwrap();
+        let shared = table.snapshot(queued, false).await.unwrap();
+        assert!(Arc::ptr_eq(&first, &shared));
+        let next = table.snapshot(Instant::now(), false).await.unwrap();
+        assert!(!Arc::ptr_eq(&first, &next));
+    }
+
+    #[tokio::test]
+    async fn identifies_current_executable_from_a_live_socket() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dst = listener.local_addr().unwrap();
         let stream = std::net::TcpStream::connect(dst).unwrap();
         let found = executable(stream.local_addr().unwrap(), Some(dst)).unwrap();
         assert_eq!(found, std::env::current_exe().unwrap());
+        let owner = tcp_executable(stream.local_addr().unwrap(), dst).await.unwrap();
+        assert_eq!(owner, found);
     }
 }
