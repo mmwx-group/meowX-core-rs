@@ -1,6 +1,6 @@
 //! 解出来的符号拼回各条流，App 读走多少就让服务端再发多少。
 use super::wire::{self, malformed, Record};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     io,
@@ -37,6 +37,8 @@ struct State {
 struct Stream {
     /// 按顺序的、还没读的
     ready: VecDeque<Bytes>,
+    /// 已经要复制的顺序记录共享这一块，分段与唤醒时机保持不变。
+    copies: BytesMut,
     /// 前面还缺的，按流内偏移
     ahead: HashMap<u64, Bytes>,
     /// `ready` 到这个偏移为止
@@ -72,8 +74,23 @@ impl Stream {
         if last {
             self.end = Some(end);
         }
-        if data.len() < wire::SYMBOL / 4 || self.next - self.read > STALLED {
-            data = Bytes::copy_from_slice(&data);
+        let stalled = self.next - self.read > STALLED;
+        if !data.is_empty() && (data.len() < wire::SYMBOL / 4 || stalled) {
+            // 单条小消息不预留空间，乱序数据也不和队首共享，避免缺口一直卡着整块。
+            data = if offset != self.next || self.ready.is_empty() {
+                Bytes::copy_from_slice(&data)
+            } else {
+                if self.copies.capacity() < data.len() {
+                    let size = if stalled {
+                        (16 * data.len()).clamp(wire::SYMBOL, 16 * wire::SYMBOL)
+                    } else {
+                        wire::SYMBOL
+                    };
+                    self.copies = BytesMut::with_capacity(size);
+                }
+                self.copies.extend_from_slice(&data);
+                self.copies.split().freeze()
+            };
         }
         if offset != self.next {
             self.ahead.insert(offset, data);
@@ -258,6 +275,9 @@ impl Incoming {
             len += data.len() as u64;
             *chunk = data;
         }
+        if s.ready.is_empty() {
+            s.copies = BytesMut::new();
+        }
         s.read += len;
         let limit = s.read + window;
         let grant = s.end.is_none() && limit - s.limit >= window / 4;
@@ -375,6 +395,52 @@ mod tests {
             wire::put_varint(&mut want, v);
         }
         assert_eq!(inbox.grants().await, want);
+    }
+
+    #[tokio::test]
+    async fn copied_records_keep_boundaries_and_release_the_unused_tail() {
+        let inbox = Inbox::new(8192, 8192);
+        let stream = inbox.open(0);
+        inbox
+            .symbol(symbol(&[
+                (0, 0, 0, b"a"),
+                (0, 0, 1, b"bc"),
+                (0, 0, 3, b"de"),
+            ]))
+            .unwrap();
+        let mut chunks: [Bytes; 4] = Default::default();
+        assert_eq!(stream.read(&mut chunks).await.unwrap(), 3);
+        assert_eq!(chunks[1].as_ptr().wrapping_add(2), chunks[2].as_ptr());
+        assert_eq!(inbox.state().streams[&0].copies.capacity(), 0);
+        inbox.symbol(symbol(&[(0, 1, 5, b"f")])).unwrap();
+        assert_eq!(all(&stream).await.unwrap(), b"f");
+        assert_eq!(&chunks[0][..], b"a");
+        assert_eq!(&chunks[1][..], b"bc");
+        assert_eq!(&chunks[2][..], b"de");
+    }
+
+    #[test]
+    fn backlog_copies_share_storage_without_holding_the_original_datagrams() {
+        let mut stream = Stream {
+            limit: 2 * STALLED,
+            ..Default::default()
+        };
+        let block = Bytes::from_static(&[3; 1024]);
+        while stream.next <= STALLED {
+            stream.take(stream.next, block.clone(), false).unwrap();
+        }
+        assert_eq!(stream.ready.back().unwrap().as_ptr(), block.as_ptr());
+        let first = stream.ready.len();
+        for _ in 0..40 {
+            stream.take(stream.next, block.clone(), false).unwrap();
+        }
+        let copies = &stream.ready;
+        assert_ne!(copies[first].as_ptr(), block.as_ptr());
+        assert_eq!(
+            copies[first].as_ptr().wrapping_add(block.len()),
+            copies[first + 1].as_ptr()
+        );
+        assert!(copies.iter().skip(first).all(|data| data == &block));
     }
 
     #[test]

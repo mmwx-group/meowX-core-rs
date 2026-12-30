@@ -4,11 +4,13 @@
 //! 符号，系数是 1，别的方程里没有这个符号；这样最老的符号留作自由变量，报告里马上能说出缺哪些。先算系数、后算数据，
 //! 没有新信息的方程几乎不花时间。
 use super::{gf, wire::*};
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::collections::VecDeque;
 
 /// 最多留多少个方程：300 Mbps × 600 ms 丢 40% 时剩下的，还有富余
 const MAX_ROWS: usize = 8192;
+/// 仅缓存本解码器补零或解码时分配的块。一次补齐很多缺口时也只留 18 KiB。
+const SPARE_SYMBOLS: usize = 16;
 
 /// 序号为 `serial` 的校验包里，离它的终点 `distance` 个符号的那个符号的系数
 pub fn coefficient(serial: u32, distance: u32, sparse: bool) -> u8 {
@@ -30,14 +32,17 @@ enum Symbol {
     Unknown,
     /// 缺，列号是这个
     Missing(i64),
-    Here(Bytes),
+    Here {
+        data: Bytes,
+        local: bool,
+    },
 }
 
 /// 一个方程：`coef[i]` 乘第 `lo + i` 列的符号，加起来是 `data`。第一个系数不是 0，最后一个是主元的，等于 1
 struct Row {
     lo: i64,
     coef: Vec<u8>,
-    data: Vec<u8>,
+    data: BytesMut,
 }
 
 struct Column {
@@ -69,6 +74,8 @@ pub struct Decoder {
     // 重复使用的缓冲区
     coef: Vec<u8>,
     terms: Vec<(Term, u8)>,
+    spare: Vec<BytesMut>,
+    spare_coef: Vec<u8>,
 }
 
 impl Decoder {
@@ -80,8 +87,17 @@ impl Decoder {
         }
         let kept = base - MAX_SPAN;
         if kept > self.kept {
-            self.symbols
-                .drain(..self.symbols.len().min((kept - self.kept) as usize));
+            let n = self.symbols.len().min((kept - self.kept) as usize);
+            for symbol in self.symbols.drain(..n) {
+                if let Symbol::Here { data, local: true } = symbol {
+                    // Inbox 和 App 可能还持有数据的切片。只有最后一个引用才能改写。
+                    if self.spare.len() < SPARE_SYMBOLS {
+                        if let Ok(buf) = data.try_into_mut() {
+                            self.spare.push(buf);
+                        }
+                    }
+                }
+            }
             self.kept = kept;
         }
     }
@@ -100,11 +116,34 @@ impl Decoder {
         &mut self.symbols[at]
     }
 
+    /// 补上线上省掉的 0。split 让 freeze 和独占时的 try_into_mut 复用同一份引用计数。
+    fn buffer(&mut self, prefix: &[u8]) -> BytesMut {
+        if let Some(mut data) = self.spare.pop() {
+            data[..prefix.len()].copy_from_slice(prefix);
+            data[prefix.len()..].fill(0);
+            data
+        } else {
+            let mut data = BytesMut::with_capacity(SYMBOL);
+            data.extend_from_slice(prefix);
+            data.resize(SYMBOL, 0);
+            data.split()
+        }
+    }
+
     /// 符号 `id` 到了，之前没有过
-    pub fn original(&mut self, id: i64, data: Bytes, fresh: &mut Fresh) {
-        let Symbol::Missing(column) =
-            std::mem::replace(self.symbol(id), Symbol::Here(data.clone()))
-        else {
+    pub fn original(&mut self, id: i64, mut data: Bytes, fresh: &mut Fresh) {
+        let local = data.len() < SYMBOL;
+        if local {
+            data = self.buffer(&data).freeze();
+        } else {
+            // 整包直接引用接收缓冲，不能把可能来自 GRO 的大块纳入缓存。
+            data.truncate(SYMBOL);
+        }
+        let here = Symbol::Here {
+            data: data.clone(),
+            local,
+        };
+        let Symbol::Missing(column) = std::mem::replace(self.symbol(id), here) else {
             return fresh.push((id, data));
         };
         fresh.push((id, data.clone()));
@@ -150,7 +189,7 @@ impl Decoder {
         for id in self.end.max(base)..end {
             let column = self.first + self.columns.len() as i64;
             let symbol = self.symbol(id);
-            if !matches!(symbol, Symbol::Here(_)) {
+            if !matches!(symbol, Symbol::Here { .. }) {
                 *symbol = Symbol::Missing(column);
                 self.columns.push_back(Column { id, row: None });
             }
@@ -181,7 +220,7 @@ impl Decoder {
                 continue;
             }
             match self.symbols.get((id - self.kept) as usize) {
-                Some(Symbol::Here(_)) => self.terms.push((Term::Symbol(id), c)),
+                Some(Symbol::Here { .. }) => self.terms.push((Term::Symbol(id), c)),
                 Some(Symbol::Missing(column)) => {
                     let at = (column - self.first) as usize;
                     coef[at] = c;
@@ -212,17 +251,20 @@ impl Decoder {
         let skip = coef.iter().position(|c| *c != 0)?; // 全是 0：没有新信息
         let coef = &coef[skip..=coef.iter().rposition(|c| *c != 0)?];
         let factor = gf::inverse(coef[coef.len() - 1]);
+        let mut owned = std::mem::take(&mut self.spare_coef);
+        owned.clear();
+        owned.resize(coef.len(), 0);
         let mut row = Row {
             lo: self.first + (lo + skip) as i64,
-            coef: vec![0; coef.len()],
-            data: vec![0; SYMBOL],
+            coef: owned,
+            data: self.buffer(&[]),
         };
         gf::add(&mut row.coef, coef, factor);
         gf::add(&mut row.data, data, factor);
         for (term, c) in &self.terms {
             let source: &[u8] = match term {
                 Term::Symbol(id) => match &self.symbols[(id - self.kept) as usize] {
-                    Symbol::Here(data) => data,
+                    Symbol::Here { data, .. } => data,
                     _ => unreachable!("上面看过"),
                 },
                 Term::Row(at) => &self.columns[*at].row.as_ref()?.data,
@@ -263,7 +305,7 @@ impl Decoder {
             self.settle(i, fresh);
         }
         if row.coef.len() == 1 {
-            return self.solved(at, row.data, fresh);
+            return self.solved(at, row, fresh);
         }
         self.columns[at].row = Some(Box::new(row));
         self.rows += 1;
@@ -287,14 +329,21 @@ impl Decoder {
             row.lo += zeros as i64;
         } else if let Some(row) = self.columns[at].row.take() {
             self.rows -= 1;
-            self.solved(at, row.data, fresh);
+            self.solved(at, *row, fresh);
         }
     }
 
-    fn solved(&mut self, at: usize, data: Vec<u8>, fresh: &mut Fresh) {
+    fn solved(&mut self, at: usize, row: Row, fresh: &mut Fresh) {
+        // 单个缺失符号可直接解出，下一包沿用这一行的小系数缓冲。
+        if row.coef.capacity() <= MAX_SPAN as usize {
+            self.spare_coef = row.coef;
+        }
         let id = self.columns[at].id;
-        let data = Bytes::from(data);
-        *self.symbol(id) = Symbol::Here(data.clone());
+        let data = row.data.freeze();
+        *self.symbol(id) = Symbol::Here {
+            data: data.clone(),
+            local: true,
+        };
         fresh.push((id, data));
     }
 
@@ -311,5 +360,72 @@ impl Decoder {
             }
         }
         need
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_exclusive_local_symbols_are_reused_and_padding_is_cleared() {
+        let mut decoder = Decoder::default();
+        let mut fresh = Fresh::new();
+        let full = Bytes::from_static(&[7; SYMBOL]);
+        let mut held = Bytes::new();
+        let mut reusable = std::ptr::null();
+        for id in 0..MAX_SPAN + 2 {
+            let data = if id < 2 {
+                full.slice(..SYMBOL - 1)
+            } else {
+                full.clone()
+            };
+            decoder.original(id, data, &mut fresh);
+            let (_, delivered) = fresh.pop().unwrap();
+            match id {
+                0 => held = delivered.slice(1..10),
+                1 => reusable = delivered.as_ptr(),
+                _ => assert_eq!(delivered.as_ptr(), full.as_ptr()),
+            }
+            decoder.advance(id + 1);
+            if id == MAX_SPAN {
+                // The reader still owns a slice of the first symbol.
+                assert!(decoder.spare.is_empty());
+            }
+        }
+        assert_eq!(decoder.spare.len(), 1);
+
+        // Recover a one-byte symbol from a check. Any stale tail would now
+        // corrupt both this delivery and subsequent equations.
+        let id = MAX_SPAN + 2;
+        decoder.check(
+            11,
+            (id + 1, 1, false),
+            id,
+            &[coefficient(11, 0, false)],
+            &mut fresh,
+        );
+        let (got, data) = fresh.pop().unwrap();
+        assert_eq!(got, id);
+        assert_eq!(data.as_ptr(), reusable);
+        assert_eq!(data[0], 1);
+        assert!(data[1..].iter().all(|b| *b == 0));
+        assert_eq!(&held[..], &[7; 9]);
+        decoder.advance(id + 1);
+        assert!(decoder.spare.is_empty()); // third symbol was an unmodified datagram
+    }
+
+    #[test]
+    fn catching_up_keeps_bounded_scratch_space() {
+        let mut decoder = Decoder::default();
+        let mut fresh = Fresh::new();
+        let end = MAX_SPAN + 2 * SPARE_SYMBOLS as i64;
+        for id in 0..end {
+            decoder.original(id, Bytes::from_static(b"x"), &mut fresh);
+            fresh.clear();
+        }
+        decoder.advance(end);
+        assert_eq!(decoder.spare.len(), SPARE_SYMBOLS);
+        assert!(decoder.spare.iter().all(|b| b.capacity() == SYMBOL));
     }
 }
