@@ -880,6 +880,7 @@ fn first_record_len(a: &[u8], b: &[u8]) -> usize {
 // ---- Pooled Miu v3 Lane ----
 
 struct Lane {
+    network: u64,
     reader: ClientReader,
     writer: ClientWriter,
     can_accept_raw: bool,
@@ -941,6 +942,7 @@ impl Lane {
             peer_raw: AtomicBool::new(false),
             peer_idle_secs: AtomicU64::new(0),
             raw_tainted: AtomicBool::new(false),
+            network: 0,
             stream_count: 0,
             max_streams,
             born: now,
@@ -969,6 +971,7 @@ impl Lane {
             peer_raw: AtomicBool::new(false),
             peer_idle_secs: AtomicU64::new(0),
             raw_tainted: AtomicBool::new(false),
+            network: 0,
             stream_count: 0,
             max_streams,
             born: now,
@@ -1005,6 +1008,7 @@ type IdleReservation = oneshot::Sender<Checkout>;
 
 #[derive(Default)]
 struct PoolInner {
+    network: u64,
     idle: Vec<IdleReservation>,
     fail_streak: u32,
     backoff_until: Option<Instant>,
@@ -1024,6 +1028,16 @@ impl Pool {
         }
     }
 
+    // Dropping the checkout senders wakes the idle readers. Old active and
+    // reserved lanes can finish but must not enter the next network's pool.
+    pub(crate) fn network_changed(&self) {
+        let mut guard = self.inner.lock().unwrap();
+        *guard = PoolInner {
+            network: guard.network.wrapping_add(1),
+            ..PoolInner::default()
+        };
+    }
+
     fn reserve_idle(&self) -> Option<IdleReservation> {
         let mut guard = self.inner.lock().unwrap();
         while let Some(idle) = guard.idle.pop() {
@@ -1039,7 +1053,9 @@ impl Pool {
             let (checkout, result) = oneshot::channel();
             if idle.send(checkout).is_ok() {
                 if let Ok(lane) = result.await {
-                    if Instant::now() < lane.expires_at() {
+                    if Instant::now() < lane.expires_at()
+                        && lane.network == self.inner.lock().unwrap().network
+                    {
                         return Some(lane);
                     }
                 }
@@ -1065,6 +1081,9 @@ impl Pool {
         let (request, checkout) = oneshot::channel::<Checkout>();
         {
             let mut guard = self.inner.lock().unwrap();
+            if lane.network != guard.network {
+                return;
+            }
             guard.idle.retain(|entry| !entry.is_closed());
             if guard.idle.len() >= MAX_IDLE_LANES {
                 return;
@@ -1091,8 +1110,11 @@ impl Pool {
             .and_then(|until| until.checked_duration_since(Instant::now()))
     }
 
-    fn record_dial_result(&self, ok: bool) {
+    fn record_dial_result(&self, network: u64, ok: bool) {
         let mut guard = self.inner.lock().unwrap();
+        if guard.network != network {
+            return;
+        }
         if ok {
             guard.fail_streak = 0;
             guard.backoff_until = None;
@@ -1118,26 +1140,28 @@ impl Pool {
         if let Some(wait) = self.check_backoff() {
             tokio::time::sleep(wait.min(Duration::from_secs(2))).await;
         }
+        let network = self.inner.lock().unwrap().network;
         let res = timeout(HANDSHAKE_TIMEOUT, wire).await;
         let stream = match res {
             Ok(Ok(s)) => {
-                self.record_dial_result(true);
+                self.record_dial_result(network, true);
                 s
             }
             Ok(Err(e)) => {
-                self.record_dial_result(false);
+                self.record_dial_result(network, false);
                 return Err(e);
             }
             Err(_) => {
-                self.record_dial_result(false);
+                self.record_dial_result(network, false);
                 return Err(io::Error::from(io::ErrorKind::TimedOut));
             }
         };
-        let lane = if let Some(parts) = switch.and_then(Switch::take_miu) {
+        let mut lane = if let Some(parts) = switch.and_then(Switch::take_miu) {
             Lane::from_tls(parts, psk)?
         } else {
             Lane::from_plain(stream, psk)?
         };
+        lane.network = network;
         Ok(Box::new(lane))
     }
 
@@ -1790,6 +1814,36 @@ mod miu_regressions {
             );
             assert!(pool.reserve_idle().is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn network_change_discards_idle_and_checked_out_lanes() {
+        let cfg = crate::config::Config::parse(
+            br#"{"proxies":[{"name":"m","type":"miu","server":"127.0.0.1","port":443,
+            "psk":"miu-v3-client-unit-test-psk"}],"rules":["MATCH,m"]}"#,
+        )
+        .unwrap();
+        let pool = &cfg.proxies[0].miu_pool;
+        let (a, _a_peer) = duplex(256);
+        let (b, _b_peer) = duplex(256);
+        let (c, _c_peer) = duplex(256);
+        pool.put_idle(established(Box::new(a)));
+        let active = pool.take_idle(pool.reserve_idle().unwrap()).await.unwrap();
+        pool.put_idle(established(Box::new(b)));
+        let reserved = pool.reserve_idle().unwrap();
+        pool.put_idle(established(Box::new(c)));
+
+        crate::dns::network_changed(&cfg);
+        assert!(pool.reserve_idle().is_none(), "idle lane survived handover");
+        assert!(
+            pool.take_idle(reserved).await.is_none(),
+            "reserved lane survived handover"
+        );
+        pool.put_idle(active);
+        assert!(
+            pool.reserve_idle().is_none(),
+            "old stream returned to the new network"
+        );
     }
 
     #[tokio::test]

@@ -541,6 +541,21 @@ fn node_config(port: u16, extra: Value) -> Arc<Config> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn network_change_redials_before_the_old_session_times_out() {
+    let (server, _) = server_with(Duration::from_secs(30), |_| (Duration::ZERO, 233));
+    let cfg = node_config(server.local_addr().unwrap().port(), json!({}));
+    let node = &cfg.proxies[0];
+    let first = node.xwan.session(&cfg, node, &Loopback).await.unwrap();
+    let before = first.link.quic.stable_id();
+    let same = node.xwan.session(&cfg, node, &Loopback).await.unwrap();
+    assert_eq!(same.link.quic.stable_id(), before);
+    crate::dns::network_changed(&cfg);
+    let next = node.xwan.session(&cfg, node, &Loopback).await.unwrap();
+    assert_ne!(next.link.quic.stable_id(), before);
+    assert!(first.link.quic.close_reason().is_none());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_second_attempt_overtakes_a_stuck_one() {
     let open = async |answer: fn(usize) -> (Duration, u16)| {
         let (server, sessions) = server_with(Duration::from_secs(30), answer);

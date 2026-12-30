@@ -266,6 +266,7 @@ pub fn network_changed(config: &Config) {
     config.groups.network_changed();
     crate::naive::network_changed(config);
     for node in &config.proxies {
+        node.miu_pool.network_changed();
         node.quic.network_changed();
         node.xwan.network_changed();
     }

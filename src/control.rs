@@ -881,6 +881,21 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             Err(e) => e.to_string(),
         }));
     }
+    #[cfg(windows)]
+    if m == "closeConnections" && arg["networkChange"] == true {
+        // Serialize refreshes without holding the lifecycle lock across PowerShell.
+        // Ignore a late result if the user stopped or replaced this TUN meanwhile.
+        static REFRESH: Mutex<()> = Mutex::new(());
+        let _serial = REFRESH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = state().desktop.as_ref().map(|tun| tun.generation);
+        if let Some(generation) = generation {
+            let update = crate::desktop::NetworkUpdate::read();
+            let s = state();
+            if s.desktop.as_ref().is_some_and(|tun| tun.generation == generation) {
+                update.apply();
+            }
+        }
+    }
     let mut s = state();
     let output = match m {
         "initClash" => {

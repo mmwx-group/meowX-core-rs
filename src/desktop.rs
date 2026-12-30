@@ -76,6 +76,69 @@ fn indexes() -> io::Result<Interfaces> {
 }
 #[cfg(windows)]
 pub fn strict_dns()->bool {EGRESS.lock().unwrap().is_some_and(|i|i.strict_dns)}
+#[cfg(windows)]
+fn read_physical_dns(v4: u32, v6: u32) -> io::Result<String> {
+    if v4 == 0 && v6 == 0 {
+        return Ok(String::new());
+    }
+    let script = format!("$ErrorActionPreference='Stop'; Get-DnsClientServerAddress | Where-Object {{ $_.InterfaceIndex -ne 0 -and $_.InterfaceIndex -in @({v4},{v6}) }} | ForEach-Object {{ $_.ServerAddresses }}");
+    let r = hidden(&mut Command::new("powershell.exe"))
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .output()?;
+    if !r.status.success() {
+        return Err(invalid("无法读取物理网卡 DNS"));
+    }
+    Ok(String::from_utf8_lossy(&r.stdout)
+        .split_whitespace()
+        .filter_map(|s| s.parse::<std::net::IpAddr>().ok())
+        .filter(|ip| !ip.is_unspecified() && *ip != std::net::IpAddr::V4(*Config::DNS_ADDRESS.ip()))
+        .map(|ip| ip.to_string())
+        .collect::<Vec<_>>()
+        .join(","))
+}
+
+#[cfg(windows)]
+pub(crate) struct NetworkUpdate {
+    v4: u32,
+    v6: u32,
+    dns: Option<String>,
+}
+
+#[cfg(windows)]
+impl NetworkUpdate {
+    pub(crate) fn read() -> Self {
+        let (v4, v6) = crate::desktop_windows_route::default_interfaces(NAME);
+        let dns = strict_dns().then(|| {
+            read_physical_dns(v4, v6).unwrap_or_else(|err| {
+                crate::observe::log("warning", &format!("无法刷新物理网卡 DNS：{err}"));
+                String::new()
+            })
+        });
+        Self { v4, v6, dns }
+    }
+
+    fn update(&self, active: &mut Interfaces, egress: &mut Interfaces) {
+        // Keep the TUN and strict mode even when both families lose their route.
+        for interface in [active, egress] {
+            interface.v4 = self.v4;
+            interface.v6 = self.v6;
+        }
+    }
+
+    pub(crate) fn apply(self) {
+        let mut active = ACTIVE.lock().unwrap();
+        let mut egress = EGRESS.lock().unwrap();
+        let (Some(active), Some(egress)) = (active.as_mut(), egress.as_mut()) else {
+            return;
+        };
+        self.update(active, egress);
+        if let Some(servers) = self.dns {
+            crate::dns::set_servers(&servers);
+        }
+        crate::observe::ledger::network(format!("网卡 {}", self.v4));
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn bind_interface(fd: Handle, if4: u32, if6: u32) -> io::Result<()> {
     let mut family = 0i32;
@@ -383,17 +446,13 @@ fn broker(plan: &Plan) -> io::Result<(Broker, Interfaces)> {
     if idx.v4 == 0 && idx.v6 == 0 {
         return Err(invalid("未找到可用于虚拟网卡出站的物理网卡"));
     }
-    #[cfg(windows)] let mut physical_dns = None;
     #[cfg(windows)]
-    if plan.strict_route{
-        let script=format!("$ErrorActionPreference='Stop'; Get-DnsClientServerAddress | Where-Object {{ $_.InterfaceIndex -in @({},{}) }} | ForEach-Object {{ $_.ServerAddresses }}",idx.v4,idx.v6);
-        let r=hidden(&mut Command::new("powershell.exe")).args(["-NoProfile","-NonInteractive","-Command",&script]).output()?;
-        if !r.status.success(){return Err(invalid("无法读取物理网卡 DNS"));}
-        let servers=String::from_utf8_lossy(&r.stdout).split_whitespace().filter_map(|s|s.parse::<std::net::IpAddr>().ok())
-            .filter(|ip|!ip.is_unspecified() && *ip!=std::net::IpAddr::V4(*crate::config::Config::DNS_ADDRESS.ip())).map(|ip|ip.to_string()).collect::<Vec<_>>().join(",");
-        physical_dns = Some(servers);
-        idx.strict_dns=true;
-    }
+    let physical_dns = if plan.strict_route {
+        idx.strict_dns = true;
+        Some(read_physical_dns(idx.v4, idx.v6)?)
+    } else {
+        None
+    };
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     listener.set_nonblocking(true)?;
     let port = listener.local_addr()?.port().to_string();
@@ -747,6 +806,19 @@ pub fn identity_blob(data: &[u8], seal: bool) -> io::Result<Vec<u8>> {
 #[cfg(test)]
 mod broker_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn network_change_preserves_tun_and_strict_binding_during_outage() {
+        let mut active = Interfaces { v4: 3, v6: 4, tun: 7, strict_dns: true };
+        let mut egress = Interfaces { tun: 0, ..active };
+        for (v4, v6) in [(0, 0), (12, 0), (12, 13)] {
+            NetworkUpdate { v4, v6, dns: None }.update(&mut active, &mut egress);
+            assert_eq!((active.v4, active.v6, active.tun), (v4, v6, 7));
+            assert_eq!((egress.v4, egress.v6, egress.tun), (v4, v6, 0));
+            assert!(active.strict_dns && egress.strict_dns);
+        }
+    }
 
     #[test]
     fn broker_drop_closes_ipc_and_waits_for_route_cleanup() {
