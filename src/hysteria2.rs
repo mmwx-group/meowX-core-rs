@@ -212,14 +212,15 @@ impl Link {
         let ip = crate::relay::node_ip(cfg, &node.server, if node.port == 0 { first } else { node.port }, net).await?;
         let logical = std::net::SocketAddr::new(ip, first);
         let io = io_worker::IoWorker::acquire()?;
-        let mut ep = Endpoint::new_with_abstract_socket(
-            Default::default(),
-            None,
-            node.hy_options
-                .socket(net, cfg, parent, logical, first, rate.clone(), &*io, false)
-                .await?,
-            io.clone(),
-        )?;
+        let socket = node.hy_options
+            .socket(net, cfg, parent, logical, first, rate.clone(), &*io, false)
+            .await?;
+        let socket = if matches!(node.kind, crate::config::Kind::Xwan) {
+            crate::xwan::batch::wrap(socket)
+        } else {
+            socket
+        };
+        let mut ep = Endpoint::new_with_abstract_socket(Default::default(), None, socket, io.clone())?;
         let mut config = tls.config().clone();
         config.alpn_protocols = vec![b"h3".to_vec()];
         let mut client = quinn::ClientConfig::new(Arc::new(

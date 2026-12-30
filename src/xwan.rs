@@ -4,7 +4,9 @@
 //! QUIC、认证请求、端口跳跃、Brutal 都用 hysteria2 的，混淆比它多几种。每个节点一条连接，TCP 与 UDP 共用。
 //!
 //! 收包的线程只收包、记下到达时间，解码在另一个任务里：解码再忙也不丢包，排队的时间也不会被当成线路的延迟。
+pub(crate) mod batch;
 mod fec;
+pub(crate) mod fragments;
 mod gf;
 mod inbox;
 pub(crate) mod obfs;
@@ -75,6 +77,7 @@ impl AsRef<Link> for Session {
 struct UdpSessions {
     open: Mutex<HashMap<u32, mpsc::Sender<Bytes>>>,
     last: AtomicU32,
+    fragments: std::sync::OnceLock<Arc<fragments::Budget>>,
 }
 impl UdpSessions {
     fn open(&self) -> MutexGuard<'_, HashMap<u32, mpsc::Sender<Bytes>>> {
@@ -240,7 +243,7 @@ pub(crate) async fn datagrams(
         &session.link.quic,
         &[wire::UDP],
         id.to_be_bytes(),
-        Source::Queue(rx),
+        Source::Queue(rx, session.udp.fragments.get_or_init(Arc::default).clone()),
         assoc,
         queue,
     )

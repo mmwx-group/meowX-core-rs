@@ -1,4 +1,5 @@
 use super::Pool;
+use crate::xwan::fragments::{Budget, Fragments};
 use crate::{
     config::{invalid, Proxy},
     relay::Network,
@@ -71,6 +72,7 @@ struct PartialPacket {
 #[derive(Default)]
 struct Decoder {
     partial: HashMap<(u16, SocketAddrV4), PartialPacket>,
+    xwan: Option<Fragments>,
 }
 impl Decoder {
     fn packet(
@@ -98,6 +100,10 @@ impl Decoder {
         let bytes = wire.slice(offset..);
         if count == 1 {
             return Some((source, bytes));
+        }
+        if let Some(f) = &mut self.xwan {
+            let full = f.push(Instant::now(), text.as_bytes(), seq, head.part, head.parts, &bytes)?;
+            return (full.len() <= 65507).then(|| (source, full.into()));
         }
         let key = (seq, source);
         let now = Instant::now();
@@ -158,13 +164,13 @@ pub(crate) enum Source {
     /// 连接上只有这一个会话
     Connection,
     /// 别处从连接上收下来，按会话分好
-    Queue(mpsc::Receiver<Bytes>),
+    Queue(mpsc::Receiver<Bytes>, std::sync::Arc<Budget>),
 }
 impl Source {
     async fn next(&mut self, quic: &quinn::Connection) -> io::Result<Bytes> {
         match self {
             Self::Connection => quic.read_datagram().await.map_err(io::Error::other),
-            Self::Queue(queue) => queue
+            Self::Queue(queue, _) => queue
                 .recv()
                 .await
                 .ok_or(io::ErrorKind::ConnectionAborted.into()),
@@ -204,10 +210,21 @@ pub(crate) async fn exchange(
     };
     let mut seq = 0u16;
     let mut decoder = Decoder::default();
+    if let Source::Queue(_, budget) = &source {
+        decoder.xwan = Some(Fragments::new(budget.clone()));
+    }
     let mut idle = crate::udp::Idle::new();
+    idle.touch();
     loop {
-        idle.touch();
+        let until = decoder.xwan.as_ref().and_then(Fragments::deadline);
+        if until.is_some_and(|t| t <= Instant::now()) {
+            if let Some(f) = &mut decoder.xwan { f.expire(Instant::now()); }
+            continue;
+        }
         tokio::select! {
+            _ = async {
+                if let Some(t) = until { tokio::time::sleep_until(t.into()).await; }
+            }, if until.is_some() => continue,
             packet = queue.recv() => {
                 let Some(packet) = packet else { break };
                 let address = destination.address(packet.dst);
@@ -218,7 +235,7 @@ pub(crate) async fn exchange(
                     .filter(|&size| size > 0)
                     .ok_or_else(|| invalid("the QUIC peer cannot carry datagrams"))?;
                 let count = packet.payload.len().max(1).div_ceil(room);
-                if count > 255 { continue; }
+                if count > 255 { idle.touch(); continue; }
                 head.parts = count as u8;
                 for index in 0..count {
                     head.part = index as u8;
@@ -235,6 +252,7 @@ pub(crate) async fn exchange(
             }
             _=idle.expired()=> break,
         }
+        idle.touch();
     }
     Ok(())
 }
