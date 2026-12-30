@@ -22,8 +22,12 @@ pub(crate) struct Head {
     pub parts: u8,
 }
 impl Head {
-    pub fn write(&self, prefix: &[u8], address: &str) -> Vec<u8> {
-        let mut wire = Vec::with_capacity(1500);
+    fn size(prefix: &[u8], address: &str) -> usize {
+        prefix.len() + 8 + if address.len() < 64 { 1 } else { 2 } + address.len()
+    }
+    pub fn write(&self, prefix: &[u8], address: &str, data: &[u8]) -> Bytes {
+        // 长度刚好的 Vec 转为 Bytes 时不用再分配共享存储的元数据。
+        let mut wire = Vec::with_capacity(Self::size(prefix, address) + data.len());
         wire.extend_from_slice(prefix);
         wire.extend_from_slice(&self.id);
         wire.extend_from_slice(&self.seq.to_be_bytes());
@@ -34,7 +38,8 @@ impl Head {
             wire.extend_from_slice(&(0x4000 | address.len() as u16).to_be_bytes());
         }
         wire.extend_from_slice(address.as_bytes());
-        wire
+        wire.extend_from_slice(data);
+        wire.into()
     }
     /// 不带 `prefix`。返回地址和数据的位置
     pub fn read(wire: &[u8]) -> Option<(Self, &str, usize)> {
@@ -88,7 +93,7 @@ impl Decoder {
                     return assoc.v6_reply(&addr.ip().octets(), addr.port());
                 }
                 let (host, port) = text.rsplit_once(':')?;
-                assoc.domain_reply(host.as_bytes(),port.parse().ok()?)
+                assoc.domain_reply(host.as_bytes(), port.parse().ok()?)
             })?;
         let bytes = wire.slice(offset..);
         if count == 1 {
@@ -167,6 +172,23 @@ impl Source {
     }
 }
 
+/// 会话的主机名固定，但全锥形会话的目标地址和端口会变。
+#[derive(Default)]
+struct Destination<'a> {
+    host: Option<&'a str>,
+    last: Option<SocketAddrV4>,
+    text: String,
+}
+impl Destination<'_> {
+    fn address(&mut self, dst: SocketAddrV4) -> &str {
+        if self.last != Some(dst) {
+            self.text = crate::datagram::authority(dst, self.host);
+            self.last = Some(dst);
+        }
+        &self.text
+    }
+}
+
 /// 在 App 和连接之间转发一个 UDP 会话的包，直到 App 那边结束或空闲太久。发出的每个数据报前面加上 `prefix`
 pub(crate) async fn exchange(
     quic: &quinn::Connection,
@@ -176,6 +198,10 @@ pub(crate) async fn exchange(
     assoc: &Association,
     mut queue: mpsc::Receiver<Datagram>,
 ) -> io::Result<()> {
+    let mut destination = Destination {
+        host: assoc.remote_name.as_deref(),
+        ..Default::default()
+    };
     let mut seq = 0u16;
     let mut decoder = Decoder::default();
     let mut idle = crate::udp::Idle::new();
@@ -184,26 +210,21 @@ pub(crate) async fn exchange(
         tokio::select! {
             packet = queue.recv() => {
                 let Some(packet) = packet else { break };
-                let address = match &assoc.remote_name {
-                    Some(host) => crate::datagram::authority(packet.dst, Some(host)),
-                    None => packet.dst.to_string(),
-                };
+                let address = destination.address(packet.dst);
                 seq = seq.wrapping_add(1);
                 let mut head = Head { id, seq, part: 0, parts: 1 };
-                let width = if address.len() < 64 { 1 } else { 2 };
                 let room = quic.max_datagram_size()
-                    .and_then(|size| size.checked_sub(prefix.len() + 8 + width + address.len()))
+                    .and_then(|size| size.checked_sub(Head::size(prefix, address)))
                     .filter(|&size| size > 0)
-                    .ok_or(invalid("the QUIC peer cannot carry datagrams"))?;
+                    .ok_or_else(|| invalid("the QUIC peer cannot carry datagrams"))?;
                 let count = packet.payload.len().max(1).div_ceil(room);
                 if count > 255 { continue; }
                 head.parts = count as u8;
                 for index in 0..count {
                     head.part = index as u8;
-                    let mut wire = head.write(prefix, &address);
                     let end = ((index + 1) * room).min(packet.payload.len());
-                    wire.extend_from_slice(&packet.payload[index * room..end]);
-                    quic.send_datagram_wait(wire.into()).await.map_err(io::Error::other)?;
+                    let wire = head.write(prefix, address, &packet.payload[index * room..end]);
+                    quic.send_datagram_wait(wire).await.map_err(io::Error::other)?;
                 }
                 assoc.meter.count(packet.payload.len(), true);
             }
@@ -216,4 +237,51 @@ pub(crate) async fn exchange(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_tracks_ip_port_and_named_peers() {
+        let a = "127.0.0.1:53".parse().unwrap();
+        let b = "127.0.0.2:54".parse().unwrap();
+        let mut dst = Destination::default();
+        assert_eq!(dst.address(a), "127.0.0.1:53");
+        let stored = dst.text.as_ptr();
+        assert_eq!(dst.address(a).as_ptr(), stored);
+        assert_eq!(dst.address(b), "127.0.0.2:54");
+        for (name, expected) in [("example.test", "example.test:54"), ("::1", "[::1]:54")] {
+            let mut named = Destination {
+                host: Some(name),
+                ..Default::default()
+            };
+            named.address(a);
+            assert_eq!(named.address(b), expected);
+        }
+    }
+
+    #[test]
+    fn udp_lengths_match_both_protocols_and_varint_widths() {
+        let head = Head {
+            id: [1, 2, 3, 4],
+            seq: 17,
+            part: 1,
+            parts: 2,
+        };
+        for prefix in [&[][..], &[0xc0][..]] {
+            for len in [63, 64, 260] {
+                let address = "a".repeat(len);
+                let data = [42; 512];
+                let wire = head.write(prefix, &address, &data);
+                assert_eq!(wire.len(), Head::size(prefix, &address) + data.len());
+                assert_eq!(&wire[..prefix.len()], prefix);
+                let (parsed, text, offset) = Head::read(&wire[prefix.len()..]).unwrap();
+                assert_eq!(parsed.part, 1);
+                assert_eq!(text, address);
+                assert_eq!(&wire[prefix.len() + offset..], &data);
+            }
+        }
+    }
 }

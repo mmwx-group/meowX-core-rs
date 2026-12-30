@@ -1,8 +1,9 @@
 //! 下载方向的接收端：每个符号一到、或一解出来就交出去（不按顺序），并告诉服务端还缺什么。
 use super::{fec, tracker::Tracker, wire::*};
 use crate::http_carrier::random_index;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use std::{
+    collections::VecDeque,
     io,
     time::{Duration, Instant},
 };
@@ -13,8 +14,11 @@ pub type Deliver = Box<dyn FnMut(Bytes) -> io::Result<()> + Send>;
 pub struct Receiver {
     deliver: Deliver,
     decoder: fec::Decoder,
-    /// 到了哪些符号，按块，循环使用
-    got: Box<[u64; BLOCKS]>,
+    /// 顺序收到的符号只用当前块的 64 位。出现跨块乱序才分配后续块。
+    got: u64,
+    ahead: VecDeque<u64>,
+    report_holes: Vec<(i64, u64)>,
+    report_buf: BytesMut,
     pub base: i64,
     pub high: i64,
     tracker: Tracker,
@@ -26,18 +30,15 @@ pub struct Receiver {
     behind: bool,
 }
 
-const BLOCKS: usize = (WINDOW / BLOCK) as usize;
-
-fn slot(block: i64) -> usize {
-    block as usize % BLOCKS
-}
-
 impl Receiver {
     pub fn new(now: Instant, deliver: Deliver) -> Self {
         Self {
             deliver,
             decoder: fec::Decoder::default(),
-            got: Box::new([0; BLOCKS]),
+            got: 0,
+            ahead: VecDeque::new(),
+            report_holes: Vec::new(),
+            report_buf: BytesMut::new(),
             base: 0,
             high: 0,
             tracker: Tracker::new(now),
@@ -57,8 +58,15 @@ impl Receiver {
         self.behind = behind;
     }
 
+    fn word(&self, block: i64) -> u64 {
+        match (block - self.base / BLOCK) as usize {
+            0 => self.got,
+            n => self.ahead.get(n - 1).copied().unwrap_or(0),
+        }
+    }
+
     fn has(&self, id: i64) -> bool {
-        id < self.base || self.got[slot(id / BLOCK)] >> (id % BLOCK) & 1 != 0
+        id < self.base || self.word(id / BLOCK) >> (id % BLOCK) & 1 != 0
     }
 
     /// 一个数据报，`now` 是它到达的时间
@@ -114,7 +122,17 @@ impl Receiver {
         }
         let mut result = Ok(());
         for (id, symbol) in self.fresh.drain(..) {
-            self.got[slot(id / BLOCK)] |= 1 << (id % BLOCK);
+            let bit = 1 << (id % BLOCK);
+            let distance = (id / BLOCK - self.base / BLOCK) as usize;
+            if distance == 0 {
+                self.got |= bit;
+            } else {
+                // take 已检查 WINDOW 上限，解出来的符号也在这个范围内。
+                if self.ahead.len() < distance {
+                    self.ahead.resize(distance, 0);
+                }
+                self.ahead[distance - 1] |= bit;
+            }
             self.high = self.high.max(id + 1);
             result = result.and((self.deliver)(symbol));
         }
@@ -125,14 +143,13 @@ impl Receiver {
     /// 把 `base` 移到第一个缺的符号
     fn advance(&mut self) {
         while self.base < self.high {
-            let word = &mut self.got[slot(self.base / BLOCK)];
             let at = self.base % BLOCK;
-            let here = i64::from((!(*word >> at)).trailing_zeros());
+            let here = i64::from((!(self.got >> at)).trailing_zeros());
             self.base += here;
             if at + here < BLOCK {
                 break;
             }
-            *word = 0;
+            self.got = self.ahead.pop_front().unwrap_or_default();
         }
         self.decoder.advance(self.base);
     }
@@ -141,7 +158,7 @@ impl Receiver {
     pub fn holes(&self) -> impl Iterator<Item = (i64, u64)> + '_ {
         let first = self.base / BLOCK;
         (first..(self.high + BLOCK - 1) / BLOCK).filter_map(move |block| {
-            let mut missing = !self.got[slot(block)];
+            let mut missing = !self.word(block);
             if block == first {
                 missing &= u64::MAX << (self.base % BLOCK);
             }
@@ -153,6 +170,9 @@ impl Receiver {
     }
 
     pub fn report(&mut self, now: Instant) -> Bytes {
+        let mut holes = std::mem::take(&mut self.report_holes);
+        holes.clear();
+        holes.extend(self.holes().take(MAX_HOLES));
         let t = &self.tracker;
         let report = Report {
             quiet: t
@@ -166,13 +186,15 @@ impl Receiver {
             loss: t.loss,
             run: t.run,
             reorder: t.reorder,
-            holes: self.holes().take(MAX_HOLES).collect(),
+            holes,
         };
         // 长度不总是一样；丢包多时省着点
         let padding = random_index(16).unwrap_or(0) + if t.loss < 200 { 16 } else { 0 };
         self.reported = (t.latest, self.base);
         self.last = Some(now);
-        report.encode(padding).into()
+        let packet = report.encode(padding, &mut self.report_buf);
+        self.report_holes = report.holes;
+        packet
     }
 
     /// 上一次报告之后隔多久再报告，None 是不必了。`least` 是线路最小的往返时间
@@ -229,5 +251,61 @@ impl Receiver {
             .last
             .is_some_and(|last| at.duration_since(last) < Duration::from_millis(6));
         Ok((urgent && !recent).then(|| self.report(at)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn original(id: i64) -> Bytes {
+        let mut packet = [0; 8];
+        packet[..4].copy_from_slice(&(id as u32 + 1).to_be_bytes());
+        packet[4..7].copy_from_slice(&(id as u32).to_be_bytes()[1..]);
+        Bytes::copy_from_slice(&packet)
+    }
+
+    #[test]
+    fn only_reordering_across_blocks_allocates_the_bitmap() {
+        let now = Instant::now();
+        let mut rx = Receiver::new(now, Box::new(|_| Ok(())));
+        for id in 0..3 * BLOCK - 1 {
+            rx.take(original(id), now).unwrap();
+        }
+        assert_eq!(rx.ahead.capacity(), 0);
+        let gap = rx.base;
+        for id in [gap + 1, gap + 2 * BLOCK + 1, gap + 1] {
+            rx.take(original(id), now).unwrap();
+        }
+        assert_eq!(rx.ahead.len(), 3);
+        assert_eq!(rx.holes().next(), Some((2, 1 << 63)));
+        let held = rx.report(now);
+        let expected = held.to_vec();
+        for id in gap..=gap + 2 * BLOCK {
+            rx.take(original(id), now).unwrap();
+            drop(rx.report(now));
+        }
+        assert_eq!(rx.base, gap + 2 * BLOCK + 2);
+        assert!(rx.ahead.is_empty());
+        assert!(rx.holes().next().is_none());
+        assert_eq!(held, expected);
+    }
+
+    #[test]
+    fn report_storage_is_bounded_and_clears_padding_after_a_long_report() {
+        let now = Instant::now();
+        let mut rx = Receiver::new(now, Box::new(|_| Ok(())));
+        // A probe tells the sender's high watermark without supplying symbols.
+        rx.high = WINDOW - BLOCK;
+        let report = rx.report(now);
+        assert_eq!(report.len(), MAX_DATAGRAM);
+        assert_eq!(report[1] as usize, MAX_HOLES);
+        let ptr = rx.report_holes.as_ptr();
+        drop(report);
+        rx.high = 0;
+        let clean = rx.report(now);
+        assert_eq!(clean[1], 0);
+        assert!(clean[28..].iter().all(|b| *b == 0));
+        assert_eq!(rx.report_holes.as_ptr(), ptr);
     }
 }

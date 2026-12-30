@@ -131,9 +131,12 @@ fn vectors_are_reproduced() {
             holes: holes(&x["holes"]),
         };
         let mut want = hex(&x["bytes"]);
-        assert_eq!(report.encode(0), want);
+        let mut storage = bytes::BytesMut::new();
+        let first = report.encode(0, &mut storage);
+        assert_eq!(first, want);
         want.extend([0; 20]);
-        assert_eq!(report.encode(20), want);
+        assert_eq!(report.encode(20, &mut storage), want);
+        assert_eq!(&first[..], &want[..first.len()]);
     }
     for x in list(&v["udp"]) {
         let (bytes, address) = (hex(&x["bytes"]), x["address"].as_str().unwrap());
@@ -146,7 +149,7 @@ fn vectors_are_reproduced() {
             parts: parts as u8,
         };
         assert_eq!(
-            [head.write(&[super::wire::UDP], address), hex(&x["data"])].concat(),
+            head.write(&[super::wire::UDP], address, &hex(&x["data"])),
             bytes
         );
         let (read, text, at) = Head::read(&bytes[1..]).unwrap();
