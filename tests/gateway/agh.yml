@@ -1,0 +1,23 @@
+http:
+  address: 127.0.0.1:3000
+users: []
+dns:
+  bind_hosts:
+    - 127.0.0.1
+  port: 53
+  upstream_dns:
+    - 127.0.0.1:1054
+  bootstrap_dns: []
+  cache_size: 1048576
+  ratelimit: 0
+  use_private_ptr_resolvers: false
+  enable_dnssec: false
+filters: []
+filtering:
+  filtering_enabled: false
+  protection_enabled: false
+statistics:
+  enabled: false
+querylog:
+  enabled: false
+schema_version: 32

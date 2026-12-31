@@ -7,18 +7,11 @@ MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux
 
 新改动请提交到本仓库。旧版本引用的 [meowX-rust-core](https://github.com/mmwx-group/meowX-rust-core) 仍可用于检出对应源码。许可证为 GPL-3.0，详见文末。
 
-## Linux 网关兼容性
+## Linux 独立网关
 
-当前版本提供面向客户端的 TUN 和 HTTP/SOCKS 混合端口。使用 nftables TProxy 和 AdGuard Home 的网关请保留原先的网关服务。客户端可以读取部分同名字段，导入时会通过配置诊断提示以下缺口。
+使用 `cargo build --locked --release --features gateway --bin meowx-core` 编译。网关入口提供 IPv4 TCP/UDP TProxy、Linux SO_MARK、独立 TCP/UDP DNS、常用 REST API 和实时流量接口，可用 `meowx-core -t -d /etc/meowx -f /etc/meowx/config.yaml` 在原服务运行期间预检。替换步骤、AdGuard Home 接法、权限与限制见[网关说明](packaging/gateway/README.md)。
 
-| 网关需求 | 当前客户端行为 |
-| --- | --- |
-| TCP 和 UDP 透明入站 | `tproxy-port` 不会创建透明监听器。混合端口要求客户端主动发起 HTTP 或 SOCKS 握手。 |
-| 出站标记 | `routing-mark` 不会设置 `SO_MARK`。桌面 TUN 通过绑定物理网卡选择出口，依赖出站标记的网关可能重复接管自己的连接。 |
-| 无界面服务和配置预检 | `meowx-tun` 管理虚拟网卡和路由，`meowx-helper` 供 Windows 提权使用。两者均不提供网关主进程或 `-t -d … -f …` 命令。 |
-| 独立 DNS 与外部控制接口 | TUN 内处理 DNS，客户端通过进程内接口管理配置。`dns.listen` 不会提供给 AdGuard Home 使用的独立 TCP/UDP 端口，`external-controller` 不会启动 REST 服务。 |
-
-Android 客户端可从「我的 → 订阅 → 配置诊断」查看提示。调用 `validateConfig` 时传入 `with-warnings: true` 也能读取提示。校验通过只说明客户端能解析订阅。
+网关通过独立二进制启动。原有 Android、Windows 和 Linux 桌面客户端继续使用各自的 TUN 和混合代理入口。客户端的配置诊断仅描述应用进程中未启动的网关功能。
 
 ## Android 隧道与 UDP
 
