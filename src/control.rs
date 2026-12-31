@@ -992,8 +992,12 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 }
                 let catalog=Catalog::new(&raw,&crate::geodata::home())?;
                 catalog.load(Load::Cached);
-                let (_,view)=compiled(&raw,&V::Null,&catalog)?;
-                text(view["profile-warnings"].clone())
+                let (_, mut view) = compiled(&raw, &V::Null, &catalog)?;
+                let mut warnings = view["profile-warnings"].take();
+                if let Some(items) = warnings.as_array_mut() {
+                    crate::profile_fields::gateway_warnings(&raw, items);
+                }
+                text(warnings)
             } else {
                 compile(&raw, &V::Null)?;
                 json!("")
@@ -1330,6 +1334,33 @@ mod tests {
         fake_ip::configure(&V::Null).unwrap();
         assert_eq!(after.0, Some((name.to_owned(), None)));
         assert_eq!(after.1, Some((name.to_owned(), None)));
+    }
+
+    #[test]
+    fn subscription_validation_explains_inactive_gateway_settings() {
+        let check = |raw: V| {
+            let reply = dispatch("validateConfig", &json!({
+                "data":raw.to_string(), "with-warnings":true,
+            })).unwrap();
+            serde_json::from_str::<Vec<V>>(reply.as_str().unwrap()).unwrap()
+        };
+        let warnings = check(json!({
+            "tproxy-port":9888, "routing-mark":666,
+            "dns":{"listen":"127.0.0.1:1054","enable":true},
+            "external-controller":"0.0.0.0:9090", "secret":"fixture-only",
+            "rules":["MATCH,DIRECT"]
+        }));
+        assert_eq!(warnings.len(), 4);
+        for key in ["tproxy-port", "routing-mark", "dns.listen", "external-controller"] {
+            assert!(warnings.iter().any(|w| w["code"] == "unsupported-key"
+                && w["message"].as_str().unwrap().contains(key)));
+        }
+        assert!(!warnings.iter().any(|w| w.to_string().contains("fixture-only")));
+        assert!(check(json!({
+            "tproxy-port":0, "routing-mark":"0", "mixed-port":7890,
+            "dns":{"enable":false,"listen":"0.0.0.0:1053"},
+            "external-controller":"", "rules":["MATCH,DIRECT"]
+        })).is_empty());
     }
 
     #[test]

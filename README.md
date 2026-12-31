@@ -7,9 +7,28 @@ MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux
 
 新改动请提交到本仓库。旧版本引用的 [meowX-rust-core](https://github.com/mmwx-group/meowX-rust-core) 仍可用于检出对应源码。许可证为 GPL-3.0，详见文末。
 
+## Linux 网关兼容性
+
+当前版本提供面向客户端的 TUN 和 HTTP/SOCKS 混合端口。使用 nftables TProxy 和 AdGuard Home 的网关请保留原先的网关服务。客户端可以读取部分同名字段，导入时会通过配置诊断提示以下缺口。
+
+| 网关需求 | 当前客户端行为 |
+| --- | --- |
+| TCP 和 UDP 透明入站 | `tproxy-port` 不会创建透明监听器。混合端口要求客户端主动发起 HTTP 或 SOCKS 握手。 |
+| 出站标记 | `routing-mark` 不会设置 `SO_MARK`。桌面 TUN 通过绑定物理网卡选择出口，依赖出站标记的网关可能重复接管自己的连接。 |
+| 无界面服务和配置预检 | `meowx-tun` 管理虚拟网卡和路由，`meowx-helper` 供 Windows 提权使用。两者均不提供网关主进程或 `-t -d … -f …` 命令。 |
+| 独立 DNS 与外部控制接口 | TUN 内处理 DNS，客户端通过进程内接口管理配置。`dns.listen` 不会提供给 AdGuard Home 使用的独立 TCP/UDP 端口，`external-controller` 不会启动 REST 服务。 |
+
+Android 客户端可从「我的 → 订阅 → 配置诊断」查看提示。调用 `validateConfig` 时传入 `with-warnings: true` 也能读取提示。校验通过只说明客户端能解析订阅。
+
+## Android 隧道与 UDP
+
 Android 通过系统 TCP 栈处理 IPv4 和 IPv6 的 TCP（把包改写到本机监听端口，两族共用一张 NAT 表实现），IPv6 的 UDP、ICMP 及带扩展首部的包走用户态 IP 栈；TUN 没有 IPv6 地址时 IPv6 TCP 也退回用户态栈。Flutter 通过 meow_action / meow_free 调用同一个 Rust 动态库。入口为 `com.meowx.rustcore.RustTunnel`。Android 端以 `VpnService.Builder` 建立带 /30 IPv4 地址的 TUN，IPv6 开启时同时下发 /126 地址与 IPv6 路由。VPN 服务向 Rust 传入本机地址（网络字节序的 int）、MTU 和 YAML 字符串。调用方拥有原始描述符，并在 VPN 停止或授权撤销时调用 `close()`。Rust 持有 TUN 的副本和一个事件循环，每次建立出站 socket 时由 Java 调用 `VpnService.protect`，传入底层 Network 时也把 socket 绑定到它。
 
 Android TUN 转发 IPv4 和 IPv6 的 TCP 与 UDP。IPv6 地址参与分流，支持 IPv6 分片重组及按 MTU 拆分 UDP 回包。UDP 支持入站 IPv4 分片重组，并按 TUN 的 MTU 对过大的回包分片。单个转发器最多保留 256 个 UDP 会话，每个会话可排队 128 个数据报，所有转发器共用 16 MiB 的排队负载预算。控制状态的 `udpQueueDrops` 记录队列或预算耗尽时的丢包数。支持多目标的协议按应用源端口、所选出站和当前配置复用会话。直连 Fake-IP 可在同一 UDP socket 上访问多个目标，回包还原到应用所见的地址。支持域名 UDP 的出站可把 Fake-IP 对应的域名交给节点解析。Trojan 默认先经本地 DNS 获得真实地址，再将 IP 写入 UDP 帧。节点配置显式设置 `udp-remote-dns: true` 时使用服务端解析。规则模式会跳过只支持 TCP 的普通代理节点，继续匹配后续规则。混合端口支持 SOCKS5 UDP ASSOCIATE。WireGuard 使用 BoringTun，支持 IPv4、IPv6 及双栈对端，支持 allowed-ips、PSK、reserved 与 keepalive。
+
+IPv4 Fake-IP 首次访问需要查真实地址时，同一配置、网络和假地址的 UDP 报文共用一次查询。每个转发器最多等待 128 个查询，每个查询暂存 16 个报文，计入全局排队预算。切网、假地址被重新分配或配置被撤销后，旧查询结果会被丢弃。
+
+TUN 对 UDP 的 `REJECT` 返回 ICMP 或 ICMPv6 端口不可达，便于应用及时尝试其他传输。比如应用在 UDP 443 上尝试 QUIC，规则拒绝后可转用 TCP 443。是否重试由应用决定。`REJECT-DROP` 保持静默。SOCKS 客户端不会收到这些 ICMP 报文。
 
 | 出站 | UDP 承载 |
 |---|---|

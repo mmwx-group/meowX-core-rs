@@ -131,6 +131,33 @@ impl AnchorScan {
     }
 }
 
+/// Check the original subscription only. The client also writes its own DNS
+/// address into the runtime configuration for internal use.
+pub(crate) fn gateway_warnings(raw: &Value, warnings: &mut Vec<Value>) {
+    let active = |v: &Value| match v {
+        Value::Number(n) => n.as_u64() != Some(0),
+        Value::String(s) => !matches!(s.trim(), "" | "0" | "0x0" | "0X0"),
+        _ => false,
+    };
+    let mut warn = |node: &str, message: &str| {
+        if warnings.len() < 128 {
+            warnings.push(json!({"code":"unsupported-key","node":node,"message":message}));
+        }
+    };
+    if active(&raw["tproxy-port"]) {
+        warn("顶层", "tproxy-port 不生效，客户端不会监听透明代理的 TCP 或 UDP 流量");
+    }
+    if active(&raw["routing-mark"]) {
+        warn("顶层", "routing-mark 不生效，出站连接不会设置 SO_MARK，依赖该标记的网关可能发生路由循环");
+    }
+    if raw["dns"]["enable"] != false && active(&raw["dns"]["listen"]) {
+        warn("dns", "dns.listen 不会启动独立的 TCP 或 UDP DNS 服务，无法作为 AdGuard Home 的上游");
+    }
+    if active(&raw["external-controller"]) {
+        warn("顶层", "external-controller 不生效，客户端不会开放外部 REST 控制接口");
+    }
+}
+
 pub fn inspect(raw: &Value) -> Vec<Value> {
     let mut warnings = Vec::new();
     let mut section = |value: &Value, s: &Section, path: &str| {
