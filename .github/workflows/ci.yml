@@ -86,6 +86,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi
+          # boring-sys 5.6 按格式化后的 ERR_LIB_SSL: 声明识别枚举。ARMv7 的类型是
+          # _bindgen_ty_2，缺少 rustfmt 会回退到错误的 _bindgen_ty_1。
+          components: rustfmt
       # 和界面仓库的打包用同一版 NDK（28.2.13676358，即 r28c）。不能用更新的：NDK 30 的头文件拒绝不带 API 级别的目标三元组，
       # boring-sys 用 bindgen 生成绑定时按 aarch64-linux-android 解析头文件，直接报错
       - name: Setup NDK
@@ -110,6 +113,7 @@ jobs:
           export AR_armv7_linux_androideabi="$nd/bin/llvm-ar"
           export CFLAGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi23"
           export CXXFLAGS_armv7_linux_androideabi="--target=armv7a-linux-androideabi23"
+          rustfmt --version
           export ANDROID_PLATFORM=android-23
           cargo check --locked --target armv7-linux-androideabi
       - *give-back
