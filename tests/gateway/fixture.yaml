@@ -1,0 +1,34 @@
+mode: rule
+log-level: warning
+ipv6: false
+tproxy-port: 9888
+routing-mark: 666
+external-controller: 0.0.0.0:9090
+secret: fixture-only
+mixed-port: 7890
+port: 7891
+socks-port: 7892
+profile:
+  store-selected: true
+dns:
+  enable: true
+  listen: 127.0.0.1:1054
+  enhanced-mode: redir-host
+  nameserver:
+    - 192.0.2.2:5353
+  default-nameserver:
+    - 192.0.2.2:5353
+hosts:
+  local.fixture.test: 192.0.2.42
+proxies:
+  - {name: HttpExit, type: http, server: 192.0.2.2, port: 18083}
+proxy-groups:
+  - name: Gate
+    type: select
+    proxies: [DIRECT, REJECT]
+rules:
+  - DST-PORT,18084,HttpExit
+  - IN-TYPE,TProxy,Gate
+  - IN-TYPE,HTTP,DIRECT
+  - IN-TYPE,Socks5,DIRECT
+  - MATCH,REJECT

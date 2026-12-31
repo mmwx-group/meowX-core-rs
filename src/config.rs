@@ -1367,9 +1367,13 @@ impl Config {
                 self.select_with_origin(src, SocketAddrV4::new(real, dst.port()), udp, &name, false)
             }
             // 立即应答的假地址还没解析过真实地址：只按域名分流（IP 类规则跳过），选不出就当直连
-            Ok(Some((name, None))) => self
-                .select_unresolved(src, SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, dst.port()), &name, None)
-                .unwrap_or(Target::Direct),
+            Ok(Some((name, None))) => {
+                let bare = SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, dst.port());
+                // WireGuard 在 TUN 分派之前预选线路，UDP 不能借用 TCP 的规则结果。
+                self.matched(src.into(), bare.into(), udp, &name, None, false, None)
+                    .flatten()
+                    .map_or(Target::Direct, |decision| decision.target)
+            }
             Err(_) => Target::Reject,
             Ok(None) => {
                 let name = crate::dns::name(*dst.ip());
@@ -1548,16 +1552,6 @@ impl Config {
     ) -> Option<Decision> {
         self.matched(src.into(), dst.into(), udp, host, None, false, Some(available))
             .flatten()
-    }
-    pub fn select_unresolved(
-        &self,
-        src: SocketAddrV4,
-        dst: SocketAddrV4,
-        host: &str,
-        http: Option<(&str, &str)>,
-    ) -> Option<Target> {
-        self.decide_unresolved(src, dst, host, http)
-            .map(|r| r.target)
     }
     pub fn decide_unresolved(
         &self,

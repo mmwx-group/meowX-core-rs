@@ -478,6 +478,7 @@ async fn run_network(
             Some(packet)=dns_rx.recv()=>{write_packet(tun,&packet).await?;},
             _=dns_tasks.join_next(),if !dns_tasks.is_empty()=>{},
             Some(packet)=wg_replies.recv()=>{write_packet(tun,&packet).await?;},
+            _=udp.resume_v4(platform)=>{},
             Some(packet)=replies.recv()=>{write_packet(tun,&packet).await?;},
             accepted=listener.accept(), if accept_pause.is_none()=>{
                 let (client,addr)=match accepted {

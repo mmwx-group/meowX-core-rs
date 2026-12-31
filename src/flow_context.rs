@@ -85,6 +85,8 @@ impl Facts {
     pub fn name(&self) -> &'static str {
         if self.inbound == "Tun" {
             "DEFAULT-TUN"
+        } else if self.inbound == "TProxy" {
+            "DEFAULT-TPROXY"
         } else {
             "DEFAULT-MIXED"
         }

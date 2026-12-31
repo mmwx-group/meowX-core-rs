@@ -39,6 +39,8 @@ static ALLOCATOR: heap::Counting = heap::Counting;
 mod ech;
 mod fake_ip;
 mod firewall;
+#[cfg(all(target_os = "linux", feature = "gateway"))]
+pub mod gateway;
 mod geodata;
 mod group_health;
 mod chain_health;
@@ -109,6 +111,9 @@ mod tv_pair;
 
 #[cfg(test)]
 mod interop;
+
+#[cfg(test)]
+mod play_tests;
 
 #[cfg(test)]
 mod benches;

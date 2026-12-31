@@ -1,0 +1,27 @@
+# Standalone test profile. Retain your existing nodes and routing rules.
+mode: rule
+log-level: info
+ipv6: false
+tproxy-port: 9888
+routing-mark: 666
+
+# Set a secret via CLASH_OVERRIDE_SECRET or the secret field for LAN API access.
+# Without a secret, the controller accepts loopback clients only.
+external-controller: 0.0.0.0:9090
+secret: ""
+
+profile:
+  store-selected: true
+  store-fake-ip: true
+dns:
+  enable: true
+  # AdGuard Home on port 53 uses this address as its upstream.
+  # For a separate redirected DNS listener, replace with 0.0.0.0:1053.
+  listen: 127.0.0.1:1054
+  enhanced-mode: redir-host
+  default-nameserver:
+    - 1.1.1.1
+  nameserver:
+    - https://cloudflare-dns.com/dns-query
+rules:
+  - MATCH,DIRECT
