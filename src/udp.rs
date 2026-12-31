@@ -1,3 +1,6 @@
+mod pending;
+mod reject;
+
 use crate::{
     config::{invalid, Config, Kind, Proxy, Target},
     nat::Flow,
@@ -475,6 +478,7 @@ fn protected_socket(net: &impl Network) -> io::Result<UdpSocket> {
 pub struct Hub {
     connections: HashMap<SessionKey, mpsc::Sender<Datagram>>,
     workers: JoinSet<SessionKey>,
+    pending4: pending::Pending,
     pending6: HashMap<(SocketAddrV6, SocketAddrV6), mpsc::Sender<Vec<u8>>>,
     resolving6: JoinSet<(SocketAddrV6, SocketAddrV6)>,
     returned: mpsc::Sender<Vec<u8>>,
@@ -493,6 +497,7 @@ impl Hub {
             Self {
                 connections: HashMap::new(),
                 workers: JoinSet::new(),
+                pending4: Default::default(),
                 pending6:Default::default(),resolving6:JoinSet::new(),
                 returned,
                 inbound,
@@ -558,33 +563,30 @@ impl Hub {
                 endpoint.set_ip(ip);
                 (host, false, true)
             }
-            // fake-ip 立即应答的假地址还没有真实地址：只按域名分流。走代理且出站能带域名时直接发（域名在远端解析）；
-            // 要 IP（IP 类规则、直连、Snell 这类只认 IP 的）就在后台解析一次记回 fake_ip，这一包丢掉，App 重发时就有了
+            // 先尝试只按域名分流。拒绝的连接无需查 DNS；确实需要 IP 时保留首批报文。
             Ok(Some((host, None))) => {
-                let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, flow.dst.port());
+                let port = flow.dst.port();
+                let unresolved = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
                 let target = cfg.decide_http(flow.src, unresolved, true, &host, None, false, false);
-                let by_name = matches!(target.as_ref().map(|r|r.target), Some(Target::Proxy(i))
-                    if Relay::for_node(cfg, &cfg.proxies[i], flow.dst.port())
-                        .is_some_and(|r| !matches!(r, Relay::Direct | Relay::Stream(crate::datagram::Codec::Snell))
-                            && (!matches!(r, Relay::Stream(crate::datagram::Codec::Trojan)) || cfg.proxies[i].udp_remote_dns)));
-                if let (true, Some(target)) = (by_name, target) {
-                    self.dispatch(flow, flow.dst, host, true, target, self.inbound, data, cfg, net);
-                } else {
-                    let (cfg, fake) = (cfg.clone(), *flow.dst.ip());
-                    let epoch = crate::dns::network_epoch();
-                    tokio::spawn(async move {
-                        if let Ok(Ok(ips)) = tokio::time::timeout(
-                            std::time::Duration::from_secs(8),
-                            crate::dns::resolve_direct(&cfg, &host, net.as_ref()),
-                        )
-                        .await
-                        {
-                            if let Some(ip) = ips.first() {
-                                crate::fake_ip::set_real(fake, &host, *ip, epoch);
+                if let Some(decision) = target {
+                    let needs_ip = match decision.target {
+                        Target::Direct | Target::Pass => true,
+                        Target::Reject | Target::Drop => false,
+                        Target::Proxy(i) => {
+                            let node = &cfg.proxies[i];
+                            match Relay::for_node(cfg, node, port) {
+                                Some(Relay::Direct | Relay::Stream(crate::datagram::Codec::Snell)) => true,
+                                Some(Relay::Stream(crate::datagram::Codec::Trojan)) => !node.udp_remote_dns,
+                                _ => false,
                             }
                         }
-                    });
+                    };
+                    if !needs_ip {
+                        self.dispatch(flow, flow.dst, host, true, decision, self.inbound, data, cfg, net);
+                        return;
+                    }
                 }
+                self.pending4.push(flow, host, data, cfg, net);
                 return;
             }
             Ok(None) if name.is_some() => (name.unwrap().to_owned(), false, false),
@@ -625,6 +627,30 @@ impl Hub {
                     let _ = tx.try_send(data.to_vec());
                     return;
                 }
+                let socks = matches!(self.inbound, Inbound::Socks);
+                let kind = if socks { "Socks5" } else { "Tun" };
+                // 不把假地址交给 no-resolve 规则。域名已经能作决定时只选一次节点。
+                let first = if real.is_none() {
+                    let facts = crate::flow_context::Facts::new(src.into(), dst.into(), true, kind);
+                    let bare = SocketAddrV6::new(std::net::Ipv6Addr::UNSPECIFIED, dst.port(), 0, 0);
+                    crate::flow_context::INBOUND.sync_scope(facts, || {
+                        cfg.decide_named6(src, bare, true, &host, false)
+                    })
+                } else {
+                    None
+                };
+                if let Some(decision) = &first {
+                    let reject = match decision.target {
+                        Target::Drop => return,
+                        Target::Reject => true,
+                        Target::Proxy(i) => Relay::for_node(cfg, &cfg.proxies[i], dst.port()).is_none(),
+                        _ => false,
+                    };
+                    if reject {
+                        let inbound = Inbound::V6 { src, dst, remote: dst, mtu, socks };
+                        return inbound.reject(&self.returned, crate::ip_stack::ports(src, dst), data);
+                    }
+                }
                 if self.pending6.len() >= 128 {
                     return;
                 }
@@ -633,7 +659,6 @@ impl Hub {
                 self.pending6.insert((src, dst), tx);
                 let cfg = cfg.clone();
                 let returned = self.returned.clone();
-                let socks = matches!(self.inbound, Inbound::Socks);
                 let epoch = crate::dns::network_epoch();
                 let task = async move {
                     let real = match real {
@@ -647,7 +672,7 @@ impl Hub {
                         },
                     };
                     let remote = SocketAddrV6::new(real, dst.port(), 0, 0);
-                    let Some(decision) = cfg.decide_named6(src, remote, true, &host, true) else {
+                    let Some(decision) = first.or_else(|| cfg.decide_named6(src, remote, true, &host, true)) else {
                         return (src, dst);
                     };
                     let inbound = Inbound::V6 {
@@ -737,11 +762,12 @@ impl Hub {
         let v6 = match inbound { Inbound::V6 {src, dst, ..} => Some((src, dst)), _ => None };
         let (index, relay) = match decision.target {
             Target::Direct | Target::Pass => (None, Relay::Direct),
-            Target::Reject | Target::Drop => return,
+            Target::Drop => return,
+            Target::Reject => return inbound.reject(&self.returned, flow, data),
             Target::Proxy(i) => {
                 let node = &cfg.proxies[i];
                 let Some(relay) = Relay::for_node(cfg, node, endpoint.port()) else {
-                    return;
+                    return inbound.reject(&self.returned, flow, data);
                 };
                 (Some(i), relay)
             }
@@ -1207,3 +1233,6 @@ mod packet_chain_tests {
         assert_eq!(exit_count.load(Ordering::Relaxed), 1);
     }
 }
+
+#[cfg(test)]
+mod tests;

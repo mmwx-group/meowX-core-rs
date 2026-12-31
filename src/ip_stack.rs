@@ -120,6 +120,7 @@ pub async fn run<N: Network>(
         tokio::select! {
             result=drivers.join_next()=>return result.unwrap()?,
             Some(p)=packets.next()=>if output.send(p?).await.is_err(){return Ok(())},
+            _=hub.resume_v4(&net)=>{},
             Some(p)=replies.recv()=>if output.send(p).await.is_err(){return Ok(())},
             Some((stream,src,dst))=tcp.next()=> {
                 if workers.len()>=crate::socket::flow_limit() {continue}

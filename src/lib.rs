@@ -110,6 +110,9 @@ mod tv_pair;
 mod interop;
 
 #[cfg(test)]
+mod play_tests;
+
+#[cfg(test)]
 mod benches;
 
 #[cfg(test)]

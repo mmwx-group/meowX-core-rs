@@ -335,6 +335,7 @@ async fn udp_associate(
                 peer=Some(addr);
                 hub.send_named(Flow{src:transport_v4(addr),dst:SocketAddrV4::new(ip,port)},&buffer[offset+2..n],&cfg,net.clone(),host);
             },
+            _=hub.resume_v4(&net)=>{},
             Some(frame)=returned.recv()=>{if let Some(addr)=peer{socket.send_to(&frame,addr).await?;}},
         }
     }
