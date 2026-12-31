@@ -372,12 +372,12 @@ impl Provider {
             .min(ruleset::LIMIT as u64);
         let outbound = self.outbound();
         // Gateway downloads also have to pass through the marked socket factory.
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        let outbound = outbound.or_else(|| crate::gateway::active().then_some("DIRECT"));
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        #[cfg(target_os = "linux")]
+        let outbound = outbound.or_else(|| crate::linux_proxy::active().then_some("DIRECT"));
+        #[cfg(target_os = "linux")]
         let bootstrap;
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        let route = if crate::gateway::active() && route.is_none() && outbound == Some("DIRECT") {
+        #[cfg(target_os = "linux")]
+        let route = if crate::linux_proxy::active() && route.is_none() && outbound == Some("DIRECT") {
             bootstrap = Arc::new(crate::control::compile(&serde_json::json!({}), &V::Null)?);
             Some(&bootstrap)
         } else { route };

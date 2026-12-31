@@ -38,7 +38,7 @@ async fn answer(query: &[u8]) -> Vec<u8> {
     }
 }
 
-pub(super) async fn udp(listener: UdpSocket) -> io::Result<()> {
+pub(crate) async fn udp(listener: UdpSocket) -> io::Result<()> {
     let listener = Arc::new(listener);
     let limit = Arc::new(Semaphore::new(256));
     let mut buf = vec![0; 65535];
@@ -52,11 +52,14 @@ pub(super) async fn udp(listener: UdpSocket) -> io::Result<()> {
             continue;
         };
         let query = buf[..n].to_owned();
-        let socket = listener.clone();
+        let socket = Arc::downgrade(&listener);
         tokio::spawn(async move {
             let _permit = permit;
             let reply = dns::fit_udp(answer(&query).await, &query, udp_size(&query));
-            let _ = socket.send_to(&reply, peer).await;
+            // An outstanding DNS lookup must not keep a stopped port open.
+            if let Some(socket) = socket.upgrade() {
+                let _ = socket.try_send_to(&reply, peer);
+            }
         });
     }
 }
@@ -82,7 +85,7 @@ async fn session(mut stream: TcpStream) -> io::Result<()> {
         .await??;
     }
 }
-pub(super) async fn tcp(listener: TcpListener) -> io::Result<()> {
+pub(crate) async fn tcp(listener: TcpListener) -> io::Result<()> {
     let limit = Arc::new(Semaphore::new(128));
     loop {
         let permit = limit.clone().acquire_owned().await.unwrap();

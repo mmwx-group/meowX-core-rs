@@ -50,6 +50,8 @@ struct State {
     #[cfg(any(target_os="linux", windows))] mixed_mesh: crate::mesh_socket::MixedMeshSessions,
     listening: bool,
     listener: Option<Listener>,
+    #[cfg(target_os = "linux")]
+    transparent: crate::linux_proxy::Listeners,
 }
 static STATE: LazyLock<Mutex<State>> = LazyLock::new(Default::default);
 /// 某次处理中途 panic 会让锁中毒；照样取出状态，不让之后每条控制命令都失败
@@ -341,10 +343,18 @@ fn proxies(raw: &V, sel: &V) -> V {
     }
     V::Object(map)
 }
+fn retire_listener(_s: &mut State, listener: Listener) {
+    #[cfg(target_os = "linux")]
+    _s.transparent.retire(listener.task);
+    #[cfg(not(target_os = "linux"))]
+    listener.task.abort();
+}
 fn stop_listeners(s: &mut State) {
     s.listening = false;
+    #[cfg(target_os = "linux")]
+    s.transparent.stop();
     if let Some(l) = s.listener.take() {
-        l.task.abort();
+        retire_listener(s, l);
     }
     #[cfg(any(target_os = "linux", windows))]
     {
@@ -369,7 +379,7 @@ fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
         .map_err(|_| invalid("invalid mixed-port"))?;
     if port == 0 {
         if let Some(l) = s.listener.take() {
-            l.task.abort();
+            retire_listener(s, l);
         }
         return Ok(());
     }
@@ -396,7 +406,7 @@ fn configure_listener(s: &mut State, raw: &V) -> io::Result<()> {
     }
     match open_listener(address, policy.clone()) {
         Ok(new) => {
-            if let Some(old) = s.listener.replace(new) { old.task.abort(); }
+            if let Some(old) = s.listener.replace(new) { retire_listener(s, old); }
             Ok(())
         }
         Err(e) if e.kind() == io::ErrorKind::AddrInUse &&
@@ -425,8 +435,8 @@ fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Resul
     // Windows 上这个选项意味着允许别的程序抢同一端口，不设（那里 TIME_WAIT 本来就不挡 bind）
     #[cfg(not(windows))]
     sock.set_reuse_address(true)?;
-    #[cfg(all(target_os = "linux", feature = "gateway"))]
-    if crate::gateway::active() {crate::gateway::mark(crate::socket::handle(&sock))?;}
+    #[cfg(target_os = "linux")]
+    if crate::linux_proxy::active() {crate::linux_proxy::mark(crate::socket::handle(&sock))?;}
     let reserved = crate::mesh_inbound::ListenerPort::reserve(address.port());
     sock.bind(&address.into())?;
     sock.listen(128)?;
@@ -462,6 +472,8 @@ fn apply(s: &mut State, raw: V, selected: V) -> io::Result<()> {
 }
 fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared, close_previous: bool) -> io::Result<()> {
     let Prepared { catalog, mut cfg, view } = prepared;
+    #[cfg(target_os = "linux")]
+    let transparent = if s.listening { Some(s.transparent.prepare(&raw)?) } else { None };
     // 在发布配置之前决定归属。关闭策略关着时，下一次明确要求关闭仍要覆盖更早的流。
     if !close_previous {
         if let Some(previous) = &s.config {
@@ -504,6 +516,8 @@ fn commit(s: &mut State, raw: V, selected: V, prepared: Prepared, close_previous
         }
         return Err(e);
     }
+    #[cfg(target_os = "linux")]
+    if let Some(pending) = transparent { s.transparent.install(pending); }
     #[cfg(any(target_os="linux", windows))] s.mixed_mesh.replace(&cfg, s.listening && s.desktop.is_none());
     observe::set_log_level(raw["log-level"].as_str().unwrap_or("warning"));
     observe::ledger::enabled(raw["traffic-ledger"]["enable"] != false);
@@ -760,6 +774,22 @@ pub(crate) fn install_gateway(raw: V, selected: V) -> io::Result<()> {
 }
 
 pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
+    // abort() only requests cancellation. Join after releasing STATE: a TCP
+    // accept or UDP receive may itself be waiting to read the active config.
+    #[cfg(target_os = "linux")]
+    if matches!(m, "startListener" | "stopListener" | "shutdown" | "setupConfig" | "updateConfig") {
+        static LIFECYCLE: Mutex<()> = Mutex::new(());
+        let _guard = LIFECYCLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let result = dispatch_inner(m, data);
+        let retired = std::mem::take(&mut state().transparent.retired);
+        if !retired.is_empty() {
+            RT.block_on(async { for task in retired { let _ = task.await; } });
+        }
+        return result;
+    }
+    dispatch_inner(m, data)
+}
+fn dispatch_inner(m: &str, data: &V) -> io::Result<V> {
     // Independent of the lifecycle lock, including while the broker awaits consent.
     #[cfg(any(windows, target_os = "linux"))]
     if m == "getDesktopRuntime" {
@@ -953,7 +983,11 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 task.abort()
             }
             stop_listeners(&mut s);
+            #[cfg(target_os = "linux")]
+            let retired = std::mem::take(&mut s.transparent.retired);
             *s = State::default();
+            #[cfg(target_os = "linux")]
+            { s.transparent.retired = retired; }
             #[cfg(target_os = "android")]
             stopped();
             json!(true)
@@ -1027,6 +1061,10 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
                 for k in [
                     "mode",
                     "mixed-port",
+                    #[cfg(target_os = "linux")]
+                    "tproxy-port",
+                    #[cfg(target_os = "linux")]
+                    "routing-mark",
                     "allow-lan",
                     "bind-address",
                     "authentication",
@@ -1071,6 +1109,8 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
         "getMode" => json!(s.raw["mode"].as_str().unwrap_or("rule")),
         "startListener" => {
             let raw = s.raw.clone();
+            #[cfg(target_os = "linux")]
+            let transparent = s.transparent.prepare(&raw)?;
             #[cfg(any(target_os = "linux", windows))]
             let cfg = s.config.clone().ok_or(invalid("no active profile"))?;
             #[cfg(any(target_os = "linux", windows))]
@@ -1085,6 +1125,8 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             }
             #[cfg(any(target_os = "linux", windows))]
             {
+                #[cfg(target_os = "linux")]
+                s.transparent.install(transparent);
                 let mixed = s.desktop.is_none();
                 s.mixed_mesh.replace(&cfg, mixed);
             }
@@ -1368,8 +1410,13 @@ mod tests {
             "external-controller":"0.0.0.0:9090", "secret":"fixture-only",
             "rules":["MATCH,DIRECT"]
         }));
-        assert_eq!(warnings.len(), 4);
-        for key in ["tproxy-port", "routing-mark", "dns.listen", "external-controller"] {
+        let unsupported: &[&str] = if cfg!(target_os = "linux") {
+            &["external-controller"]
+        } else {
+            &["tproxy-port", "routing-mark", "dns.listen", "external-controller"]
+        };
+        assert_eq!(warnings.len(), unsupported.len());
+        for &key in unsupported {
             assert!(warnings.iter().any(|w| w["code"] == "unsupported-key"
                 && w["message"].as_str().unwrap().contains(key)));
         }

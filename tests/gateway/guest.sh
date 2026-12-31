@@ -5,11 +5,13 @@ test -f /gateway-fixture
 test "$(cat /proc/1/comm)" = init || test "$(cat /proc/1/comm)" = busybox
 conf=/etc/meowx/fixture.yaml
 core() { /meowx-core -d /etc/meowx -f "$conf" "$@"; }
+if [ "${1-}" != desktop ]; then
 core -v
 core -t
 echo 'tproxy-port: 99990' >/tmp/bad.yaml
 if /meowx-core -d /etc/meowx -f /tmp/bad.yaml -t; then exit 1; fi
 test ! -e /etc/meowx/gateway-selected.json
+fi
 for side in lan wan; do
     /bin/ip link add "$side"0 type veth peer name "$side"1
     /bin/ip link set "$side"1 netns "$side"
@@ -43,6 +45,17 @@ table inet fixture {
     }
 }
 NFT
+if [ "${1-}" = desktop ]; then
+    trap 'cat /origin.log; nft list table inet fixture' EXIT
+    mkdir /tmp/desktop
+    cp "$conf" /tmp/desktop/config.yaml
+    chown -R 65534:65534 /tmp/desktop
+    /desktop-probe unprivileged
+    /desktop-probe
+    test "$(nft list chain inet fixture out | grep -c 'counter packets [1-9]')" -ge 5
+    echo 'Confirmed marked desktop DNS, proxy, direct TCP/UDP and unmarked client output'
+    exit 0
+fi
 start() {
     /meowx-core -d /etc/meowx -f "$conf" >>/gateway.log 2>&1 &
     pid=$!

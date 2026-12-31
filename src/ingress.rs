@@ -25,9 +25,9 @@ impl Network for SystemNet {
     #[cfg(any(target_os="linux", windows))] fn overlay_for(&self, flow:crate::nat::Flow)->Option<String>{ crate::desktop::forced(flow,false) }
     #[cfg(any(target_os="linux",windows))] fn overlay_udp_for(&self,flow:crate::nat::Flow)->Option<String>{crate::desktop::forced(flow,true)}
     fn protect(&self, fd: crate::socket::Handle) -> io::Result<()> {
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        if crate::gateway::active() {
-            return crate::gateway::mark(fd);
+        #[cfg(target_os = "linux")]
+        if crate::linux_proxy::active() {
+            return crate::linux_proxy::mark(fd);
         }
         #[cfg(target_os = "android")]
         if let Some(p) = crate::android::underlying() {
@@ -43,8 +43,8 @@ impl Network for SystemNet {
         #[cfg(target_os="android")]
         if let Some(p)=crate::android::underlying(){return p.resolve6(host).await;}
         #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,true,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V6(v)=ip{Some(v)}else{None}).collect());}
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        if crate::gateway::active() {
+        #[cfg(target_os = "linux")]
+        if crate::linux_proxy::active() {
             return Ok(crate::dns::physical_lookup(host, true, self).await?.into_iter()
                 .filter_map(|ip| if let IpAddr::V6(v) = ip { Some(v) } else { None }).collect());
         }
@@ -65,8 +65,8 @@ impl Network for SystemNet {
             return p.resolve(host).await;
         }
         #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,false,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V4(v)=ip{Some(v)}else{None}).collect());}
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        if crate::gateway::active() {
+        #[cfg(target_os = "linux")]
+        if crate::linux_proxy::active() {
             return Ok(crate::dns::physical_lookup(host, false, self).await?.into_iter()
                 .filter_map(|ip| if let IpAddr::V4(v) = ip { Some(v) } else { None }).collect());
         }
@@ -301,8 +301,8 @@ async fn udp_associate(
     }
     let local=canonical(control.local_addr()?);
     let socket=UdpSocket::bind(SocketAddr::new(local.ip(),0)).await?;
-    #[cfg(all(target_os = "linux", feature = "gateway"))]
-    if crate::gateway::active() {crate::gateway::mark(crate::socket::handle(&socket))?;}
+    #[cfg(target_os = "linux")]
+    if crate::linux_proxy::active() {crate::linux_proxy::mark(crate::socket::handle(&socket))?;}
     // Preserve bursts that arrive while the SOCKS relay is waiting to run.
     let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(crate::udp_batch::RECEIVE_BUFFER);
     let mut ready=vec![5,0,0];

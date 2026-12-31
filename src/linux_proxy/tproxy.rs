@@ -15,21 +15,21 @@ use tokio::{
     sync::Semaphore,
 };
 
-fn transparent(kind: Type, address: SocketAddrV4) -> io::Result<Socket> {
+fn transparent(kind: Type, address: SocketAddrV4, value: u32) -> io::Result<Socket> {
     let socket = Socket::new(Domain::IPV4, kind, None)?;
     socket.set_nonblocking(true)?;
     socket.set_reuse_address(true)?;
     socket.set_ip_transparent_v4(true)?;
-    mark(socket.as_raw_fd())?;
+    super::apply_mark(socket.as_raw_fd(), value)?;
     socket.bind(&address.into())?;
     Ok(socket)
 }
 
-pub(super) fn bind(port: u16) -> io::Result<(TcpListener, UdpSocket)> {
+pub(crate) fn bind(port: u16, value: u32) -> io::Result<(TcpListener, UdpSocket)> {
     let addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-    let tcp = transparent(Type::STREAM, addr)?;
+    let tcp = transparent(Type::STREAM, addr, value)?;
     tcp.listen(1024)?;
-    let udp = transparent(Type::DGRAM, addr)?;
+    let udp = transparent(Type::DGRAM, addr, value)?;
     let yes: libc::c_int = 1;
     // SAFETY: IP_RECVORIGDSTADDR consumes one int, copied during setsockopt.
     let rc = unsafe {
@@ -79,7 +79,7 @@ fn is_local(ip: Ipv4Addr) -> bool {
     })
 }
 
-pub(super) async fn tcp(socket: TcpListener) -> io::Result<()> {
+pub(crate) async fn tcp(socket: TcpListener) -> io::Result<()> {
     let port = socket.local_addr()?.port();
     let limit = Arc::new(Semaphore::new(crate::socket::flow_limit()));
     loop {
@@ -194,7 +194,11 @@ impl Replies {
         let source = endpoint(frame);
         let client = endpoint(&frame[6..]);
         if self.0.get(&source).is_none() {
-            let s = transparent(Type::DGRAM, source)?;
+            let s = transparent(
+                Type::DGRAM,
+                source,
+                super::MARK.load(std::sync::atomic::Ordering::Acquire),
+            )?;
             self.0.insert(source, s);
         }
         self.0
@@ -205,7 +209,7 @@ impl Replies {
     }
 }
 
-pub(super) async fn udp(socket: UdpSocket) -> io::Result<()> {
+pub(crate) async fn udp(socket: UdpSocket) -> io::Result<()> {
     let port = socket.local_addr()?.port();
     let (mut hub, mut returned) = crate::udp::Hub::tproxy(port);
     let mut replies = Replies::default();

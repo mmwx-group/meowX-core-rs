@@ -1,52 +1,33 @@
-//! Headless Linux gateway. Only this binary activates the process-wide egress
-//! mark. Mobile, desktop and library users keep their existing network policy.
+//! Headless Linux gateway. Shares TProxy, DNS and marked sockets with the Linux desktop.
 mod api;
 mod feed;
 pub(crate) use feed::log;
-mod dns;
 mod settings;
-mod tproxy;
+pub(crate) use crate::linux_proxy::accept;
+use crate::linux_proxy::{dns, mark, tproxy};
 
 use self::settings::{Args, Settings};
 use crate::{config::invalid, control, ingress::SystemNet};
 use serde_json::{json, Value};
 use std::{
     io,
-    net::SocketAddr,
-    os::fd::{AsRawFd, BorrowedFd, RawFd},
+    os::fd::AsRawFd,
     process::ExitCode,
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
 };
 use tokio::{
-    net::{TcpListener, TcpStream, UdpSocket},
+    net::{TcpListener, UdpSocket},
     signal::unix::{signal, SignalKind},
     task::JoinSet,
 };
-pub(crate) use tproxy::udp_reply;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static MARK: AtomicU32 = AtomicU32::new(0);
 pub(crate) fn active() -> bool {
     ACTIVE.load(Ordering::Acquire)
 }
-pub(crate) fn mark(fd: RawFd) -> io::Result<()> {
-    let value = MARK.load(Ordering::Relaxed);
-    if value != 0 {
-        // SAFETY: callers own the open socket for this synchronous setsockopt.
-        let socket = unsafe { BorrowedFd::borrow_raw(fd) };
-        socket2::SockRef::from(&socket)
-            .set_mark(value)
-            .map_err(|e| {
-                io::Error::other(format!("SO_MARK={value} failed, check CAP_NET_ADMIN: {e}"))
-            })?;
-    }
-    Ok(())
-}
-
 struct Live {
     args: Args,
     settings: Settings,
@@ -163,18 +144,6 @@ impl Live {
         Ok(())
     }
 }
-pub(crate) async fn accept(server: &TcpListener) -> io::Result<(TcpStream, SocketAddr)> {
-    loop {
-        match server.accept().await {
-            Ok(pair) => return Ok(pair),
-            Err(e) if e.kind() == io::ErrorKind::ConnectionAborted => continue,
-            Err(e) if crate::socket::local_exhaustion(&e) => {
-                tokio::time::sleep(Duration::from_millis(250)).await
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
 async fn serve(live: Live) -> io::Result<()> {
     let mut term = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -183,7 +152,7 @@ async fn serve(live: Live) -> io::Result<()> {
     crate::observe::logging(true);
     let mut tasks: JoinSet<io::Result<()>> = JoinSet::new();
     let tp = if settings.tproxy > 0 {
-        Some(tproxy::bind(settings.tproxy)?)
+        Some(tproxy::bind(settings.tproxy, settings.mark)?)
     } else {
         None
     };
@@ -272,7 +241,7 @@ fn run() -> io::Result<()> {
         );
         return Ok(());
     }
-    MARK.store(live.settings.mark, Ordering::Relaxed);
+    crate::linux_proxy::set_mark(live.settings.mark);
     ACTIVE.store(true, Ordering::Release);
     crate::dns::set_servers(&live.settings.bootstrap);
     let result = control::RT.block_on(serve(live));

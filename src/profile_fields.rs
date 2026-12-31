@@ -144,13 +144,14 @@ pub(crate) fn gateway_warnings(raw: &Value, warnings: &mut Vec<Value>) {
             warnings.push(json!({"code":"unsupported-key","node":node,"message":message}));
         }
     };
-    if active(&raw["tproxy-port"]) {
+    let linux_proxy = cfg!(target_os = "linux") && active(&raw["tproxy-port"]);
+    if !linux_proxy && active(&raw["tproxy-port"]) {
         warn("顶层", "tproxy-port 不生效，客户端不会监听透明代理的 TCP 或 UDP 流量");
     }
-    if active(&raw["routing-mark"]) {
+    if !linux_proxy && active(&raw["routing-mark"]) {
         warn("顶层", "routing-mark 不生效，出站连接不会设置 SO_MARK，依赖该标记的网关可能发生路由循环");
     }
-    if raw["dns"]["enable"] != false && active(&raw["dns"]["listen"]) {
+    if !linux_proxy && raw["dns"]["enable"] != false && active(&raw["dns"]["listen"]) {
         warn("dns", "dns.listen 不会启动独立的 TCP 或 UDP DNS 服务，无法作为 AdGuard Home 的上游");
     }
     if active(&raw["external-controller"]) {

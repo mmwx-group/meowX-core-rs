@@ -75,8 +75,8 @@ pub trait Network: Clone + Send + Sync + 'static {
     fn overlay_udp_for(&self, _flow:Flow)->Option<String>{None}
     fn protect(&self, fd: crate::socket::Handle) -> io::Result<()>;
     fn protect_to(&self,fd:crate::socket::Handle,ip:std::net::IpAddr)->io::Result<()>{
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
-        if crate::gateway::active() {return self.protect(fd)}
+        #[cfg(target_os = "linux")]
+        if crate::linux_proxy::active() {return self.protect(fd)}
         #[cfg(any(target_os="linux",windows))]
         if ip.is_loopback(){return Ok(())}
         let _=ip;self.protect(fd)

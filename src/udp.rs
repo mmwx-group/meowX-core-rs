@@ -112,7 +112,7 @@ pub(crate) struct Datagram {
 enum Inbound {
     Carrier(std::net::SocketAddr),
     NamedCarrier,
-    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    #[cfg(target_os = "linux")]
     TProxy(u16),
     Tun {
         mtu: usize,
@@ -130,8 +130,8 @@ impl Inbound {
     fn frames(self, flow: Flow, body: &[u8]) -> Vec<Vec<u8>> {
         match self {
             Self::Carrier(_) | Self::NamedCarrier => vec![body.to_vec()],
-            #[cfg(all(target_os = "linux", feature = "gateway"))]
-            Self::TProxy(_) => vec![crate::gateway::udp_reply(flow, body)],
+            #[cfg(target_os = "linux")]
+            Self::TProxy(_) => vec![crate::linux_proxy::tproxy::udp_reply(flow, body)],
             Self::Tun { mtu } => response(flow, body, 65535)
                 .map_or_else(Vec::new, |ip| crate::ipv4_fragments::split(ip, mtu)),
             Self::V6 {dst,socks:true,..} => {
@@ -492,7 +492,7 @@ impl Hub {
     pub fn new(mtu: usize) -> (Self, mpsc::Receiver<Vec<u8>>) {
         Self::with_inbound(Inbound::Tun { mtu })
     }
-    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    #[cfg(target_os = "linux")]
     pub(crate) fn tproxy(port: u16) -> (Self, mpsc::Receiver<Vec<u8>>) {
         Self::with_inbound(Inbound::TProxy(port))
     }
@@ -537,7 +537,7 @@ impl Hub {
         };
         let mut facts =
             crate::flow_context::Facts::new(crate::flow_context::source(flow.src.into()), flow.dst.into(), true, kind);
-        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        #[cfg(target_os = "linux")]
         if let Inbound::TProxy(port) = self.inbound {
             facts.inbound = "TProxy";
             facts.port = port;
@@ -837,7 +837,7 @@ impl Hub {
             return;
         }
         let limit = match inbound {
-            #[cfg(all(target_os = "linux", feature = "gateway"))]
+            #[cfg(target_os = "linux")]
             Inbound::TProxy(_) => crate::socket::flow_limit().min(8192),
             _ => 256,
         };
@@ -853,7 +853,7 @@ impl Hub {
                 decision,
                 match inbound {
                     Inbound::Socks | Inbound::V6 { socks: true, .. } => "Socks5",
-                    #[cfg(all(target_os = "linux", feature = "gateway"))]
+                    #[cfg(target_os = "linux")]
                     Inbound::TProxy(_) => "TProxy",
                     _ => "Tun",
                 },

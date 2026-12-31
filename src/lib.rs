@@ -41,6 +41,8 @@ mod fake_ip;
 mod firewall;
 #[cfg(all(target_os = "linux", feature = "gateway"))]
 pub mod gateway;
+#[cfg(target_os = "linux")]
+mod linux_proxy;
 mod geodata;
 mod group_health;
 mod chain_health;

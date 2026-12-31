@@ -7,11 +7,29 @@ MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux
 
 新改动请提交到本仓库。旧版本引用的 [meowX-rust-core](https://github.com/mmwx-group/meowX-rust-core) 仍可用于检出对应源码。许可证为 GPL-3.0，详见文末。
 
+## Linux 桌面 TProxy
+
+普通 Linux 桌面动态库已支持 IPv4 TCP 和 UDP 透明代理，无需为桌面端开启 `gateway`。在「内核配置 → 通用 → 端口 → 更多」填写 TProxy 端口，0 表示关闭。使用前先关闭 TUN。内核不会创建或清除 nftables 和策略路由，系统必须正确配置透明代理权限和出站标记豁免。订阅中的端口会由客户端本地设置覆盖。
+
+以下是桌面动态库收到的运行配置示例。启用 TProxy 后默认使用十进制 666。已有规则使用其他标记时请同步配置 `routing-mark`，更改标记前先停止代理。原防火墙负责决定接管哪些请求。
+
+```yaml
+tproxy-port: 9888
+routing-mark: 666
+tun:
+  enable: false
+dns:
+  enable: true
+  listen: 127.0.0.1:1054
+```
+
+DNS 监听随 TProxy 开关，仅在 DNS 开启且指定地址时生效，支持 TCP 和 UDP。关闭「允许局域网」时通配地址将收窄到回环。若以 AdGuard Home 为前置 DNS，需提供独立可达的上游，避免互相转发。启动失败会返回具体的权限或端口错误。修改透明端口时先检查新端口，绑定失败时旧端口继续服务。桌面模式不启动独立网关的外部控制接口。
+
 ## Linux 独立网关
 
 使用 `cargo build --locked --release --features gateway --bin meowx-core` 编译。网关入口提供 IPv4 TCP/UDP TProxy、Linux SO_MARK、独立 TCP/UDP DNS、常用 REST API 和实时流量接口，可用 `meowx-core -t -d /etc/meowx -f /etc/meowx/config.yaml` 在原服务运行期间预检。替换步骤、AdGuard Home 接法、权限与限制见[网关说明](packaging/gateway/README.md)。
 
-网关通过独立二进制启动。原有 Android、Windows 和 Linux 桌面客户端继续使用各自的 TUN 和混合代理入口。客户端的配置诊断仅描述应用进程中未启动的网关功能。
+网关通过独立二进制启动。仅 Linux 启用透明代理监听。Android 与 Windows 继续使用各自的 TUN 和混合代理入口。
 
 ## Android 隧道与 UDP
 

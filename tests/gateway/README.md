@@ -14,3 +14,9 @@
 客户机把 LAN 的 10.23.4.2 和本机客户端的请求送到 WAN 的 192.0.2.2。不开启 IP 转发，测试依赖透明转发才能连到对端。防火墙的接管标记为 1，出站豁免标记为 666。测试检查真实数据、UDP 回复源、HTTP CONNECT、代理组切换、重载失败时的配置保留、HTTP / SOCKS 入口、REST 鉴权、WebSocket 流量、两种 DNS 布局、DoH 和不同出站的标记计数。DoH 的测试证书由每次启动的模拟服务现场生成。
 
 测试文件中的令牌和地址只供该隔离测试环境使用。系统服务的预检、切换、手动和自动回退还需要带 systemd 的独立环境。
+
+## Linux 桌面客户端
+
+另起一个同样的无外网客户机测试常规动态库。编译库时只用 `cargo build --locked --release --lib --target <目标>`。用目标架构的 C 编译器将 `desktop.c` 与 `-lmeow_rust_tunnel` 链接，在客户机中放置 `/lib/libmeow_rust_tunnel.so` 及 `/desktop-probe`。先按上文放好通用测试夹具，启动脚本以 `sh /test.sh desktop` 执行。
+
+测试程序使用与 Flutter 客户端相同的 meow_action 和 meow_free 函数。它先在非特权用户下确认权限错误不会残留监听，再验证真实 nftables 接管的本机及局域网请求、UDP 原始目标和回包、DNS、出站标记、端口切换、占用冲突、TUN 互斥、20 次无间隔重启以及最终退出。预期出现 `Desktop TProxy FFI PASS`，并核对 nftables 计数。

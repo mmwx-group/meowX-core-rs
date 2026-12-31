@@ -386,7 +386,26 @@ struct Names {
     order: std::collections::VecDeque<IpAddr>,
 }
 static NAMES: LazyLock<RwLock<Names>> = LazyLock::new(Default::default);
-static SERVERS: LazyLock<RwLock<Vec<std::net::SocketAddr>>> = LazyLock::new(Default::default);
+// Network changes may arrive while the desktop owns a TProxy listener.
+// Keep the latest physical servers so disabling it restores normal resolution.
+#[derive(Default)]
+struct Servers {
+    system: Vec<std::net::SocketAddr>,
+    #[cfg(target_os = "linux")]
+    transparent: Option<Vec<std::net::SocketAddr>>,
+}
+impl Servers {
+    fn effective(&self) -> &[std::net::SocketAddr] {
+        #[cfg(target_os = "linux")]
+        if let Some(servers) = &self.transparent { return servers; }
+        &self.system
+    }
+}
+static SERVERS: LazyLock<RwLock<Servers>> = LazyLock::new(Default::default);
+#[cfg(target_os = "linux")]
+pub(crate) fn transparent_servers(list: Option<&str>) {
+    SERVERS.write().unwrap().transparent = list.map(|s| s.split(',').filter_map(address).collect());
+}
 pub fn clear() {
     let mut n = NAMES.write().unwrap();
     n.map.clear();
@@ -404,10 +423,10 @@ pub fn remembered(ip: IpAddr) -> Option<String> {
 pub fn set_servers(s: &str) -> bool {
     let next = s.split([',', ' ']).filter_map(address).collect::<Vec<_>>();
     let mut servers = SERVERS.write().unwrap();
-    if *servers == next {
+    if servers.system == next {
         return false;
     }
-    *servers = next;
+    servers.system = next;
     true
 }
 fn address(s: &str) -> Option<std::net::SocketAddr> {
@@ -647,7 +666,7 @@ fn expand(configured: &[String]) -> Vec<String> {
     for entry in configured.iter().filter(|e| supported(e)) {
         if is_system(entry) {
             let fragment=entry.split_once('#').map(|(_,f)|format!("#{f}")).unwrap_or_default();
-            servers.extend(SERVERS.read().unwrap().iter().map(|s|format!("{s}{fragment}")));
+            servers.extend(SERVERS.read().unwrap().effective().iter().map(|s|format!("{s}{fragment}")));
         } else {
             servers.push(entry.clone());
         }
@@ -691,9 +710,9 @@ async fn plain_exchange(endpoint: &str, q: &[u8], net: &impl Network) -> io::Res
     params.reply(framed(&mut tcp_socket(dest.ip(), net)?.connect(dest).await?, q).await?)
 }
 
-#[cfg(any(windows, all(target_os = "linux", feature = "gateway")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) async fn physical_lookup(host:&str,v6:bool,net:&impl Network)->io::Result<Vec<IpAddr>>{
-    let servers=SERVERS.read().unwrap().clone();
+    let servers=SERVERS.read().unwrap().effective().to_vec();
     let query=build_query(host,if v6{28}else{1}).ok_or(invalid("invalid DNS name"))?;
     for s in servers {
         if let Ok(Ok(reply))=tokio::time::timeout(Duration::from_secs(3),plain_exchange(&s.to_string(),&query,net)).await{
@@ -1650,7 +1669,7 @@ async fn resolve_answer(cfg: &Config, owner: Option<&Arc<Config>>, query: &[u8],
     let configured = matched.unwrap_or(&cfg.dns_servers.nameserver);
     let mut servers = expand(configured);
     if servers.is_empty() && configured.is_empty() {
-        servers.extend(SERVERS.read().unwrap().iter().map(ToString::to_string));
+        servers.extend(SERVERS.read().unwrap().effective().iter().map(ToString::to_string));
     }
     let mut epoch = NETWORK_EPOCH.subscribe();
     let generation = *epoch.borrow();
@@ -1904,6 +1923,7 @@ pub(crate) async fn direct6(
         servers = SERVERS
             .read()
             .unwrap()
+            .effective()
             .iter()
             .map(ToString::to_string)
             .collect();
