@@ -9,6 +9,7 @@
 //! - `DATA + END` tail coalescing and `SERVER_CAPS` idle negotiation
 //! - Anti-bit-flip `24..=300B` inner TLS 1.3 alert teardown gated on `down_bytes == last_alert_down`
 //! - Warm lane pool with pre-write stale-lane retry and dial failure backoff
+pub(crate) mod native_udp;
 use crate::inner_tls::{MiuScan, MiuStreamState};
 use crate::miu_wire::*;
 use crate::{

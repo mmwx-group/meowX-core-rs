@@ -109,7 +109,7 @@ fn ipv4(bytes: &[u8]) -> SocketAddrV4 {
 }
 
 impl Codec {
-    fn encode(
+    pub(crate) fn encode(
         self,
         buf: &mut Vec<u8>,
         first: bool,
@@ -169,7 +169,7 @@ impl Codec {
         Ok(())
     }
 
-    async fn receive(
+    pub(crate) async fn receive(
         self,
         input: &mut (impl AsyncRead + Unpin),
         buf: &mut Vec<u8>,
@@ -285,12 +285,17 @@ pub(crate) async fn run<N: crate::relay::Network>(
         sync::watch,
         time::{timeout, Duration},
     };
+    let proxy = &cfg.proxies[index];
+    if proxy.kind == Kind::Miu && codec == Codec::Uot {
+        if crate::miu::native_udp::Native::eligible(proxy) {
+            return crate::miu::native_udp::Native::run(cfg, net, proxy, association, outbound).await;
+        }
+    }
     let endpoint = association.endpoint;
     let (client, inner) = duplex(65536);
     let (r, mut w) = split(client);
     let mut r = BufReader::new(r);
     let (touched, mut activity) = watch::channel(());
-    let proxy = &cfg.proxies[index];
     let max_payload = match (codec, proxy.kind, proxy.version) {
         (Codec::Snell, _, Some(4 | 5)) => 16383 - 9,
         (Codec::Snell, _, _) => 65535 - 9,
