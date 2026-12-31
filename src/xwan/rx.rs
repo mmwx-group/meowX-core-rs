@@ -30,6 +30,31 @@ pub struct Receiver {
     behind: bool,
 }
 
+// 首个缺口可能让其他流已经读完的数据一直留在纠错窗口里。
+// 新收齐一块时，每侧最多看两倍跨度。只有距新块不超过一个跨度的
+// 块可能刚满足条件，每块只释放一次。两边各留一整个最大校验跨度，
+// 后来的校验凡是涉及已释放块都不可能再覆盖缺口。
+fn retire_interior(ahead: &VecDeque<u64>, first: i64, at: usize, decoder: &mut fec::Decoder) {
+    const MARGIN: usize = ((MAX_SPAN + BLOCK - 1) / BLOCK) as usize;
+    if ahead.len() <= 2 * MARGIN {
+        return;
+    }
+    let mut lo = at;
+    let mut hi = at + 1;
+    while lo > at.saturating_sub(2 * MARGIN) && ahead[lo - 1] == u64::MAX {
+        lo -= 1;
+    }
+    while hi < ahead.len().min(at + 1 + 2 * MARGIN) && ahead[hi] == u64::MAX {
+        hi += 1;
+    }
+    if hi - lo > 2 * MARGIN {
+        decoder.retire(
+            (first + (lo + MARGIN) as i64) * BLOCK,
+            (first + (hi - MARGIN) as i64) * BLOCK,
+        );
+    }
+}
+
 impl Receiver {
     pub fn new(now: Instant, deliver: Deliver) -> Self {
         Self {
@@ -56,6 +81,10 @@ impl Receiver {
             self.decoder.forget();
         }
         self.behind = behind;
+    }
+
+    pub(super) fn can_pack_more(&self) -> bool {
+        !self.behind && self.tracker.loss == 0 && self.high == self.base
     }
 
     fn word(&self, block: i64) -> u64 {
@@ -131,7 +160,11 @@ impl Receiver {
                 if self.ahead.len() < distance {
                     self.ahead.resize(distance, 0);
                 }
-                self.ahead[distance - 1] |= bit;
+                let at = distance - 1;
+                self.ahead[at] |= bit;
+                if self.ahead[at] == u64::MAX {
+                    retire_interior(&self.ahead, self.base / BLOCK + 1, at, &mut self.decoder);
+                }
             }
             self.high = self.high.max(id + 1);
             result = result.and((self.deliver)(symbol));
@@ -266,6 +299,26 @@ mod tests {
     }
 
     #[test]
+    fn packing_waits_for_clean_delivery_and_falls_back_on_holes_or_lag() {
+        let now = Instant::now();
+        let mut rx = Receiver::new(now, Box::new(|_| Ok(())));
+        assert!(!rx.can_pack_more());
+        rx.tracker.loss = 0;
+        rx.take(original(0), now).unwrap();
+        assert!(rx.can_pack_more());
+        rx.take(original(2), now).unwrap();
+        assert!(!rx.can_pack_more());
+        rx.take(original(1), now).unwrap();
+        assert!(rx.can_pack_more());
+        rx.hurry(true);
+        assert!(!rx.can_pack_more());
+        rx.hurry(false);
+        assert!(rx.can_pack_more());
+        rx.tracker.loss = 1;
+        assert!(!rx.can_pack_more());
+    }
+
+    #[test]
     fn only_reordering_across_blocks_allocates_the_bitmap() {
         let now = Instant::now();
         let mut rx = Receiver::new(now, Box::new(|_| Ok(())));
@@ -307,5 +360,31 @@ mod tests {
         assert_eq!(clean[1], 0);
         assert!(clean[28..].iter().all(|b| *b == 0));
         assert_eq!(rx.report_holes.as_ptr(), ptr);
+    }
+
+    #[test]
+    fn a_late_middle_block_releases_only_protected_interior() {
+        let now = Instant::now();
+        let mut rx = Receiver::new(now, Box::new(|_| Ok(())));
+        let end = 4 * MAX_SPAN + 2 * BLOCK;
+        let mid = BLOCK + 2 * MAX_SPAN;
+        for id in (1..end).rev().filter(|&id| id != mid) {
+            rx.take(original(id), now).unwrap();
+        }
+        assert_eq!(rx.decoder.retired_count(), 0);
+        rx.take(original(mid), now).unwrap();
+        assert_eq!(rx.decoder.retired_count(), (2 * MAX_SPAN + BLOCK) as usize);
+        assert_eq!(rx.holes().collect::<Vec<_>>(), vec![(0, 1)]);
+        // 迟到校验只涉及已齐区间，不能把已释放数据当作新缺口。
+        for span in [MAX_SPAN as u64, 1024] {
+            let head = 0x40u64 << 48 | (end as u64 + span) << 28 | (mid as u64) << 10 | (span - 1);
+            let mut b = head.to_be_bytes()[1..].to_vec();
+            b.push(0);
+            rx.take(b.into(), now).unwrap();
+            assert_eq!(rx.holes().collect::<Vec<_>>(), vec![(0, 1)]);
+        }
+        rx.take(original(0), now).unwrap();
+        assert_eq!((rx.base, rx.high), (end, end));
+        assert_eq!(rx.decoder.retired_count(), 0);
     }
 }

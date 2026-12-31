@@ -327,7 +327,12 @@ impl Session {
         session
             .link
             .spawn_io(receive(quic.clone(), tx, session.udp.clone()));
-        tokio::spawn(decode(quic.clone(), rx, session.inbox.clone()));
+        tokio::spawn(decode(
+            quic.clone(),
+            rx,
+            session.inbox.clone(),
+            session.link.xwan_batch.clone(),
+        ));
         let (wr, rr) = quic.open_bi().await.map_err(io::Error::other)?;
         tokio::spawn(allow(quic.clone(), wr, rr, session.inbox.clone()));
         Ok(Ok(session))
@@ -368,7 +373,12 @@ impl Drop for Engine {
     }
 }
 
-async fn decode(quic: Connection, mut input: mpsc::Receiver<(Bytes, Instant)>, inbox: Arc<Inbox>) {
+async fn decode(
+    quic: Connection,
+    mut input: mpsc::Receiver<(Bytes, Instant)>,
+    inbox: Arc<Inbox>,
+    packing: std::sync::Weak<batch::Batch>,
+) {
     let deliver = Box::new({
         let inbox = inbox.clone();
         move |symbol| inbox.symbol(symbol)
@@ -379,13 +389,16 @@ async fn decode(quic: Connection, mut input: mpsc::Receiver<(Bytes, Instant)>, i
         error: None,
     };
     let mut rx = rx::Receiver::new(Instant::now(), deliver);
-    let mut batch = Vec::new();
+    // 收包和解码各自保留调度机会。复用一批的空间，避免首次突发时反复扩容。
+    const DECODE_BATCH: usize = 64;
+    let mut batch = Vec::with_capacity(DECODE_BATCH);
     let mut tick = tokio::time::interval(Duration::from_millis(4));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut ticking = false;
+    let mut clear = false;
     loop {
         tokio::select! {
-            n = input.recv_many(&mut batch, 64) => {
+            n = input.recv_many(&mut batch, DECODE_BATCH) => {
                 if n == 0 {
                     return;
                 }
@@ -398,6 +411,14 @@ async fn decode(quic: Connection, mut input: mpsc::Receiver<(Bytes, Instant)>, i
                             engine.error = Some(e);
                             return;
                         }
+                    }
+                }
+                // 有丢包、待补的缺口或解码积压时，小块更快释放。只在状态变化时同步。
+                let next = rx.can_pack_more() && input.len() < DECODE_BATCH;
+                if next != clear {
+                    clear = next;
+                    if let Some(socket) = packing.upgrade() {
+                        socket.set_clear(clear);
                     }
                 }
                 engine.inbox.wake();

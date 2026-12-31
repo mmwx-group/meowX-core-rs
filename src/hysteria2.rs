@@ -49,6 +49,7 @@ pub(crate) struct Link {
     hop: Option<tokio::task::JoinHandle<()>>,
     parent: Option<usize>,
     _endpoint: Endpoint,
+    pub(crate) xwan_batch: std::sync::Weak<crate::xwan::batch::Batch>,
     _http3: h3::client::SendRequest<h3_quinn::OpenStreams, bytes::Bytes>,
     pub(crate) quic: Connection,
     /// 最早一个还没有回音的请求：什么时候发的，当时收到过多少个确认
@@ -215,10 +216,10 @@ impl Link {
         let socket = node.hy_options
             .socket(net, cfg, parent, logical, first, rate.clone(), &*io, false)
             .await?;
-        let socket = if matches!(node.kind, crate::config::Kind::Xwan) {
+        let (socket, xwan_batch) = if matches!(node.kind, crate::config::Kind::Xwan) {
             crate::xwan::batch::wrap(socket)
         } else {
-            socket
+            (socket, std::sync::Weak::new())
         };
         let mut ep = Endpoint::new_with_abstract_socket(Default::default(), None, socket, io.clone())?;
         let mut config = tls.config().clone();
@@ -268,6 +269,7 @@ impl Link {
                 hop,
                 parent,
                 _endpoint: ep,
+                xwan_batch,
                 _http3: sender,
                 quic,
                 asked: Default::default(),

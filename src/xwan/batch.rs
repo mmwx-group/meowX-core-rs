@@ -8,25 +8,47 @@ use std::{
     io::{self, IoSliceMut},
     net::SocketAddr,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, Ordering::Relaxed},
+        Arc, Weak,
+    },
     task::{Context, Poll},
 };
 
 /// 短切片可能被未读流持有。限制共享粒度，不增加 Quinn 预先分配的收包空间。
-const MAX_BATCH: usize = 4;
+const MAX_BATCH: usize = 8;
+
+// 只扩展已有大量包的批次，避免零散收包时持有更大的块。
+fn batch_limit(n: usize, segments: usize, clear: bool) -> usize {
+    segments.min(if clear && n >= 16 { MAX_BATCH } else { 4 })
+}
 
 #[derive(Debug)]
-struct Batch {
+pub(crate) struct Batch {
+    clear: AtomicBool,
     socket: Arc<dyn AsyncUdpSocket>,
     limit: usize,
 }
 
-pub(crate) fn wrap(socket: Arc<dyn AsyncUdpSocket>) -> Arc<dyn AsyncUdpSocket> {
+impl Batch {
+    pub(super) fn set_clear(&self, clear: bool) {
+        self.clear.store(clear, Relaxed);
+    }
+}
+
+// 解码任务只留弱引用，不延长底层套接字和端口的生命周期。
+pub(crate) fn wrap(socket: Arc<dyn AsyncUdpSocket>) -> (Arc<dyn AsyncUdpSocket>, Weak<Batch>) {
     let limit = socket.max_receive_segments().min(MAX_BATCH);
     if limit < 2 {
-        return socket;
+        return (socket, Weak::new());
     }
-    Arc::new(Batch { socket, limit })
+    let batch = Arc::new(Batch {
+        socket,
+        limit,
+        clear: AtomicBool::new(false),
+    });
+    let feedback = Arc::downgrade(&batch);
+    (batch, feedback)
 }
 
 fn pack(bufs: &mut [IoSliceMut<'_>], meta: &mut [RecvMeta], limit: usize) -> usize {
@@ -78,7 +100,11 @@ impl AsyncUdpSocket for Batch {
         Poll::Ready(Ok(if n < 2 {
             n
         } else {
-            pack(bufs, &mut meta[..n], self.limit)
+            pack(
+                bufs,
+                &mut meta[..n],
+                batch_limit(n, self.limit, self.clear.load(Relaxed)),
+            )
         }))
     }
     fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -138,6 +164,26 @@ mod tests {
             &[2378, 40, 2444, 2378],
         );
     }
+    #[test]
+    fn larger_groups_require_a_busy_socket_and_room() {
+        let m = RecvMeta {
+            len: 1189,
+            stride: 1189,
+            ..Default::default()
+        };
+        assert_eq!(batch_limit(15, 8, true), 4);
+        assert_eq!(batch_limit(16, 3, true), 3);
+        assert_eq!(batch_limit(16, 64, true), 8);
+        assert_eq!(batch_limit(32, 64, false), 4);
+        check(
+            vec![m; 17],
+            12288,
+            batch_limit(17, 8, true),
+            &[9512, 9512, 1189],
+        );
+        check(vec![m; 16], 5000, batch_limit(16, 8, true), &[4756; 4]);
+    }
+
     #[test]
     fn never_merge_different_metadata() {
         let m = RecvMeta {
