@@ -112,6 +112,8 @@ pub(crate) struct Datagram {
 enum Inbound {
     Carrier(std::net::SocketAddr),
     NamedCarrier,
+    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    TProxy(u16),
     Tun {
         mtu: usize,
     },
@@ -128,6 +130,8 @@ impl Inbound {
     fn frames(self, flow: Flow, body: &[u8]) -> Vec<Vec<u8>> {
         match self {
             Self::Carrier(_) | Self::NamedCarrier => vec![body.to_vec()],
+            #[cfg(all(target_os = "linux", feature = "gateway"))]
+            Self::TProxy(_) => vec![crate::gateway::udp_reply(flow, body)],
             Self::Tun { mtu } => response(flow, body, 65535)
                 .map_or_else(Vec::new, |ip| crate::ipv4_fragments::split(ip, mtu)),
             Self::V6 {dst,socks:true,..} => {
@@ -488,6 +492,10 @@ impl Hub {
     pub fn new(mtu: usize) -> (Self, mpsc::Receiver<Vec<u8>>) {
         Self::with_inbound(Inbound::Tun { mtu })
     }
+    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    pub(crate) fn tproxy(port: u16) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        Self::with_inbound(Inbound::TProxy(port))
+    }
     pub fn socks() -> (Self, mpsc::Receiver<Vec<u8>>) {
         Self::with_inbound(Inbound::Socks)
     }
@@ -529,6 +537,11 @@ impl Hub {
         };
         let mut facts =
             crate::flow_context::Facts::new(crate::flow_context::source(flow.src.into()), flow.dst.into(), true, kind);
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        if let Inbound::TProxy(port) = self.inbound {
+            facts.inbound = "TProxy";
+            facts.port = port;
+        }
         if matches!(self.inbound, Inbound::Socks) {
             let _ = crate::flow_context::INBOUND.try_with(|parent| {
                 facts.port = parent.port;
@@ -773,7 +786,8 @@ impl Hub {
             }
         };
         let direct_fake = fake && matches!(relay, Relay::Direct);
-        let shared = !matches!(inbound, Inbound::Carrier(_) | Inbound::NamedCarrier)
+        // A transparent reply must be tied to a destination requested by this client.
+        let shared = matches!(inbound, Inbound::Tun { .. } | Inbound::Socks)
             && v6.is_none()
             && (direct_fake
                 || (!fake
@@ -822,7 +836,12 @@ impl Hub {
             let _ = tx.try_send(packet);
             return;
         }
-        if self.connections.len() >= 256 {
+        let limit = match inbound {
+            #[cfg(all(target_os = "linux", feature = "gateway"))]
+            Inbound::TProxy(_) => crate::socket::flow_limit().min(8192),
+            _ => 256,
+        };
+        if self.connections.len() >= limit {
             return;
         }
         let (src, dst) = v6.map(|(s,d)|(s.into(),d.into())).unwrap_or((flow.src.into(),flow.dst.into()));
@@ -832,10 +851,11 @@ impl Hub {
                 dst,
                 cfg,
                 decision,
-                if matches!(inbound, Inbound::Socks | Inbound::V6 { socks: true, .. }) {
-                    "Socks5"
-                } else {
-                    "Tun"
+                match inbound {
+                    Inbound::Socks | Inbound::V6 { socks: true, .. } => "Socks5",
+                    #[cfg(all(target_os = "linux", feature = "gateway"))]
+                    Inbound::TProxy(_) => "TProxy",
+                    _ => "Tun",
                 },
                 &host,
                 "udp",

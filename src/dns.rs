@@ -521,7 +521,7 @@ async fn framed(stream: &mut dyn crate::transport::Stream, q: &[u8]) -> io::Resu
 }
 
 /// 只有头与问题段的应答（`rcode` = 0 空应答 / 1 FORMERR / 2 SERVFAIL）。`end` 是问题段末尾；问题段解析不了时传 12，只回头部
-fn header_reply(query: &[u8], end: usize, rcode: u8) -> Vec<u8> {
+pub(crate) fn header_reply(query: &[u8], end: usize, rcode: u8) -> Vec<u8> {
     let end = end.min(query.len()).max(12.min(query.len()));
     let mut out = query[..end].to_vec();
     out.resize(end.max(12), 0);
@@ -549,7 +549,7 @@ pub fn fit_udp(reply: Vec<u8>, query: &[u8], limit: usize) -> Vec<u8> {
 }
 
 /// 拼一个递归查询（`kind` = 1 A / 28 AAAA）
-fn build_query(host: &str, kind: u16) -> Option<Vec<u8>> {
+pub(crate) fn build_query(host: &str, kind: u16) -> Option<Vec<u8>> {
     let id = (std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos()) as u16)
@@ -691,7 +691,7 @@ async fn plain_exchange(endpoint: &str, q: &[u8], net: &impl Network) -> io::Res
     params.reply(framed(&mut tcp_socket(dest.ip(), net)?.connect(dest).await?, q).await?)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, all(target_os = "linux", feature = "gateway")))]
 pub(crate) async fn physical_lookup(host:&str,v6:bool,net:&impl Network)->io::Result<Vec<IpAddr>>{
     let servers=SERVERS.read().unwrap().clone();
     let query=build_query(host,if v6{28}else{1}).ok_or(invalid("invalid DNS name"))?;

@@ -82,7 +82,7 @@ def shipped_packages():
     for target in TARGETS:
         meta = json.loads(subprocess.check_output(
             ["cargo", "metadata", "--offline", "--locked", "--format-version", "1",
-             "--filter-platform", target], cwd=ROOT))
+             "--filter-platform", target] + (["--features", "gateway"] if target.endswith("linux-gnu") else []), cwd=ROOT))
         nodes = {n["id"]: n for n in meta["resolve"]["nodes"]}
         packages = {p["id"]: p for p in meta["packages"]}
         todo, seen = [meta["resolve"]["root"]], set()

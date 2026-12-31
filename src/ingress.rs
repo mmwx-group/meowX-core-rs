@@ -25,6 +25,10 @@ impl Network for SystemNet {
     #[cfg(any(target_os="linux", windows))] fn overlay_for(&self, flow:crate::nat::Flow)->Option<String>{ crate::desktop::forced(flow,false) }
     #[cfg(any(target_os="linux",windows))] fn overlay_udp_for(&self,flow:crate::nat::Flow)->Option<String>{crate::desktop::forced(flow,true)}
     fn protect(&self, fd: crate::socket::Handle) -> io::Result<()> {
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        if crate::gateway::active() {
+            return crate::gateway::mark(fd);
+        }
         #[cfg(target_os = "android")]
         if let Some(p) = crate::android::underlying() {
             return p.protect(fd);
@@ -39,6 +43,11 @@ impl Network for SystemNet {
         #[cfg(target_os="android")]
         if let Some(p)=crate::android::underlying(){return p.resolve6(host).await;}
         #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,true,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V6(v)=ip{Some(v)}else{None}).collect());}
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        if crate::gateway::active() {
+            return Ok(crate::dns::physical_lookup(host, true, self).await?.into_iter()
+                .filter_map(|ip| if let IpAddr::V6(v) = ip { Some(v) } else { None }).collect());
+        }
         let addresses=tokio::net::lookup_host((host,0)).await?;
         Ok(addresses.filter_map(|s|match s.ip(){std::net::IpAddr::V6(v)=>Some(v),_=>None}).collect())
     }
@@ -56,6 +65,11 @@ impl Network for SystemNet {
             return p.resolve(host).await;
         }
         #[cfg(windows)] if crate::desktop::strict_dns() {return Ok(crate::dns::physical_lookup(host,false,self).await?.into_iter().filter_map(|ip|if let std::net::IpAddr::V4(v)=ip{Some(v)}else{None}).collect());}
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        if crate::gateway::active() {
+            return Ok(crate::dns::physical_lookup(host, false, self).await?.into_iter()
+                .filter_map(|ip| if let IpAddr::V4(v) = ip { Some(v) } else { None }).collect());
+        }
         let addresses = tokio::net::lookup_host((host, 0)).await?;
         Ok(addresses
             .filter_map(|s| match s {
@@ -287,6 +301,8 @@ async fn udp_associate(
     }
     let local=canonical(control.local_addr()?);
     let socket=UdpSocket::bind(SocketAddr::new(local.ip(),0)).await?;
+    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    if crate::gateway::active() {crate::gateway::mark(crate::socket::handle(&socket))?;}
     // Preserve bursts that arrive while the SOCKS relay is waiting to run.
     let _ = socket2::SockRef::from(&socket).set_recv_buffer_size(crate::udp_batch::RECEIVE_BUFFER);
     let mut ready=vec![5,0,0];
@@ -340,6 +356,25 @@ async fn udp_associate(
         }
     }
 }
+#[cfg(all(target_os = "linux", feature = "gateway"))]
+pub(crate) async fn explicit_listener(listener: TcpListener, policy: tokio::sync::watch::Receiver<Arc<Policy>>, socks:bool) -> io::Result<()> {
+    let limit=Arc::new(tokio::sync::Semaphore::new(crate::socket::flow_limit()));
+    loop {
+        let permit = limit.clone().acquire_owned().await.unwrap();
+        let (stream,addr) = crate::gateway::accept(&listener).await?;
+        let src = canonical(addr);
+        let policy = policy.borrow().clone();
+        if !policy.admitted(src.ip()) { continue }
+        tokio::spawn(async move {
+            let _permit=permit;
+            let mut first=[0];
+            if matches!(timeout(Duration::from_secs(10),stream.peek(&mut first)).await,Ok(Ok(1))) && (first[0]==5)==socks {
+                let _ = serve(stream,src,policy).await;
+            }
+        });
+    }
+}
+
 async fn serve(mut client: TcpStream, src: SocketAddr, policy: Arc<Policy>) -> io::Result<()> {
     let auth = if policy.skip_auth.iter().any(|n|n.contains(&src.ip())) {
         &[][..]

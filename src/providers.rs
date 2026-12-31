@@ -370,7 +370,18 @@ impl Provider {
             .filter(|&n| n > 0)
             .unwrap_or(ruleset::LIMIT as u64)
             .min(ruleset::LIMIT as u64);
-        if let Some(outbound) = self.outbound() {
+        let outbound = self.outbound();
+        // Gateway downloads also have to pass through the marked socket factory.
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        let outbound = outbound.or_else(|| crate::gateway::active().then_some("DIRECT"));
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        let bootstrap;
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        let route = if crate::gateway::active() && route.is_none() && outbound == Some("DIRECT") {
+            bootstrap = Arc::new(crate::control::compile(&serde_json::json!({}), &V::Null)?);
+            Some(&bootstrap)
+        } else { route };
+        if let Some(outbound) = outbound {
             let config = route.ok_or(invalid("provider routing configuration unavailable"))?;
             let target = config
                 .target(outbound)

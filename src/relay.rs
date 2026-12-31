@@ -75,6 +75,8 @@ pub trait Network: Clone + Send + Sync + 'static {
     fn overlay_udp_for(&self, _flow:Flow)->Option<String>{None}
     fn protect(&self, fd: crate::socket::Handle) -> io::Result<()>;
     fn protect_to(&self,fd:crate::socket::Handle,ip:std::net::IpAddr)->io::Result<()>{
+        #[cfg(all(target_os = "linux", feature = "gateway"))]
+        if crate::gateway::active() {return self.protect(fd)}
         #[cfg(any(target_os="linux",windows))]
         if ip.is_loopback(){return Ok(())}
         let _=ip;self.protect(fd)
@@ -262,7 +264,7 @@ pub async fn relay(
     network: &impl Network,
 ) -> io::Result<()> {
     crate::flow_context::Facts::new(flow.src.into(), flow.dst.into(), false, "Tun")
-        .scope(relay_tun(client, flow, config, network))
+        .scope(relay_tun(client, flow, config, network, "Tun"))
         .await
 }
 /// IPv6 的 TCP 连接：53 端口就地按 DNS over TCP 应答，其余还原 Fake-IP、嗅探、分流后交给 forward。
@@ -333,16 +335,17 @@ pub async fn relay6(
         _ = stop => Ok(()),
     }
 }
-async fn relay_tun(
+pub(crate) async fn relay_tun(
     mut client: impl crate::transport::Stream + 'static,
     flow: Flow,
     config: &std::sync::Arc<Config>,
     network: &impl Network,
+    inbound: &'static str,
 ) -> io::Result<()> {
     let mut flow = flow;
     // 任意地址的 TCP 53：改成内核 DNS 的地址，forward 里就地按 DNS over TCP 应答（同 iOS DNSOverTCP）。只在隧道入口改，
     // 不放进 forward——经出站查 DNS（`udp://8.8.8.8#代理`）的连接也走 forward，改了会绕回自己
-    if config.hijacks_dns(flow.dst.port()) {
+    if inbound == "Tun" && config.hijacks_dns(flow.dst.port()) {
         flow.dst = Config::DNS_ADDRESS;
     }
     let mapped = crate::fake_ip::resolve(*flow.dst.ip())?;
@@ -357,7 +360,7 @@ async fn relay_tun(
             config,
             network,
             target,
-            "Tun",
+            inbound,
             host,
             true,
             Vec::new(),
@@ -396,7 +399,7 @@ async fn relay_tun(
         config,
         network,
         target,
-        "Tun",
+        inbound,
         &host,
         !original_ip || preface.replace,
         preface.bytes,

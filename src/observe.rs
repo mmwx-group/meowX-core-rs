@@ -94,6 +94,11 @@ pub fn logging(on: bool) {
 }
 pub fn log(level: &str, message: &str) {
     if log_enabled(level) {
+        #[cfg(all(target_os="linux", feature="gateway"))]
+        if crate::gateway::active() {
+            crate::gateway::log(level,message);
+            return
+        }
         push(
             "log",
             json!({"LogLevel":level,"Payload":message,"dateTime":now()}),

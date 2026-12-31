@@ -208,7 +208,7 @@ pub fn compile(raw: &V, selections: &V) -> io::Result<Config> {
     catalog.load(Load::Cached);
     compiled(raw, selections, &catalog).map(|(cfg, _)| cfg)
 }
-#[cfg(test)]
+#[cfg(any(test, all(target_os = "linux", feature = "gateway")))]
 pub(crate) fn compile_view(raw: &V) -> io::Result<V> {
     let catalog = Catalog::new(raw, &crate::geodata::home())?;
     catalog.load(Load::Cached);
@@ -425,6 +425,8 @@ fn open_listener(address: SocketAddr, policy: Arc<ingress::Policy>) -> io::Resul
     // Windows 上这个选项意味着允许别的程序抢同一端口，不设（那里 TIME_WAIT 本来就不挡 bind）
     #[cfg(not(windows))]
     sock.set_reuse_address(true)?;
+    #[cfg(all(target_os = "linux", feature = "gateway"))]
+    if crate::gateway::active() {crate::gateway::mark(crate::socket::handle(&sock))?;}
     let reserved = crate::mesh_inbound::ListenerPort::reserve(address.port());
     sock.bind(&address.into())?;
     sock.listen(128)?;
@@ -693,6 +695,70 @@ pub(crate) async fn test_delay(cfg: Arc<Config>, target: crate::config::Target, 
     }
     measured.map_or(-1, |v| v as i64)
 }
+
+fn load_profile(home: PathBuf, gen: u64, raw: V, arg: &V) -> io::Result<V> {
+    let catalog = Catalog::new(&raw, &home)?;
+    catalog.load(Load::Cached);
+    missing_providers(&catalog, None);
+    if catalog.iter().any(|p| p.uses_outbound()) {
+        catalog.load(Load::Cached);
+        let (bootstrap, _) = compiled(&raw, &arg["selected-map"], &catalog)?;
+        missing_providers(&catalog, Some(Arc::new(bootstrap)));
+    }
+    let mut s = state();
+    if s.generation != gen {
+        return Err(invalid("profile changed during setup"));
+    }
+    apply(&mut s, raw, arg["selected-map"].clone())?;
+    crate::delay_batch::cancel();
+    if let Some(task) = s.refresh.take() {
+        task.abort()
+    }
+    if catalog.iter().next().is_some() || s.config.as_ref().is_some_and(|c| c.groups.active()) {
+        s.refresh = Some(RT.spawn(async move {
+            loop {
+                let current = {
+                    let s = state();
+                    if s.generation != gen {
+                        return;
+                    }
+                    s.config.clone()
+                };
+                if let Some(cfg) = current.clone().filter(|cfg| cfg.groups.active()) {
+                    crate::group_health::Groups::check(cfg).await
+                }
+                let c = catalog.clone();
+                let changed = tokio::task::spawn_blocking(move || {
+                    c.load_with(Load::Due, current.as_ref())
+                })
+                .await
+                .unwrap_or(false);
+                if changed {
+                    let _ = reapply(gen);
+                }
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        }))
+    }
+    crate::event_log::record("订阅配置已加载", "");
+    if observe::log_enabled("info") {
+        observe::log("info", &format!("[配置] Rust 已加载配置 · {} 个节点 / {} 个代理组 / {} 条规则",
+            rows(&s.view, "proxies").len(), rows(&s.view, "proxy-groups").len(), rows(&s.view, "rules").len()));
+    }
+    Ok(json!(""))
+}
+
+// Gateway already read and checked the requested -f file. Reuse that exact
+// document rather than reopening home/config.yaml or allowing REST file reads.
+#[cfg(all(target_os = "linux", feature = "gateway"))]
+pub(crate) fn install_gateway(raw: V, selected: V) -> io::Result<()> {
+    let (home, gen) = {
+        let s = state();
+        (s.home.clone().ok_or(invalid("core not initialized"))?, s.generation)
+    };
+    load_profile(home, gen, raw, &json!({"selected-map":selected})).map(|_| ())
+}
+
 pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
     // Independent of the lifecycle lock, including while the broker awaits consent.
     #[cfg(any(windows, target_os = "linux"))]
@@ -798,55 +864,7 @@ pub(crate) fn dispatch(m: &str, data: &V) -> io::Result<V> {
             (home, s.generation)
         };
         let raw = read(&home.join("config.yaml"), "")?;
-        let catalog = Catalog::new(&raw, &home)?;
-        catalog.load(Load::Cached);
-        missing_providers(&catalog, None);
-        if catalog.iter().any(|p| p.uses_outbound()) {
-            catalog.load(Load::Cached);
-            let (bootstrap, _) = compiled(&raw, &arg["selected-map"], &catalog)?;
-            missing_providers(&catalog, Some(Arc::new(bootstrap)));
-        }
-        let mut s = state();
-        if s.generation != gen {
-            return Err(invalid("profile changed during setup"));
-        }
-        apply(&mut s, raw, arg["selected-map"].clone())?;
-        crate::delay_batch::cancel();
-        if let Some(task) = s.refresh.take() {
-            task.abort()
-        }
-        if catalog.iter().next().is_some() || s.config.as_ref().is_some_and(|c| c.groups.active()) {
-            s.refresh = Some(RT.spawn(async move {
-                loop {
-                    let current = {
-                        let s = state();
-                        if s.generation != gen {
-                            return;
-                        }
-                        s.config.clone()
-                    };
-                    if let Some(cfg) = current.clone().filter(|cfg| cfg.groups.active()) {
-                        crate::group_health::Groups::check(cfg).await
-                    }
-                    let c = catalog.clone();
-                    let changed = tokio::task::spawn_blocking(move || {
-                        c.load_with(Load::Due, current.as_ref())
-                    })
-                    .await
-                    .unwrap_or(false);
-                    if changed {
-                        let _ = reapply(gen);
-                    }
-                    tokio::time::sleep(Duration::from_secs(5)).await;
-                }
-            }))
-        }
-        crate::event_log::record("订阅配置已加载", "");
-        if observe::log_enabled("info") {
-            observe::log("info", &format!("[配置] Rust 已加载配置 · {} 个节点 / {} 个代理组 / {} 条规则",
-                rows(&s.view, "proxies").len(), rows(&s.view, "proxy-groups").len(), rows(&s.view, "rules").len()));
-        }
-        return Ok(json!(""));
+        return load_profile(home, gen, raw, &arg);
     }
     if matches!(
         m,
