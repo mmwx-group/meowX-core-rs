@@ -112,6 +112,8 @@ strip = "symbols"
 
 
 [patch.crates-io]
+# Expose the transport PING already implemented by quinn-proto.
+quinn = { path = "vendor/quinn" }
 # Connection-scoped REALITY ClientHello hooks on rustls 0.23.
 rustls = { git = "https://github.com/cfal/rustls", rev = "f1a23c187330386e9e7f14a21dbae368034dc430" }
 

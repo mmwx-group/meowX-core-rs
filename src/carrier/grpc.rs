@@ -47,6 +47,11 @@ fn next_hunk(partial: &mut BytesMut, data: &mut Bytes) -> io::Result<Option<Byte
             }
         }
         let size = message_size(partial)?;
+        // A regular multi-frame response should only grow the buffer once.
+        // Do not eagerly allocate an entire peer-advertised 4 MiB message.
+        if partial.len() == 5 && !data.is_empty() {
+            partial.reserve((size - 5).min(32 * 1024));
+        }
         let n = data.len().min(size - partial.len());
         partial.extend_from_slice(&data.split_to(n));
         if partial.len() < size {
@@ -72,8 +77,10 @@ impl Writer {
     fn new(mut tx: h2::SendStream<Bytes>, lease: Option<Lease>) -> Self {
         // The pipe allocates as data arrives. Grow the message only on sustained
         // writes, so a new or interactive RPC starts with a small allocation.
-        const MAX_HUNK: usize = 128 * 1024;
-        let (mut reader, socket) = tokio::io::simplex(2 * MAX_HUNK);
+        // Bound the peer's wait for a complete message to two default DATA
+        // frames, including the envelope, without shrinking the write pipe.
+        const MAX_HUNK: usize = 32 * 1024 - 9;
+        let (mut reader, socket) = tokio::io::simplex(256 * 1024);
         let worker = tokio::spawn(async move {
             const HEADER: usize = 9;
             let mut capacity = 4096;
@@ -144,6 +151,37 @@ const MAX_STREAMS: usize = 32;
 const MAX_CONNECTIONS: usize = 8;
 /// 没有流的连接留多久
 const IDLE: Duration = Duration::from_secs(30);
+// Several short-lived calls can all time out before h2 notices a broken
+// transport. Carry the first unanswered attempt across calls on this wire.
+const SILENCE: Duration = Duration::from_secs(3);
+
+#[derive(Default)]
+struct ReplyWatch {
+    received: AtomicBool,
+    since: Mutex<Option<Instant>>,
+}
+
+impl ReplyWatch {
+    fn observe(&self, data: &[u8]) {
+        if !data.is_empty() {
+            self.received.store(true, Ordering::Release);
+        }
+    }
+
+    fn request(&self, now: Instant) {
+        let mut since = self.since.lock().unwrap();
+        if self.received.swap(false, Ordering::AcqRel) || since.is_none() {
+            *since = Some(now);
+        }
+    }
+
+    fn stalled(&self, now: Instant) -> bool {
+        let since = self.since.lock().unwrap();
+        since.is_some_and(|start| now.saturating_duration_since(start) >= SILENCE)
+            && !self.received.load(Ordering::Acquire)
+    }
+}
+
 static GENERATION: AtomicUsize = AtomicUsize::new(0);
 /// 网络切换后旧连接走的是旧网络，作废它们（同 xhttp 连接池）
 pub(crate) fn invalidate() {
@@ -159,12 +197,14 @@ struct Shared {
     alive: Arc<AtomicBool>,
     users: AtomicUsize,
     idle_since: Mutex<Instant>,
+    replies: Arc<ReplyWatch>,
     generation: usize,
 }
 impl Shared {
     fn usable(&self, generation: usize) -> bool {
         self.alive.load(Ordering::Acquire)
             && self.generation == generation
+            && !self.replies.stalled(Instant::now())
             && (self.users.load(Ordering::Acquire) > 0
                 || self.idle_since.lock().unwrap().elapsed() < IDLE)
     }
@@ -217,9 +257,19 @@ impl Pool {
     }
     /// 在新拨好的连接上握手 h2，放进池里再开流
     pub async fn connect(&self, wire: BoxStream, uri: &Uri) -> io::Result<BoxStream> {
+        // Inspect only read progress. HEADERS, PING, WINDOW_UPDATE and traffic
+        // on other streams are all evidence of a responsive peer. Removing a
+        // stale sender from the pool never aborts leases already in use.
+        let generation = GENERATION.load(Ordering::Relaxed);
+        let replies = Arc::new(ReplyWatch::default());
+        let watch = replies.clone();
+        let wire = tokio_util::io::InspectReader::new(wire, move |data| watch.observe(data));
         let (client, conn) = h2::client::Builder::new()
             .initial_window_size(1 << 20)
             .initial_connection_window_size(4 << 20)
+            // Accept a complete 32 KiB response plus its envelope in a single
+            // frame. The peer can still choose smaller frames.
+            .max_frame_size(64 * 1024)
             .handshake(wire)
             .await
             .map_err(io::Error::other)?;
@@ -234,13 +284,14 @@ impl Pool {
             alive,
             users: AtomicUsize::new(1),
             idle_since: Mutex::new(Instant::now()),
-            generation: GENERATION.load(Ordering::Relaxed),
+            generation,
+            replies,
         });
         {
             let generation = GENERATION.load(Ordering::Relaxed);
             let mut list = self.0.lock().unwrap();
             list.retain(|s| s.usable(generation));
-            if list.len() < MAX_CONNECTIONS {
+            if shared.generation == generation && list.len() < MAX_CONNECTIONS {
                 list.push(shared.clone());
             }
         }
@@ -250,6 +301,9 @@ impl Pool {
 }
 
 async fn open(client: SendRequest<Bytes>, uri: &Uri, lease: Option<Lease>) -> io::Result<BoxStream> {
+    if let Some(lease) = &lease {
+        lease.shared.replies.request(Instant::now());
+    }
     let mut client = client.ready().await.map_err(io::Error::other)?;
     let req = Request::post(uri)
         .version(Version::HTTP_2)
@@ -318,6 +372,60 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
+    fn consecutive_short_calls_share_a_silence_window_until_input() {
+        let watch = ReplyWatch::default();
+        let t = Instant::now();
+        assert!(!watch.stalled(t + IDLE));
+        watch.request(t);
+        watch.request(t + Duration::from_millis(1600));
+        watch.observe(&[]);
+        assert!(!watch.stalled(t + Duration::from_millis(2900)));
+        assert!(watch.stalled(t + SILENCE));
+        watch.observe(&[1]);
+        assert!(!watch.stalled(t + IDLE));
+        watch.request(t + IDLE);
+        assert!(!watch.stalled(t + IDLE + Duration::from_secs(1)));
+        assert!(watch.stalled(t + IDLE + SILENCE));
+    }
+
+    #[tokio::test]
+    async fn retiring_silent_connection_keeps_its_stream_readable() {
+        let (a, b) = tokio::io::duplex(8192);
+        let (opened, ready) = tokio::sync::oneshot::channel();
+        let (permit, resume) = tokio::sync::oneshot::channel();
+        let peer = tokio::spawn(async move {
+            let mut server = h2::server::Builder::new()
+                .handshake::<_, Bytes>(b)
+                .await
+                .unwrap();
+            let (_req, mut response) = server.accept().await.unwrap().unwrap();
+            opened.send(()).unwrap();
+            resume.await.unwrap();
+            let mut tx = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            tx.send_data(Bytes::from_static(&[0, 0, 0, 0, 3, 10, 1, 42]), true)
+                .unwrap();
+            while server.accept().await.is_some() {}
+        });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let pool = Pool::default();
+            let uri = "http://local/service/Tun".parse().unwrap();
+            let mut live = pool.connect(Box::new(a), &uri).await.unwrap();
+            ready.await.unwrap();
+            let watch = pool.0.lock().unwrap()[0].replies.clone();
+            watch.received.store(false, Ordering::Release);
+            *watch.since.lock().unwrap() = Some(Instant::now() - SILENCE);
+            assert!(pool.reuse(&uri).await.is_none());
+            permit.send(()).unwrap();
+            assert_eq!(live.read_u8().await.unwrap(), 42);
+        })
+        .await
+        .unwrap();
+        peer.abort();
+    }
+
+    #[test]
     fn handles_fragmented_and_coalesced_messages() {
         let frame = [0, 0, 0, 0, 4, 0x0a, 2, 10, 20];
         let twice = frame.repeat(2);
@@ -372,6 +480,52 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bulk_hunks_remain_bounded_and_deliver_every_byte() {
+        let (a, b) = tokio::io::duplex(128 * 1024);
+        let data: Vec<_> = (0..300_123).map(|v| (v % 251) as u8).collect();
+        let peer = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(b).await.unwrap();
+            let (req, mut response) = conn.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut rx = req.into_body();
+            let mut partial = BytesMut::new();
+            let mut plain = Vec::new();
+            while let Some(data) = rx.data().await {
+                let mut data = data.unwrap();
+                rx.flow_control().release_capacity(data.len()).unwrap();
+                while let Some(hunk) = next_hunk(&mut partial, &mut data).unwrap() {
+                    assert!(hunk.len() <= 32 * 1024 - 9);
+                    plain.extend_from_slice(&hunk);
+                }
+            }
+            assert!(partial.is_empty());
+            let mut tx = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let mut response = vec![0, 0, 0, 128, 4, 10, 128, 128, 2];
+            response.resize(32768 + 9, 42);
+            tx.send_data(Bytes::from(response), true).unwrap();
+            (plain, driver)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let mut stream = Pool::default()
+                .connect(Box::new(a), &"http://local/service/Tun".parse().unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, vec![42; 32768]);
+            let (plain, driver) = peer.await.unwrap();
+            assert_eq!(plain, data);
+            driver.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]
