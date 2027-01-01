@@ -59,7 +59,7 @@ pub(crate) struct Link {
     /// 有多少处在用
     users: watch::Sender<usize>,
     // Only authenticated Hysteria2 stream sessions have a probe worker.
-    activity: Option<tokio::sync::mpsc::Sender<()>>,
+    activity: Option<watch::Sender<bool>>,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -355,7 +355,7 @@ impl Pool {
                 .or(Some("0")),
         );
         if !datagrams {
-            let (activity, writes) = tokio::sync::mpsc::channel(1);
+            let (activity, writes) = watch::channel(false);
             link.spawn_io(probe::monitor(link.quic.clone(), link.users.subscribe(), writes));
             link.activity = Some(activity);
         }
@@ -403,7 +403,7 @@ async fn relay_stream(
     mut app: crate::observe::Metered,
     mut wr: quinn::SendStream,
     mut rr: quinn::RecvStream,
-    activity: Option<tokio::sync::mpsc::Sender<()>>,
+    activity: Option<watch::Sender<bool>>,
 ) -> io::Result<()> {
     let half_close = app.session();
     let (mut ra, mut wa) = app.split();
@@ -443,7 +443,7 @@ pub(crate) async fn upload(
 async fn upload_watched(
     ra: &mut (impl AsyncRead + Unpin),
     wr: &mut quinn::SendStream,
-    activity: Option<&tokio::sync::mpsc::Sender<()>>,
+    activity: Option<&watch::Sender<bool>>,
 ) -> io::Result<()> {
     // Transfer ownership to Quinn; the stream send window bounds queued bytes.
     let mut buffer = bytes::BytesMut::new();
@@ -455,8 +455,12 @@ async fn upload_watched(
             break;
         }
         if let Some(activity) = activity {
-            // A full channel already represents this burst. Never block data.
-            let _ = activity.try_send(());
+            // Only sparse writes need help. A bulk write cancels a pending
+            // probe, leaving congestion recovery to the transport.
+            let small = buffer.len() <= 4096;
+            if small || *activity.borrow() {
+                activity.send_replace(small);
+            }
         }
         wr.write_chunk(buffer.split().freeze())
             .await
