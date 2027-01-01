@@ -47,6 +47,11 @@ fn next_hunk(partial: &mut BytesMut, data: &mut Bytes) -> io::Result<Option<Byte
             }
         }
         let size = message_size(partial)?;
+        // A regular multi-frame response should only grow the buffer once.
+        // Do not eagerly allocate an entire peer-advertised 4 MiB message.
+        if partial.len() == 5 && !data.is_empty() {
+            partial.reserve((size - 5).min(32 * 1024));
+        }
         let n = data.len().min(size - partial.len());
         partial.extend_from_slice(&data.split_to(n));
         if partial.len() < size {
@@ -72,8 +77,10 @@ impl Writer {
     fn new(mut tx: h2::SendStream<Bytes>, lease: Option<Lease>) -> Self {
         // The pipe allocates as data arrives. Grow the message only on sustained
         // writes, so a new or interactive RPC starts with a small allocation.
-        const MAX_HUNK: usize = 128 * 1024;
-        let (mut reader, socket) = tokio::io::simplex(2 * MAX_HUNK);
+        // Bound the peer's wait for a complete message to two default DATA
+        // frames, including the envelope, without shrinking the write pipe.
+        const MAX_HUNK: usize = 32 * 1024 - 9;
+        let (mut reader, socket) = tokio::io::simplex(256 * 1024);
         let worker = tokio::spawn(async move {
             const HEADER: usize = 9;
             let mut capacity = 4096;
@@ -260,6 +267,9 @@ impl Pool {
         let (client, conn) = h2::client::Builder::new()
             .initial_window_size(1 << 20)
             .initial_connection_window_size(4 << 20)
+            // Accept a complete 32 KiB response plus its envelope in a single
+            // frame. The peer can still choose smaller frames.
+            .max_frame_size(64 * 1024)
             .handshake(wire)
             .await
             .map_err(io::Error::other)?;
@@ -470,6 +480,52 @@ mod tests {
         .await
         .unwrap();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn bulk_hunks_remain_bounded_and_deliver_every_byte() {
+        let (a, b) = tokio::io::duplex(128 * 1024);
+        let data: Vec<_> = (0..300_123).map(|v| (v % 251) as u8).collect();
+        let peer = tokio::spawn(async move {
+            let mut conn = h2::server::handshake(b).await.unwrap();
+            let (req, mut response) = conn.accept().await.unwrap().unwrap();
+            let driver = tokio::spawn(async move { while conn.accept().await.is_some() {} });
+            let mut rx = req.into_body();
+            let mut partial = BytesMut::new();
+            let mut plain = Vec::new();
+            while let Some(data) = rx.data().await {
+                let mut data = data.unwrap();
+                rx.flow_control().release_capacity(data.len()).unwrap();
+                while let Some(hunk) = next_hunk(&mut partial, &mut data).unwrap() {
+                    assert!(hunk.len() <= 32 * 1024 - 9);
+                    plain.extend_from_slice(&hunk);
+                }
+            }
+            assert!(partial.is_empty());
+            let mut tx = response
+                .send_response(http::Response::new(()), false)
+                .unwrap();
+            let mut response = vec![0, 0, 0, 128, 4, 10, 128, 128, 2];
+            response.resize(32768 + 9, 42);
+            tx.send_data(Bytes::from(response), true).unwrap();
+            (plain, driver)
+        });
+        tokio::time::timeout(Duration::from_secs(5), async move {
+            let mut stream = Pool::default()
+                .connect(Box::new(a), &"http://local/service/Tun".parse().unwrap())
+                .await
+                .unwrap();
+            stream.write_all(&data).await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut response = Vec::new();
+            stream.read_to_end(&mut response).await.unwrap();
+            assert_eq!(response, vec![42; 32768]);
+            let (plain, driver) = peer.await.unwrap();
+            assert_eq!(plain, data);
+            driver.abort();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

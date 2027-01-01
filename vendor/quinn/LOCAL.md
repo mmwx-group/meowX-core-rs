@@ -1,0 +1,1 @@
+quinn 0.11.12 from crates.io (MIT OR Apache-2.0). Only the library and licenses are included. The sole source change exposes quinn-proto Connection::ping through the existing wake path. Remove this patch when the upstream API exposes it.

@@ -2,6 +2,8 @@
 mod udp;
 #[path = "hysteria2_io.rs"]
 mod io_worker;
+#[path = "hysteria2_probe.rs"]
+mod probe;
 #[cfg(target_os="macos")]
 #[path="hysteria2_macos.rs"]
 mod macos;
@@ -56,6 +58,8 @@ pub(crate) struct Link {
     asked: std::sync::Mutex<Option<(Instant, u64)>>,
     /// 有多少处在用
     users: watch::Sender<usize>,
+    // Only authenticated Hysteria2 stream sessions have a probe worker.
+    activity: Option<tokio::sync::mpsc::Sender<()>>,
 }
 impl Drop for Link {
     fn drop(&mut self) {
@@ -274,6 +278,7 @@ impl Link {
                 quic,
                 asked: Default::default(),
                 users: watch::Sender::new(0),
+                activity: None,
             },
             response,
         ))
@@ -332,7 +337,7 @@ impl Pool {
             .header("hysteria-padding", "")
             .body(())
             .map_err(io::Error::other)?;
-        let (link, response) =
+        let (mut link, response) =
             Link::dial(cfg, parent, node, net, transport, &rate, request).await?;
         if response.status().as_u16() != 233 {
             return Err(invalid("Hysteria2 authentication rejected"));
@@ -349,6 +354,11 @@ impl Pool {
                 .and_then(|v| v.to_str().ok())
                 .or(Some("0")),
         );
+        if !datagrams {
+            let (activity, writes) = tokio::sync::mpsc::channel(1);
+            link.spawn_io(probe::monitor(link.quic.clone(), link.users.subscribe(), writes));
+            link.activity = Some(activity);
+        }
         Ok((link, udp))
     }
     pub async fn relay(
@@ -384,7 +394,7 @@ impl Pool {
         .await??;
         // Dropping the caller must cancel the relay on its I/O worker as well.
         let mut jobs = tokio::task::JoinSet::new();
-        jobs.spawn_on(relay_stream(app, wr, rr), &link.io.handle);
+        jobs.spawn_on(relay_stream(app, wr, rr, link.activity.clone()), &link.io.handle);
         jobs.join_next().await.expect("one relay task").map_err(io::Error::other)?
     }
 }
@@ -393,10 +403,11 @@ async fn relay_stream(
     mut app: crate::observe::Metered,
     mut wr: quinn::SendStream,
     mut rr: quinn::RecvStream,
+    activity: Option<tokio::sync::mpsc::Sender<()>>,
 ) -> io::Result<()> {
     let half_close = app.session();
     let (mut ra, mut wa) = app.split();
-    let upload = upload(&mut ra, &mut wr);
+    let upload = upload_watched(&mut ra, &mut wr, activity.as_ref());
     let download = async {
         timeout(Duration::from_secs(10), async {
             let status = rr.read_u8().await?;
@@ -426,6 +437,14 @@ pub(crate) async fn upload(
     ra: &mut (impl AsyncRead + Unpin),
     wr: &mut quinn::SendStream,
 ) -> io::Result<()> {
+    upload_watched(ra, wr, None).await
+}
+
+async fn upload_watched(
+    ra: &mut (impl AsyncRead + Unpin),
+    wr: &mut quinn::SendStream,
+    activity: Option<&tokio::sync::mpsc::Sender<()>>,
+) -> io::Result<()> {
     // Transfer ownership to Quinn; the stream send window bounds queued bytes.
     let mut buffer = bytes::BytesMut::new();
     loop {
@@ -434,6 +453,10 @@ pub(crate) async fn upload(
         }
         if ra.read_buf(&mut buffer).await? == 0 {
             break;
+        }
+        if let Some(activity) = activity {
+            // A full channel already represents this burst. Never block data.
+            let _ = activity.try_send(());
         }
         wr.write_chunk(buffer.split().freeze())
             .await
