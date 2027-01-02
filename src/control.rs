@@ -592,6 +592,7 @@ static ONLY_STATISTICS_PROXY: std::sync::atomic::AtomicBool = std::sync::atomic:
 /// 高频、不读 STATE 的查询：直接处理，不排在配置编译等长操作后面
 fn stateless(m: &str, arg: &V, data: &V) -> Option<V> {
     Some(match m {
+        "getCoreName" => json!(crate::DISPLAY_NAME),
         "getCoreVersion" => json!(kernel_version()),
         "getConnections" if arg["closed"] == true => text(observe::closed_connections()),
         "getConnections" if arg["counts"] == true => text(observe::connection_counts()),
@@ -1487,6 +1488,7 @@ mod tests {
     #[test]
     fn desktop_control_selects_routes_and_passes_real_socks_and_http_bytes() {
         let _isolation = crate::CONNECTION_TEST.lock().unwrap();
+        assert_eq!(dispatch("getCoreName", &V::Null).unwrap(), "Trill");
         assert_eq!(
             dispatch("getCoreVersion", &V::Null).unwrap(),
             "meowx-core 0.0.1r"

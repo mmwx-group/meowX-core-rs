@@ -1,5 +1,6 @@
 [package]
 name = "meowx-core"
+description = "Trill, the cross-platform Rust client core for MeowX"
 version = "0.0.1-r"
 edition = "2021"
 publish = false
