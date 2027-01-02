@@ -1,6 +1,6 @@
-# meowX-core-rs
+# Trill（meowX-core-rs）
 
-MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux 共用 `main`，各客户端通过 `core/` 子模块固定构建所用的提交。
+Trill 是 MeowX 的 Rust 客户端内核。Android 手机、Android TV、Windows 和 Linux 共用 `main`，各客户端通过 `core/` 子模块固定构建所用的提交。
 
 - [meowX-android](https://github.com/mmwx-group/meowX-android) 提供 Android 手机、Windows 和 Linux 的 Flutter 界面。Android 使用 `build.sh` 生成的 AAR，桌面端通过 CMake 编译动态库、TUN 组件（`meowx-tun`）和 Windows 辅助服务（`meowx-helper`）。
 - [meowX-tv](https://github.com/mmwx-group/meowX-tv) 提供 Android TV 的 Kotlin 界面，使用同一份内核构建支持 Android 6 的双架构 AAR。

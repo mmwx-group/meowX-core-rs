@@ -1,3 +1,6 @@
+/// Display name only. Keep existing crate, library and IPC identifiers stable.
+pub const DISPLAY_NAME: &str = "Trill";
+
 mod akile;
 mod mkcloud;
 #[cfg(target_os = "android")]
